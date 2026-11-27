@@ -6,7 +6,7 @@ zh_OS 1.0 · N5.5（含 N5.5b）下载与运行说明
 ISO（BIOS + UEFI 双启动）：
   https://aka.doubaocdn.com/s/GVU1rtU4ZR  ← 旧链接，以本次上传为准（见消息里的新链接）
   大小：10,407,936 字节
-  MD5：b2def07926577b7af915f40ed54535c9
+  MD5：daf2cb30fc8f7056a8b9cb087d32ad75
 
 补丁（相对 11-27 早上那版源码，含 N5.4d + N5.5 + N5.5b）：
   见消息里的 patch 链接
@@ -74,3 +74,11 @@ ISO（BIOS + UEFI 双启动）：
     build/qemu_syscall64.py（root）
     build/vbox_syscall64.ps1
   并补拍 N5.4d / N5.5 的 VirtualBox 截图，双环境才算交付。
+
+八、02:50 追加的三处修复（这一版 ISO 已含）
+------------------------------------------
+  prlimit64(302) 以前被错并进 getrandom，glibc 的 getrlimit() 拿到垃圾；已按 Linux
+  语义实现（STACK=8MB、NOFILE=64）。readlinkat(267) 同样拆开。
+  mmap 匿名判定加 fd==-1 兜底（glibc 的 pthread 栈带 MAP_STACK 位）。
+  pthread 仍崩，但 elf pthread 失败时会 dump 最后 40 条 mmap/mprotect，
+  pthread 的栈请求是 len=0x41000 / flags=0x83 / fd=-1，之后没有对这段栈的 mprotect。

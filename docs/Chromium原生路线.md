@@ -1069,3 +1069,16 @@ touch both ends ok                                    <- 8MB mmap + 两端触碰
 
 下一步（本机）：`elf pthread` 复验；若本机正常，则把 `getrlimit(RLIMIT_STACK)` / `prlimit64`
 补上，让云构建也一致。
+
+### 追加（02:50）：三个已修的 syscall 归位
+
+1. `prlimit64(302)` 被错并进 `getrandom` 的 case：`getrlimit()` 拿到的是"写了 3 字节"
+   的返回值，`RLIMIT_STACK` 直接是 3。已按 Linux 语义实现（STACK=8MB、NOFILE=64）。
+2. `readlinkat(267)` 同样被并进 getrandom，已拆开，单独返回 `EINVAL`。
+3. `mmap` 匿名判定加了 `fd == -1` 的兜底（glibc 的 pthread 栈带 `MAP_STACK` 位，
+   按 `MAP_ANONYMOUS` 单一位判断会误判成文件映射）。
+
+pthread 仍然崩，但 `mmap` 日志（现在覆盖匿名映射和 `mprotect`）已能看到 pthread 的
+栈请求是 `len=0x41000, flags=0x83, fd=-1`，之后没有任何针对这段栈的 `mprotect`
+（说明 glibc 算出的 guardsize 是 0），崩点在 `pthread_create+0xB36` 的
+`mem + size - 0x9c0` 计算之后。下一步拿这份日志对着本机的 libc 走一遍就行。

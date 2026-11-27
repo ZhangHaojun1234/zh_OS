@@ -753,6 +753,14 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
      会写进管道；从 3 起分配，重定向交给 `dup3`。
 - N5.5 当前限制：管道固定 4 × 4KB、无 `O_NONBLOCK`/`splice`；`sysinfo.freeram` 是近似值；
   `ppoll` 的 `sigmask` 被忽略；`clock_nanosleep` 只支持相对时间。
+- [N5.5 修] `prlimit64(302)` 之前被错并进 `getrandom` 的 case —— glibc 的 `getrlimit()`
+  拿到的是"写了 3 个随机字节"的返回值，`RLIMIT_STACK` 变成 3 字节。现在按 Linux 语义
+  填 `rlimit64`（STACK=8MB、NOFILE=64、其余 -1）。`readlinkat(267)` 也从 getrandom 里
+  拆出来，单独返回 EINVAL。
+- [N5.5 修] `mmap` 匿名判定放宽：`fd == -1` 一律当匿名。Linux 只认 `MAP_ANONYMOUS(0x20)`，
+  但 glibc 的 pthread 栈会带 `MAP_STACK`/其它位，按纯位判断会把它当文件映射直接 EINVAL。
+- `mmap` 日志扩到 40 条并覆盖匿名映射与 `mprotect`（`flags=0xDEAD` 标记），只在
+  `elf pthread` 失败时 dump，给下一步定位用。
 - **[N5.5 已知问题] 云构建环境上 glibc pthread 起不来**：`elf pthread` / `elf pthreadbig`
   都在 `pthread_create` 里 #PF（`rip=libc+0x95696`，`cr2` 落在 mmap 出来的线程栈边界外），
   进程被 kill。已经用 N5.4c 基线 ISO（只加 stat 修复）复现，**同样的崩法**，所以不是

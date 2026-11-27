@@ -581,6 +581,7 @@ static int run_pthreaddemo(void)
         sh_print(SH_PLAIN, "  faults=");
         sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
         sh_newline();
+        syscall64_mmap_dump();      /* [ADD] N5.5b：看 pthread 的 mmap 请求与返回 */
         err("elf pthread: thread test did not reach clean exit 0");
         return SHELL_CONTINUE;
     }

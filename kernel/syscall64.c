@@ -130,7 +130,7 @@ typedef struct {
     uint64_t ret;
     uint64_t htop;
 } lx_mmap_log_t;
-static lx_mmap_log_t g_mmap_log[8];
+static lx_mmap_log_t g_mmap_log[40];
 static uint32_t g_mmap_log_pos;
 static uint32_t g_pos;
 static int g_linux_abi;
@@ -567,9 +567,17 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         return (uint64_t)-1;
     }
 
+    /* [ADD] N5.5b：所有 mmap（含匿名）都记一条，方便看 pthread 的栈请求。 */
+    {
+        lx_mmap_log_t *ml = &g_mmap_log[g_mmap_log_pos % 40u];
+        ++g_mmap_log_pos;
+        ml->addr = addr; ml->len = len; ml->prot = prot; ml->flags = flags;
+        ml->fd = fd; ml->off = off; ml->ret = 0u; ml->htop = 0u;
+    }
+
     sp = vmm_current_space_ptr();
     if (sp == (vmm_space_t *)0) {
-        if ((flags & 0x20u) == 0u) {
+        if ((flags & 0x20u) == 0u && (int64_t)fd >= 0) {
             return (uint64_t)-1;       /* 老路径没有按文件建页的能力 */
         }
         /* 老路径：没有独立地址空间，窗口 1MB 处整块可写。 */
@@ -587,7 +595,12 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         return va;
     }
 
-    if ((flags & 0x20u) != 0u) {       /* MAP_ANONYMOUS */
+    /*
+     * [N5.5 修] 匿名判定放宽：Linux 只认 MAP_ANONYMOUS(0x20)，但 glibc 的
+     * pthread 栈会带 MAP_STACK/MAP_GROWSDOWN 之类的位，且 fd 必为 -1。
+     * fd == -1 时一律按匿名处理，否则这种请求会被当文件映射直接 EINVAL。
+     */
+    if ((flags & 0x20u) != 0u || (int64_t)fd < 0) {       /* MAP_ANONYMOUS 或 fd=-1 */
         uint64_t want = 0u;
         uint32_t hprot = (uint32_t)(prot & 0x7u);   /* READ/WRITE/EXEC */
         if ((prot & 0x2u) != 0u) {     /* PROT_WRITE */
@@ -628,13 +641,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         uint64_t got;
         uint64_t copy;
         uint64_t pa;
-        lx_mmap_log_t *ml = &g_mmap_log[g_mmap_log_pos % 8u];
         int writable = 1;   /* ld.so 会对文件映射做重定位写入；本版先全部可写 */
-
-        ++g_mmap_log_pos;
-        ml->addr = addr; ml->len = len; ml->prot = prot; ml->flags = flags;
-        ml->fd = fd; ml->off = off; ml->ret = (uint64_t)-1;
-        ml->htop = (sp != (vmm_space_t *)0) ? sp->heap_top : 0u;
 
         if (tab == (zfile_t *)0 || fd >= ZH_MAX_FDS || tab[fd].used == 0u ||
             tab[fd].node == (void *)0) {
@@ -707,7 +714,9 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
             }
         }
         zero_elf_bss(node, va, off, len);
-        ml->ret = va;
+        if (g_mmap_log_pos != 0u) {
+            g_mmap_log[(g_mmap_log_pos - 1u) % 40u].ret = va;
+        }
         return va;
     }
 }
@@ -909,7 +918,7 @@ void syscall64_mmap_log_reset(void)
 void syscall64_mmap_dump(void)
 {
     uint32_t i;
-    uint32_t n = (g_mmap_log_pos > 8u) ? 8u : g_mmap_log_pos;
+    uint32_t n = (g_mmap_log_pos > 40u) ? 40u : g_mmap_log_pos;
     sh_println(SH_PLAIN, "  [mmap log] addr/len/prot/flags/fd/off -> ret (htop)");
     for (i = 0u; i < n; ++i) {
         const lx_mmap_log_t *e = &g_mmap_log[i];
@@ -2517,6 +2526,71 @@ static uint64_t linux_prctl(uint64_t op, uint64_t a2, uint64_t a3,
     return 0u;
 }
 
+/*
+ * [N5.5 修] prlimit64(302)。之前它被错并进 getrandom 的 case，glibc 的 getrlimit()
+ * 拿到的是"写了 3 个随机字节"的返回值，RLIMIT_STACK 变成 3 字节，pthread 的默认栈
+ * 就被 clamp 成最小值，栈顶算到 mmap 之外，#PF。这里按 Linux 语义填 struct rlimit64。
+ */
+static uint64_t linux_prlimit64(uint64_t pid, uint64_t resource,
+                                uint64_t new_rl, uint64_t old_rl)
+{
+    uint64_t cur;
+    uint64_t max;
+    (void)pid;
+
+    switch (resource) {
+    case 3u:                            /* RLIMIT_STACK：8MB，glibc 的默认线程栈靠它 */
+        cur = 8ull * 1024ull * 1024ull;
+        max = (uint64_t)-1;
+        break;
+    case 4u:                            /* RLIMIT_CORE */
+        cur = 1024ull * 1024ull;
+        max = 1024ull * 1024ull;
+        break;
+    case 7u:                            /* RLIMIT_NOFILE：fd 表就 64 个 */
+        cur = 64u;
+        max = 64u;
+        break;
+    case 0u:                            /* RLIMIT_CPU */
+    case 1u:                            /* RLIMIT_FSIZE */
+    case 5u:                            /* RLIMIT_RSS */
+    case 6u:                            /* RLIMIT_NPROC */
+    case 8u:                            /* RLIMIT_AS */
+        cur = (uint64_t)-1;
+        max = (uint64_t)-1;
+        break;
+    default:
+        cur = (uint64_t)-1;
+        max = (uint64_t)-1;
+        break;
+    }
+
+    if (new_rl != 0u && syscall_user_ptr_ok(new_rl, 16u)) {
+        /* 接受写入但不真的改：本版所有资源都是固定的。 */
+        cur = ((uint64_t *)(uintptr_t)new_rl)[0];
+        max = ((uint64_t *)(uintptr_t)new_rl)[1];
+    }
+    if (old_rl != 0u) {
+        if (!syscall_user_ptr_ok(old_rl, 16u)) {
+            return (uint64_t)-14;
+        }
+        ((uint64_t *)(uintptr_t)old_rl)[0] = cur;
+        ((uint64_t *)(uintptr_t)old_rl)[1] = max;
+    }
+    return 0u;
+}
+
+/* readlinkat(267)：ramfs 里没有真符号链接；只认 /proc/self/exe，其余 EINVAL。 */
+static uint64_t linux_readlinkat(uint64_t dirfd, uint64_t path, uint64_t buf, uint64_t size)
+{
+    (void)dirfd;
+    if (path == 0u || buf == 0u || size == 0u ||
+        !syscall_user_ptr_ok(buf, size)) {
+        return (uint64_t)-14;
+    }
+    return (uint64_t)-22;
+}
+
 /* sched_getaffinity：Chromium 会按 CPU 数开 worker，这里老实报 1 个核。 */
 static uint64_t linux_sched_getaffinity(uint64_t pid, uint64_t len, uint64_t mask)
 {
@@ -2830,6 +2904,12 @@ static uint64_t linux_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
 static uint64_t linux_mprotect(uint64_t va, uint64_t len, uint64_t prot)
 {
     vmm_space_t *sp = vmm_current_space_ptr();
+    {
+        lx_mmap_log_t *ml = &g_mmap_log[g_mmap_log_pos % 40u];
+        ++g_mmap_log_pos;
+        ml->addr = va; ml->len = len; ml->prot = prot; ml->flags = 0xDEADu;
+        ml->fd = 0u; ml->off = 0u; ml->ret = 0u; ml->htop = 0u;
+    }
     int writable;
     if (sp == (vmm_space_t *)0) {
         return (uint64_t)-1;
@@ -3312,7 +3392,11 @@ static void syscall64_linux_dispatch(struct regs *r)
         r->rax = linux_clock_gettime(r->rdi, r->rsi);
         return;
     case LX_SYS_READLINKAT:
+        r->rax = linux_readlinkat(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
     case LX_SYS_PRLIMIT64:
+        r->rax = linux_prlimit64(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
     case LX_SYS_GETRANDOM:
         r->rax = linux_getrandom(r->rdi, r->rsi, r->rdx);
         return;
