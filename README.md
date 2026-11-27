@@ -761,12 +761,21 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
   但 glibc 的 pthread 栈会带 `MAP_STACK`/其它位，按纯位判断会把它当文件映射直接 EINVAL。
 - `mmap` 日志扩到 40 条并覆盖匿名映射与 `mprotect`（`flags=0xDEAD` 标记），只在
   `elf pthread` 失败时 dump，给下一步定位用。
-- **[N5.5 已知问题] 云构建环境上 glibc pthread 起不来**：`elf pthread` / `elf pthreadbig`
-  都在 `pthread_create` 里 #PF（`rip=libc+0x95696`，`cr2` 落在 mmap 出来的线程栈边界外），
-  进程被 kill。已经用 N5.4c 基线 ISO（只加 stat 修复）复现，**同样的崩法**，所以不是
-  N5.4d / N5.5 的回归，而是这台 Ubuntu 22.04 构建机上的 libc 行为。`elf mmapbig`、
-  `elf so`、`elf minitest` 都正常，`elf ptest` 打印 `attr size=2MB`、8MB mmap 两端都能写。
-  本机 WSL 上 N5.2 是 PASS 的，回本机后第一件事就是重编再跑 `elf pthread` 复验。
+- **[N5.5 双环境验收完成] 本机（WSL2 Ubuntu，glibc 2.43）QEMU + VirtualBox 六项全 PASS**：
+  `elf pthread`（N5.1）、`elf pthreadbig`（N5.2，8MB 栈）、`elf minitest`（N5.5）、
+  `elf sigtest`（N5.4d）、`elf eventtest`（N5.4c，DNS 61 字节）、`elf timerfdtest`（N5.4d）。
+  VirtualBox 截图 `build/m25_verify/n55_vbox_[0-5].png`，QEMU 截图
+  `loc_[0-3].png` + `n5_5b_local_pthread.png`。
+- **pthread 的结论**：不是内核 bug，是 **libc 版本差**。本机 glibc 2.43 下
+  `pthread_create` 完全正常；云主机 Ubuntu 22.04 的 **glibc 2.35** 走另一条
+  `allocate_stack` 计算，`mem + size - 0x9c0` 之后落在 mmap 边界外一页。同一个内核
+  换 2.43 的 libc 就没事，所以**云主机构建的 ISO 跑 pthread 会崩、本机 ISO 不会**。
+  交付以本机 ISO 为准。
+- **[N5.5 云端已知问题，仅影响云构建 ISO] glibc 2.35 上 pthread 起不来**：`elf pthread` /
+  `elf pthreadbig` 在 `pthread_create` 里 #PF（`rip=libc+0x95696`，`cr2` 落在 mmap
+  边界外），进程被 kill。N5.4c 基线 ISO 同样崩，不是 N5.4d/N5.5 的回归。
+  `elf mmapbig`、`elf so`、`elf minitest` 都正常；`elf ptest` 打印 `attr size=2MB`、
+  8MB mmap 两端可写。
 - N5.5 附带加固：`task_fault()` 打印 `[rbp]` / `ret` 之前先用 `vmm_probe()` 查页表，
   以前用户区里没映射的地址会让**内核自己**#PF 打成 `KERNEL PANIC`（pthread 崩溃就这么
   把机器打死过一次），现在只杀那一个任务、机器继续跑。
