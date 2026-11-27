@@ -245,8 +245,8 @@ static uint64_t wc_super_size(uint64_t base, uint64_t bytes, uint64_t max_over)
 uint64_t mtrr_wc_range(uint64_t base, uint64_t bytes)
 {
     uint64_t cap, def, end, covered = 0ull;
-    uint64_t super_sz, plan_end;
-    uint32_t vcnt, i, wc_blocks;
+    uint64_t super_sz;
+    uint32_t vcnt, i;
 
     if (bytes == 0ull) {
         return 0ull;
@@ -259,58 +259,33 @@ uint64_t mtrr_wc_range(uint64_t base, uint64_t bytes)
     def = rdmsr64(MSR_MTRR_DEF_TYPE);
     end = base + bytes;
 
-    /* 先挑覆盖方案：优先一条对齐的大 MTRR，多盖 <=16MB 就接受。帧缓冲基本都落在显卡
-     * aperture 里，多标的这点也是显存，不会伤到设备寄存器。一条盖不住就退回逐块拼。 */
-    super_sz = wc_super_size(base, bytes, 16ull * 1024ull * 1024ull);
-    if (super_sz != 0ull) {
-        plan_end = base + super_sz;
-        wc_blocks = 1u;
-    } else {
-        plan_end = end;
-        wc_blocks = blocks_needed(base, end);
-    }
-    if (wc_blocks == 0u) {
-        return 0ull;
-    }
+    /* 先挑覆盖方案：优先一条对齐的大 MTRR。帧缓冲基本都落在显卡 aperture 里，
+     * 多标的这点也是显存，不会伤到设备寄存器 —— 但富余也别太大，
+     * 16MB 以内足够把常见分辨率收成一条，再大就有踩到别的设备 BAR 的风险。 */
+    /* 只允许"刚好装下"的一条 MTRR（max_over = 0）。绝不多罩一个字节：
+     * 帧缓冲前后就是显卡的寄存器 BAR / GTT，多罩 16MB 就可能把显示控制寄存器
+     * 标成 WC，显示引擎立刻不扫屏 —— 表现就是全黑。 */
+    super_sz = wc_super_size(base, bytes, 0ull);
 
-    /* 第二步，处理跟帧缓冲重叠的固件 UC 项。x86 的内存类型是"MTRR 里最严格的那条胜出"，
-     * 固件给 MMIO 留的 UC 项只要压在这段上，页表里的 PAT=WC 就完全失效。做法是把那条腾出来，
-     * 先把它落在帧缓冲外面的部分用 UC 补回去。顺序不能反：得先保证别的 MMIO 仍然不可缓存，
-     * 最后再谈 WC 加速。槽不够就整条不动，宁可慢，也不拿错的类型罩住别处。 */
+    /* 安全第一：只要这段已经落在任何一条已有的 MTRR 里，就完全不动它。
+     *
+     * 之前的版本会"把固件那条 UC 腾出来、再把落在帧缓冲外面的部分补回去"，
+     * 真机上直接一片黑 —— 固件给 MMIO 空洞留的 MTRR 往往不只罩着显存，
+     * 还罩着显示控制器/PCIe 配置窗口，动它等于把别的设备寄存器变成可缓存。
+     * 所以现在只有"完全没人管这段"时才插一条自己的 WC，绝不改动别人的项。 */
     for (i = 0u; i < vcnt; ++i) {
         uint64_t b = rdmsr64(MSR_PHYBASE0 + 2u * i);
         uint64_t m = rdmsr64(MSR_PHYMASK0 + 2u * i);
-        uint64_t s, sz, e2, need;
+        uint64_t s, sz, e2;
 
         if ((m & MTRR_VALID) == 0ull) {
-            continue;
-        }
-        if ((b & MTRR_TYPE_MASK) != MTRR_TYPE_UC) {
             continue;
         }
         s = b & PHYS_MASK_BITS;
         sz = mtrr_entry_size(m);
         e2 = s + sz;
-        if (e2 <= base || s >= end) {
-            continue;                       /* 跟帧缓冲不重叠 */
-        }
-        need = 0u;
-        if (s < base) {
-            need += blocks_needed(s, base);
-        }
-        if (e2 > plan_end) {
-            need += blocks_needed(plan_end, e2);
-        }
-        if (free_slots(vcnt) + 1u < need + wc_blocks) {
-            continue;                       /* 腾出来也补不回去，跳过 */
-        }
-        wrmsr64(MSR_PHYBASE0 + 2u * i, 0ull);
-        wrmsr64(MSR_PHYMASK0 + 2u * i, 0ull);
-        if (s < base) {
-            (void)cover_range(vcnt, s, base, MTRR_TYPE_UC);
-        }
-        if (e2 > plan_end) {
-            (void)cover_range(vcnt, plan_end, e2, MTRR_TYPE_UC);
+        if (e2 > base && s < end) {
+            return 0ull;                    /* 有重叠：放弃，保持固件原样 */
         }
     }
 

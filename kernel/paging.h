@@ -30,4 +30,9 @@ int paging_map_2mb_range(uint64_t phys, uint64_t bytes);
  * 真机 2880x1800x32 一屏 20MB，走默认的 UC 会让滚屏/重绘慢到没法用。 */
 int paging_map_2mb_range_type(uint64_t phys, uint64_t bytes, int wc);
 
+/* [ADD] M38 诊断：最近一次 2MB 映射失败的原因
+ * 0 = 成功，3 = PD 静态池耗尽，4 = 长度溢出，5 = PDPT 静态池耗尽
+ * （M38 起支持任意 64 位物理地址，不再有"必须低于 512GB"的限制） */
+extern int g_map_last_error;
+
 #endif /* ZH_OS_PAGING_H */

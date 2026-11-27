@@ -7,6 +7,22 @@
 #include "../mm/phys.h"
 #include "../shell/shell.h"
 
+/* [N5.2c] ELF 装载器只会把 PT_LOAD 段放进低 64MB 窗口（解释器在 +0x300000），
+ * 所以 touched 位图只需覆盖 VMM_USER_SPAN，16384 页 = 2048 字节，留在内核栈上。
+ * 1GB arena 的堆区由 mmap/brk 按需处理，不走这里。 */
+#define ELF_TOUCHED_PAGES  (VMM_USER_SPAN / VMM_PAGE_SIZE)
+#define ELF_TOUCHED_BYTES  ((ELF_TOUCHED_PAGES + 7u) / 8u)
+
+static int elf_touched_test(const uint8_t *bits, uint64_t page)
+{
+    return (bits[page >> 3] & (uint8_t)(1u << (page & 7u))) != 0u;
+}
+
+static void elf_touched_mark(uint8_t *bits, uint64_t page)
+{
+    bits[page >> 3] |= (uint8_t)(1u << (page & 7u));
+}
+
 /*
  * ELF64 的两个结构，按 System V ABI 的磁盘布局原样定义（不要压实、不要加 packed：
  * 这个布局天然是对齐的，sizeof 应当正好是 64 / 56 字节，下面有编译期断言）。
@@ -43,11 +59,54 @@ typedef struct {
 typedef char elf_ehdr_size_check[(sizeof(elf64_ehdr_t) == 64u) ? 1 : -1];
 typedef char elf_phdr_size_check[(sizeof(elf64_phdr_t) == 56u) ? 1 : -1];
 
+typedef struct {
+    int64_t  d_tag;
+    uint64_t d_val;
+} elf64_dyn_t;
+
+typedef struct {
+    uint64_t r_offset;
+    uint64_t r_info;
+    int64_t  r_addend;
+} elf64_rela_t;
+
+typedef struct {
+    uint64_t r_offset;
+    uint64_t r_info;
+} elf64_rel_t;
+
+typedef char elf_dyn_size_check[(sizeof(elf64_dyn_t) == 16u) ? 1 : -1];
+typedef char elf_rela_size_check[(sizeof(elf64_rela_t) == 24u) ? 1 : -1];
+typedef char elf_rel_size_check[(sizeof(elf64_rel_t) == 16u) ? 1 : -1];
+
 #define PT_LOAD     1u
+#define PT_DYNAMIC  2u
+#define PT_INTERP   3u
 #define ET_EXEC     2u
+#define ET_DYN      3u
 #define EM_X86_64   0x3Eu
 #define ELFCLASS64  2u
 #define ELFDATA2LSB 1u
+
+/* N4：x86_64 动态表里内核当前能自己处理的项。 */
+#define DT_NULL      0u
+#define DT_NEEDED    1u
+#define DT_PLTRELSZ  2u
+#define DT_RELA      7u
+#define DT_RELASZ    8u
+#define DT_RELAENT   9u
+#define DT_REL       17u
+#define DT_RELSZ     18u
+#define DT_RELENT    19u
+#define DT_PLTREL    20u
+#define DT_JMPREL    23u
+#define DT_RELACOUNT 0x6FFFFFF9u
+#define DT_RELR      0x24u
+#define DT_RELRSZ    0x23u
+#define DT_FLAGS_1   0x6FFFFFFBu
+
+#define R_X86_64_RELATIVE 8u
+#define R_X86_64_IRELATIVE 37u
 
 #define PAGE_MASK_4K 0xFFFULL
 
@@ -80,6 +139,289 @@ static void zero_bytes(uint8_t *dst, uint64_t n)
     for (i = 0u; i < n; ++i) {
         dst[i] = 0u;
     }
+}
+
+/* N4：在目标地址空间里按 8 字节读写。页面用恒等映射，所以 pa 可以直接解引用。
+ * 只用于动态表/重定位表这种必然落在已装入 PT_LOAD 页里的结构。 */
+static int image_read_u64(vmm_space_t *space, uint64_t va, uint64_t *out)
+{
+    uint64_t pa;
+    uint64_t off;
+
+    if (space == (vmm_space_t *)0 || out == (uint64_t *)0) {
+        return -1;
+    }
+    off = va & (VMM_PAGE_SIZE - 1u);
+    if (off > VMM_PAGE_SIZE - 8u) {
+        return -1;
+    }
+    pa = vmm_probe(space, va & ~(VMM_PAGE_SIZE - 1u));
+    if (pa == 0u) {
+        return -1;
+    }
+    *out = *(const uint64_t *)(uintptr_t)(pa + off);
+    return 0;
+}
+
+static int image_write_u64(vmm_space_t *space, uint64_t va, uint64_t value)
+{
+    uint64_t pa;
+    uint64_t off;
+
+    if (space == (vmm_space_t *)0) {
+        return -1;
+    }
+    off = va & (VMM_PAGE_SIZE - 1u);
+    if (off > VMM_PAGE_SIZE - 8u) {
+        return -1;
+    }
+    pa = vmm_probe(space, va & ~(VMM_PAGE_SIZE - 1u));
+    if (pa == 0u) {
+        return -1;
+    }
+    *(uint64_t *)(uintptr_t)(pa + off) = value;
+    return 0;
+}
+
+/* 把动态段里的一张 RELA/REL 表逐条处理。只接受 R_X86_64_RELATIVE；
+ * GLOB_DAT / JUMP_SLOT / IRELATIVE 都要 ld.so 或符号表，先记成 unsupported。 */
+static int apply_rela_table(vmm_space_t *space, uint64_t table_va, uint64_t bytes,
+                            uint64_t bias, elf_image_t *img)
+{
+    uint64_t off;
+    uint64_t count;
+
+    if (bytes == 0u) {
+        return 0;
+    }
+    if ((bytes % sizeof(elf64_rela_t)) != 0u) {
+        fail("DT_RELASZ is not a multiple of 24");
+        return -1;
+    }
+    count = bytes / sizeof(elf64_rela_t);
+    for (off = 0u; off < count; ++off) {
+        elf64_rela_t rel;
+        uint32_t type;
+        uint64_t target;
+        uint64_t value;
+
+        if (image_read_u64(space, table_va + off * 24u + 0u, &rel.r_offset) != 0 ||
+            image_read_u64(space, table_va + off * 24u + 8u, &rel.r_info) != 0 ||
+            image_read_u64(space, table_va + off * 24u + 16u, (uint64_t *)(void *)&rel.r_addend) != 0) {
+            fail("relocation table is not mapped");
+            return -1;
+        }
+        type = (uint32_t)(rel.r_info & 0xFFFFFFFFu);
+        if (type == R_X86_64_RELATIVE) {
+            target = bias + rel.r_offset;
+            value = bias + (uint64_t)rel.r_addend;
+            if (image_write_u64(space, target, value) != 0) {
+                fail("relative relocation target is not mapped");
+                return -1;
+            }
+            ++img->relocs;
+        } else if (type == R_X86_64_IRELATIVE) {
+            /* 先把 ifunc 解析器地址填进槽位；ld.so 自己会在合适的时候调用它。 */
+            target = bias + rel.r_offset;
+            value = bias + (uint64_t)rel.r_addend;
+            if (image_write_u64(space, target, value) != 0) {
+                fail("IRELATIVE target is not mapped");
+                return -1;
+            }
+            ++img->relocs;
+        } else {
+            ++img->unsupported_relocs;
+        }
+    }
+    return 0;
+}
+
+/* [N4.2b2b2] DT_RELR：ld.so 用这种紧凑格式给自己和 libc 做相对重定位。
+ * 每个 entry 最高位=1 时是位图（低位地址 + 64 个 8 字节槽），否则是一个直接地址。 */
+static int apply_relr_table(vmm_space_t *space, uint64_t table_va, uint64_t bytes,
+                            uint64_t bias, elf_image_t *img)
+{
+    uint64_t count;
+    uint64_t i;
+    uint64_t where = 0u;
+
+    if (bytes == 0u) {
+        return 0;
+    }
+    if ((bytes % 8u) != 0u) {
+        fail("DT_RELRSZ is not a multiple of 8");
+        return -1;
+    }
+    count = bytes / 8u;
+    for (i = 0u; i < count; ++i) {
+        uint64_t entry;
+        if (image_read_u64(space, table_va + i * 8u, &entry) != 0) {
+            fail("RELR table is not mapped");
+            return -1;
+        }
+        if ((entry & 1u) == 0u) {
+            where = entry;
+            if (image_write_u64(space, bias + where, bias + where) != 0) {
+                fail("RELR target is not mapped");
+                return -1;
+            }
+            ++img->relocs;
+            where += 8u;
+        } else {
+            uint64_t bits = entry >> 1;
+            uint32_t bit;
+            for (bit = 0u; bit < 63u; ++bit) {
+                uint64_t target;
+                if ((bits & (1ull << bit)) == 0u) {
+                    continue;
+                }
+                target = bias + where + (uint64_t)bit * 8u;
+                if (image_write_u64(space, target, target) != 0) {
+                    fail("RELR bitmap target is not mapped");
+                    return -1;
+                }
+                ++img->relocs;
+            }
+            where += 63u * 8u;
+        }
+    }
+    return 0;
+}
+
+static int apply_rel_table(vmm_space_t *space, uint64_t table_va, uint64_t bytes,
+                           uint64_t bias, elf_image_t *img)
+{
+    uint64_t count;
+    uint64_t off;
+
+    if (bytes == 0u) {
+        return 0;
+    }
+    if ((bytes % sizeof(elf64_rel_t)) != 0u) {
+        fail("DT_RELSZ is not a multiple of 16");
+        return -1;
+    }
+    count = bytes / sizeof(elf64_rel_t);
+    for (off = 0u; off < count; ++off) {
+        elf64_rel_t rel;
+        uint32_t type;
+        uint64_t target;
+        uint64_t addend;
+
+        if (image_read_u64(space, table_va + off * 16u + 0u, &rel.r_offset) != 0 ||
+            image_read_u64(space, table_va + off * 16u + 8u, &rel.r_info) != 0) {
+            fail("REL table is not mapped");
+            return -1;
+        }
+        type = (uint32_t)(rel.r_info & 0xFFFFFFFFu);
+        if (type == R_X86_64_RELATIVE) {
+            target = bias + rel.r_offset;
+            if (image_read_u64(space, target, &addend) != 0 ||
+                image_write_u64(space, target, bias + addend) != 0) {
+                fail("REL relative target is not mapped");
+                return -1;
+            }
+            ++img->relocs;
+        } else {
+            ++img->unsupported_relocs;
+        }
+    }
+    return 0;
+}
+
+/* 解析 PT_DYNAMIC。static PIE 的重定位表也在这里，装载完段之后、进 ring3 之前处理。 */
+static int apply_dynamic(vmm_space_t *space, const uint8_t *blob, uint64_t size,
+                         const elf64_ehdr_t *eh, uint64_t bias, int is_interp,
+                         elf_image_t *img)
+{
+    const elf64_phdr_t *dyn_ph = (const elf64_phdr_t *)0;
+    const elf64_dyn_t *dyn;
+    uint64_t dyn_bytes;
+    uint64_t i;
+    uint64_t rela = 0u;
+    uint64_t relasz = 0u;
+    uint64_t rel = 0u;
+    uint64_t relsz = 0u;
+    uint64_t jmprel = 0u;
+    uint64_t pltrelsz = 0u;
+    uint64_t relr = 0u;
+    uint64_t relrsz = 0u;
+    uint32_t has_needed = 0u;
+    uint32_t has_relr = 0u;
+
+    for (i = 0u; i < (uint64_t)eh->e_phnum; ++i) {
+        const elf64_phdr_t *ph =
+            (const elf64_phdr_t *)(const void *)(blob + eh->e_phoff
+                                                 + i * sizeof(elf64_phdr_t));
+        if (ph->p_type == PT_DYNAMIC) {
+            dyn_ph = ph;
+            break;
+        }
+    }
+    if (dyn_ph == (const elf64_phdr_t *)0) {
+        return 0;   /* 没有动态段：普通 ET_EXEC / 静态 ET_DYN 不需要重定位 */
+    }
+    if (dyn_ph->p_offset + dyn_ph->p_filesz > size ||
+        (dyn_ph->p_filesz % sizeof(elf64_dyn_t)) != 0u) {
+        fail("PT_DYNAMIC outside the file or misaligned");
+        return -1;
+    }
+    dyn = (const elf64_dyn_t *)(const void *)(blob + dyn_ph->p_offset);
+    dyn_bytes = dyn_ph->p_filesz / sizeof(elf64_dyn_t);
+
+    for (i = 0u; i < dyn_bytes; ++i) {
+        switch ((uint32_t)dyn[i].d_tag) {
+        case DT_NULL:      i = dyn_bytes; break;
+        case DT_NEEDED:    has_needed = 1u; break;
+        case DT_RELA:      rela = dyn[i].d_val; break;
+        case DT_RELASZ:    relasz = dyn[i].d_val; break;
+        case DT_REL:       rel = dyn[i].d_val; break;
+        case DT_RELSZ:     relsz = dyn[i].d_val; break;
+        case DT_JMPREL:    jmprel = dyn[i].d_val; break;
+        case DT_PLTRELSZ:  pltrelsz = dyn[i].d_val; break;
+        case DT_RELR:      relr = dyn[i].d_val; has_relr = 1u; break;
+        case DT_RELRSZ:    relrsz = dyn[i].d_val; break;
+        case DT_RELACOUNT: break;   /* 只是优化提示，逐条扫描即可 */
+        default: break;
+        }
+        if (i == dyn_bytes) {
+            break;   /* DT_NULL 已经把 i 推到末尾，不要再读下一项 */
+        }
+    }
+
+    if (has_needed != 0u && img->has_interp == 0u && is_interp == 0) {
+        fail("DT_NEEDED needs a dynamic linker (N4.2)");
+        return -1;
+    }
+    if (jmprel != 0u && pltrelsz != 0u && img->has_interp == 0u && is_interp == 0) {
+        fail("PLT relocations need a dynamic linker (N4.2)");
+        return -1;
+    }
+    /* 真 ld.so（带 DT_RELR）会自己从 _dl_start 开始做重定位。
+     * 内核如果再替它做一遍，RELATIVE 会被加两次基址，_rtld_global_ro 里的函数指针就飞了。 */
+    if (is_interp != 0 && has_relr != 0u) {
+        return 0;
+    }
+    if (rela != 0u && relasz != 0u) {
+        if (apply_rela_table(space, bias + rela, relasz, bias, img) != 0) {
+            return -1;
+        }
+    }
+    if (rel != 0u && relsz != 0u) {
+        if (apply_rel_table(space, bias + rel, relsz, bias, img) != 0) {
+            return -1;
+        }
+    }
+    if (relr != 0u && relrsz != 0u) {
+        if (apply_relr_table(space, bias + relr, relrsz, bias, img) != 0) {
+            return -1;
+        }
+    }
+    if (img->unsupported_relocs != 0u && img->has_interp == 0u && is_interp == 0) {
+        fail("symbol/IRELATIVE relocations need a dynamic linker (N4.2)");
+        return -1;
+    }
+    return 0;
 }
 
 /* 紧凑十六进制：0x40000000 而不是 0x0000000040000000 ， VGA 只有 80 列，
@@ -131,7 +473,7 @@ void elf_report(const uint8_t *blob, uint64_t size)
     sh_newline();
     sh_print(SH_PLAIN, "  type      : ");
     sh_print_u32(SH_PLAIN, (uint32_t)eh->e_type);
-    sh_print(SH_PLAIN, " (2=ET_EXEC)  machine=");
+    sh_print(SH_PLAIN, " (2=ET_EXEC, 3=ET_DYN)  machine=");
     sh_print_u32(SH_PLAIN, (uint32_t)eh->e_machine);
     sh_println(SH_PLAIN, " (0x3e=EM_X86_64)");
     sh_print(SH_PLAIN, "  entry     : ");
@@ -178,13 +520,15 @@ void elf_report(const uint8_t *blob, uint64_t size)
     }
 }
 
-int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
-                  elf_image_t *img)
+int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
+                uint64_t base_hint, int is_interp, elf_image_t *img)
 {
     const elf64_ehdr_t *eh = (const elf64_ehdr_t *)(const void *)blob;
-    /* 512 字节，标记"这一次装载里哪些页已经被清过"，避免同一页被两个段重复清。 */
-    uint8_t touched[VMM_ENTRIES];
+    /* [N5.2] 位图标记“这一次装载里哪些页已经被清过”，避免同一页被两个段重复清。 */
+    uint8_t touched[ELF_TOUCHED_BYTES];
+    uint64_t bias = 0u;
     uint32_t i;
+    uint32_t has_interp = 0u;
 
     if (space == (vmm_space_t *)0 || blob == (const uint8_t *)0 || img == (elf_image_t *)0) {
         fail("bad argument");
@@ -207,8 +551,8 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
         fail("not little endian");
         return -1;
     }
-    if (eh->e_type != ET_EXEC) {
-        fail("not ET_EXEC (no PIE/dynamic support yet)");
+    if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) {
+        fail("not ET_EXEC or ET_DYN (PIE)");
         return -1;
     }
     if (eh->e_machine != EM_X86_64) {
@@ -227,21 +571,89 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
         fail("program header table outside the file");
         return -1;
     }
-    if (eh->e_entry < VMM_USER_BASE ||
-        eh->e_entry >= VMM_USER_BASE + VMM_USER_SPAN) {
-        fail("entry point outside the user window");
-        return -1;
+    if (eh->e_type == ET_DYN) {
+        /* PIE/共享库：链接时从 0 开始，按调用者给的 base 装。
+         * 以前固定装 0x40000000，装第二个 ET_DYN 就会和 main 重叠。 */
+        if ((base_hint & PAGE_MASK_4K) != 0u ||
+            base_hint < VMM_USER_BASE ||
+            base_hint >= VMM_USER_BASE + VMM_USER_SPAN) {
+            fail("ET_DYN base outside the user window");
+            return -1;
+        }
+        bias = base_hint;
+        if (eh->e_entry >= VMM_USER_SPAN ||
+            base_hint + eh->e_entry >= VMM_USER_BASE + VMM_USER_SPAN) {
+            fail("PIE entry point outside the user window");
+            return -1;
+        }
+    } else {
+        if (eh->e_entry < VMM_USER_BASE ||
+            eh->e_entry >= VMM_USER_BASE + VMM_USER_SPAN) {
+            fail("entry point outside the user window");
+            return -1;
+        }
     }
 
     zero_bytes((uint8_t *)(void *)touched, (uint64_t)sizeof(touched));
 
-    img->entry = eh->e_entry;
+    img->entry = bias + eh->e_entry;
     img->segments = 0u;
     img->pages = 0u;
     img->file_bytes = 0u;
     img->mem_bytes = 0u;
     img->has_bss = 0u;
     img->demand_pages = 0u;   /* [M16] */
+    img->is_pie = (eh->e_type == ET_DYN) ? 1u : 0u;
+    img->relocs = 0u;
+    img->unsupported_relocs = 0u;
+    img->load_bias = bias;
+    img->phdr = 0u;
+    img->phent = (uint32_t)sizeof(elf64_phdr_t);
+    img->phnum = (uint32_t)eh->e_phnum;
+    img->has_interp = 0u;
+    img->interp[0] = '\0';
+    img->load_base = 0u;
+    img->main_entry = img->entry;
+    img->interp_base = 0u;
+    img->interp_entry = 0u;
+
+    /* AT_PHDR 不是文件偏移，而是程序头表装进内存后的虚拟地址：
+     * 找到包含 e_phoff 的 PT_LOAD，用它做 offset -> vaddr 的映射。 */
+    for (i = 0u; i < (uint32_t)eh->e_phnum; ++i) {
+        const elf64_phdr_t *ph =
+            (const elf64_phdr_t *)(const void *)(blob + eh->e_phoff
+                                                 + (uint64_t)i * sizeof(elf64_phdr_t));
+        if (ph->p_type == PT_LOAD && eh->e_phoff >= ph->p_offset &&
+            eh->e_phoff < ph->p_offset + ph->p_filesz) {
+            img->phdr = bias + ph->p_vaddr + (eh->e_phoff - ph->p_offset);
+            break;
+        }
+    }
+
+    /* N4：PT_INTERP 的装载是下一小步（需要同时映射 ld.so 和共享库），
+     * 这里先识别并明确拒绝，不能让动态可执行文件悄悄跑错。 */
+    for (i = 0u; i < (uint32_t)eh->e_phnum; ++i) {
+        const elf64_phdr_t *ph =
+            (const elf64_phdr_t *)(const void *)(blob + eh->e_phoff
+                                                 + (uint64_t)i * sizeof(elf64_phdr_t));
+        if (ph->p_type == PT_INTERP) {
+            uint64_t n = ph->p_filesz;
+            uint32_t j;
+            if (n >= sizeof(img->interp)) {
+                n = sizeof(img->interp) - 1u;
+            }
+            for (j = 0u; j < (uint32_t)n; ++j) {
+                img->interp[j] = (char)blob[ph->p_offset + j];
+            }
+            img->interp[n] = '\0';
+            has_interp = 1u;
+            img->has_interp = 1u;
+        }
+    }
+    if (has_interp != 0u) {
+        /* N4.2b：PT_INTERP 由 task_create_elf_dyn() 装载另一个 blob；
+         * 这里只负责把路径记下来，不假装已经能跑动态 glibc。 */
+    }
 
     for (i = 0u; i < (uint32_t)eh->e_phnum; ++i) {
         const elf64_phdr_t *ph =
@@ -258,19 +670,32 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
             fail("PT_LOAD extends past end of file");
             return -1;
         }
-        if (ph->p_vaddr < VMM_USER_BASE ||
-            ph->p_vaddr + ph->p_memsz > VMM_USER_BASE + VMM_USER_SPAN) {
+        if (eh->e_type == ET_DYN) {
+            if ((ph->p_vaddr & ~PAGE_MASK_4K) + ph->p_memsz +
+                    PAGE_MASK_4K + 1u > VMM_USER_SPAN ||
+                (bias - VMM_USER_BASE) + (ph->p_vaddr & ~PAGE_MASK_4K) +
+                    ph->p_memsz + PAGE_MASK_4K + 1u > VMM_USER_SPAN) {
+                fail("PIE PT_LOAD outside the user window");
+                return -1;
+            }
+        } else if (ph->p_vaddr < VMM_USER_BASE ||
+                   ph->p_vaddr + ph->p_memsz > VMM_USER_BASE + VMM_USER_SPAN) {
             fail("PT_LOAD outside the user window");
             return -1;
         }
 
-        /* 按页覆盖 [vaddr, vaddr+memsz)，第一页和最后一页都要向下/向上取整。 */
-        seg_start = ph->p_vaddr & ~PAGE_MASK_4K;
-        seg_end = (ph->p_vaddr + ph->p_memsz + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+        /* 按页覆盖 [vaddr, vaddr+memsz)，第一页和最后一页都要向下/向上取整。
+         * seg_start 是"装到本进程后的虚拟地址"，seg_va 才是链接时的地址。 */
+        seg_start = bias + (ph->p_vaddr & ~PAGE_MASK_4K);
+        seg_end = bias + ((ph->p_vaddr + ph->p_memsz + PAGE_MASK_4K) & ~PAGE_MASK_4K);
+        if (img->load_base == 0u || seg_start < img->load_base) {
+            img->load_base = seg_start;
+        }
 
         for (va = seg_start; va < seg_end; va += VMM_PAGE_SIZE) {
             const uint32_t index = (uint32_t)((va - VMM_USER_BASE) >> 12);
-            uint64_t pa = vmm_probe(space, va);
+            const uint64_t seg_va = va - bias;
+            uint64_t pa;
             uint8_t *page;
             uint64_t copy_from;
             uint64_t copy_to;
@@ -279,11 +704,16 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
             uint64_t have_from;
             uint64_t have_to;
 
+            if (index >= (uint32_t)ELF_TOUCHED_PAGES) {
+                fail("PT_LOAD is outside the user address window");
+                return -1;
+            }
+            pa = vmm_probe(space, va);
             /* [ADD] M16：这一页有没有来自文件的内容？
              * have_from/have_to 是"本页 ∩ [p_vaddr, p_vaddr+p_filesz)" 的区间，
              * 空区间（have_to <= have_from）就是纯 .bss 页 ， 它的内容只有"零"。 */
-            have_from = (va > ph->p_vaddr) ? va : ph->p_vaddr;
-            have_to = va + VMM_PAGE_SIZE;
+            have_from = (seg_va > ph->p_vaddr) ? seg_va : ph->p_vaddr;
+            have_to = seg_va + VMM_PAGE_SIZE;
             if (have_to > ph->p_vaddr + ph->p_filesz) {
                 have_to = ph->p_vaddr + ph->p_filesz;
             }
@@ -294,7 +724,7 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
              * #PF，vmm_page_fault() 那一刻才给一帧（分配器返回的帧本身就是零）。
              * 这就是为什么装载 64KB 的 .bss 程序不用真的付 64KB 物理内存。
              */
-            if (pa == 0u && touched[index] == 0u && have_to <= have_from) {
+            if (pa == 0u && !elf_touched_test(touched, index) && have_to <= have_from) {
                 if (vmm_space_want(space, va, VMM_PAGE_SIZE, VMM_WANT_WRITE) == 0) {
                     /* 注意：不加 img->pages ， 这一页并没有被映射，
                      * 它只是"将来会存在"。mapped 与 on-demand 是两个账本。 */
@@ -326,34 +756,34 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
 
             /* 同一页可能被相邻段共享：只在本次装载里第一次碰到它时清零，
              * 否则会把前一个段刚拷进去的内容抹掉。 */
-            if (touched[index] == 0u) {
+            if (!elf_touched_test(touched, index)) {
                 zero_bytes(page, VMM_PAGE_SIZE);
-                touched[index] = 1u;
+                elf_touched_mark(touched, index);
             }
 
             /* 1) 把文件里的 p_filesz 字节按页切段拷进去 */
-            copy_from = (va > ph->p_vaddr) ? va : ph->p_vaddr;
-            copy_to = va + VMM_PAGE_SIZE;
+            copy_from = (seg_va > ph->p_vaddr) ? seg_va : ph->p_vaddr;
+            copy_to = seg_va + VMM_PAGE_SIZE;
             if (copy_to > ph->p_vaddr + ph->p_filesz) {
                 copy_to = ph->p_vaddr + ph->p_filesz;
             }
             if (copy_to > copy_from) {
-                copy_bytes(page + (copy_from - va),
+                copy_bytes(page + (copy_from - seg_va),
                            blob + ph->p_offset + (copy_from - ph->p_vaddr),
                            copy_to - copy_from);
             }
 
             /* 2) p_memsz 超出 p_filesz 的部分（.bss）清零 */
-            zero_from = va;
+            zero_from = seg_va;
             if (zero_from < ph->p_vaddr + ph->p_filesz) {
                 zero_from = ph->p_vaddr + ph->p_filesz;
             }
-            zero_to = va + VMM_PAGE_SIZE;
+            zero_to = seg_va + VMM_PAGE_SIZE;
             if (zero_to > ph->p_vaddr + ph->p_memsz) {
                 zero_to = ph->p_vaddr + ph->p_memsz;
             }
             if (zero_to > zero_from) {
-                zero_bytes(page + (zero_from - va), zero_to - zero_from);
+                zero_bytes(page + (zero_from - seg_va), zero_to - zero_from);
             }
         }
 
@@ -370,6 +800,18 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
         return -1;
     }
 
+    /* N4：static PIE 的 .rela.dyn 必须在进 ring3 前落到内存里；
+     * 这一步只处理相对重定位，真正的 ld.so 是 N4.2。 */
+    if (apply_dynamic(space, blob, size, eh, bias, is_interp, img) != 0) {
+        return -1;
+    }
+
     g_elf_err = "ok";
     return 0;
+}
+
+int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
+                  elf_image_t *img)
+{
+    return elf_load_at(space, blob, size, VMM_USER_BASE, 0, img);
 }

@@ -97,11 +97,15 @@ uint64_t paging_get_cr3(void)
 /* 页表本身从内核 .bss 里的静态池拿（内核镜像在 1MB 处，VA==PA，所以     */
 /* 直接把指针当物理地址填进页表是安全的）。                              */
 
-#define MAP_PD_POOL 8u    /* 最多 8 张页目录 = 8GB 覆盖，够用 */
+#define MAP_PD_POOL 32u   /* 每张页目录覆盖 1GB；32 张 = 32GB 的映射窗口 */
+#define MAP_PDPT_POOL 8u  /* 每张 PDPT 覆盖 512GB，8 张 = 4TB 地址空间 */
 #define PHYS_ADDR_MASK 0x000FFFFFFFFFF000ull
 
 static uint64_t pd_pool[MAP_PD_POOL][512] __attribute__((aligned(PAGE_SIZE)));
 static uint32_t pd_pool_used = 0u;
+static uint64_t pdpt_pool[MAP_PDPT_POOL][512] __attribute__((aligned(PAGE_SIZE)));
+static uint32_t pdpt_pool_used = 0u;
+int g_map_last_error = 0;   /* [ADD] M38 诊断：3=PD池耗尽 4=长度溢出 5=PDPT池耗尽 */   /* [ADD] M38 诊断：1=超出低512GB 2=无PML4 3=PD池耗尽 */
 
 static void invlpg_one(uint64_t va)
 {
@@ -144,31 +148,46 @@ int paging_map_2mb_range_type(uint64_t phys, uint64_t bytes, int wc)
     uint64_t start = phys & ~(PAGE_2MB - 1ull);
     uint64_t end = phys + bytes - 1ull;
     uint64_t addr;
-    uint64_t *pdpt_ptr;
 
     if (bytes == 0ull) {
         return 1;
     }
-    /* 只处理 PML4[0] 覆盖的 512GB（低半区），帧缓冲不会跑到那边去 */
-    if ((start >> 39) != 0ull || (end >> 39) != 0ull) {
+    g_map_last_error = 0;
+    /* 溢出保护：phys + bytes 越过 2^64 就直接拒绝 */
+    if (end < start) {
+        g_map_last_error = 4;
         return 0;
     }
-    if ((pml4[0] & PAGE_PRESENT) == 0ull) {
-        return 0;
-    }
-    pdpt_ptr = (uint64_t *)(uintptr_t)(pml4[0] & PHYS_ADDR_MASK);
 
     if (wc) {
         enable_pat_wc4();
     }
 
-    for (addr = start; addr <= end; addr += PAGE_2MB) {
+    /* [ADD] M38：不再限制在 PML4[0]（低 512GB）。真机 NVMe 的 64 位 BAR
+     * 常被固件放到 4GB 以上很远的地方（QEMU/OVMF 给到 48GB，笔记本上更高），
+     * 所以按 PML4 索引分配 PDPT，任何 64 位物理地址都能恒等映射。 */
+    for (addr = start; ; addr += PAGE_2MB) {
+        uint32_t i4 = (uint32_t)((addr >> 39) & 511ull);
         uint32_t i3 = (uint32_t)((addr >> 30) & 511ull);
         uint32_t i2 = (uint32_t)((addr >> 21) & 511ull);
+        uint64_t *pdpt_ptr;
         uint64_t *pd_ptr;
+
+        if ((pml4[i4] & PAGE_PRESENT) == 0ull) {
+            if (pdpt_pool_used >= MAP_PDPT_POOL) {
+                g_map_last_error = 5;
+                return 0;
+            }
+            pdpt_ptr = pdpt_pool[pdpt_pool_used++];
+            zero_table(pdpt_ptr);
+            pml4[i4] = (uint64_t)(uintptr_t)pdpt_ptr | PAGE_PRESENT | PAGE_WRITABLE;
+        } else {
+            pdpt_ptr = (uint64_t *)(uintptr_t)(pml4[i4] & PHYS_ADDR_MASK);
+        }
 
         if ((pdpt_ptr[i3] & PAGE_PRESENT) == 0ull) {
             if (pd_pool_used >= MAP_PD_POOL) {
+                g_map_last_error = 3;
                 return 0;
             }
             pd_ptr = pd_pool[pd_pool_used++];
@@ -176,15 +195,22 @@ int paging_map_2mb_range_type(uint64_t phys, uint64_t bytes, int wc)
             pdpt_ptr[i3] = (uint64_t)(uintptr_t)pd_ptr | PAGE_PRESENT | PAGE_WRITABLE;
         }
         pd_ptr = (uint64_t *)(uintptr_t)(pdpt_ptr[i3] & PHYS_ADDR_MASK);
-        if ((pd_ptr[i2] & PAGE_PRESENT) == 0ull || wc) {
-            uint64_t flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE;
-            if (wc) {
-                flags |= PAGE_PAT;     /* 大页的 bit 12 = PAT，指向 PA4=WC */
+
+        /* 已映射过的页也要允许"改内存类型"：wc=1 时补 PAT 位，wc=0 时摘掉，
+         * 否则 wc off 关不掉（旧项带 PAT，新项又被 !present 挡住）。 */
+        {
+            uint64_t want_pat = wc ? PAGE_PAT : 0ull;
+            if ((pd_ptr[i2] & PAGE_PRESENT) == 0ull ||
+                (pd_ptr[i2] & PAGE_PAT) != want_pat) {
+                uint64_t flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE | want_pat;
+                pd_ptr[i2] = (addr & ~(PAGE_2MB - 1ull)) | flags;
             }
-            pd_ptr[i2] = (addr & ~(PAGE_2MB - 1ull)) | flags;
         }
         invlpg_one(addr);
-        if (addr >= (0xFFFFFFFFull - PAGE_2MB)) {
+        if (addr >= end) {
+            break;
+        }
+        if (addr >= (0xFFFFFFFFFFFFFFFFull - PAGE_2MB)) {
             break;
         }
     }

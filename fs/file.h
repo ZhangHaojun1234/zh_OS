@@ -8,11 +8,19 @@
 
 #include <stdint.h>
 
-#define ZH_MAX_FDS 8   /* 每进程最多同时打开 8 个 */
+#define ZH_MAX_FDS 32   /* 每进程最多同时打开 32 个（N2.4 扩容，给 Chromium 的 fd 留余量） */
+
+/* fd 表项类型：Linux 里 fd 可以指普通文件、目录、socket、epoll 等，
+ * 这里用 kind 区分，node 的含意随 kind 变。 */
+#define ZH_FD_FREE   0u
+#define ZH_FD_FILE   1u
+#define ZH_FD_DIR    2u
+#define ZH_FD_SOCKET 3u
 
 typedef struct {
     uint32_t used;        /* 0 = 这个 fd 空闲 */
-    void    *node;        /* 指向 ramfs_node_t（实际类型在 fs/file.c 里转） */
+    uint32_t kind;        /* ZH_FD_*，决定 node 指的是什么 */
+    void    *node;        /* kind=FILE/DIR 时指向 ramfs_node_t；SOCKET 时指向 socket 槽 */
     uint64_t off;         /* 当前读偏移，read 后自动前移 */
 } zfile_t;
 
@@ -28,17 +36,33 @@ int file_open(zfile_t *tab, int n, const char *path);
 /* 从 fd 当前偏移读最多 maxlen 字节进内核缓冲，返回实际读到的字节数（0 = EOF），失败 -1。 */
 int64_t file_read(zfile_t *tab, int n, int fd, uint8_t *buf, uint64_t maxlen);
 
+/* [N4.2b2b2] pread64：按显式 offset 读，不改 fd 的当前偏移。 */
+int64_t file_read_at(zfile_t *tab, int n, int fd, uint8_t *buf, uint64_t maxlen,
+                     uint64_t off);
+
 /* 关闭 fd：成功 0，失败 -1（fd 非法或本来就空闲）。 */
 int file_close(zfile_t *tab, int n, int fd);
 
 /* [M10] creat：父目录可写才成功；新建或清空，返回写模式的 fd，失败 -1。 */
 int file_creat(zfile_t *tab, int n, const char *path);
 
+/* [N3] 以目录身份打开：getdents64 需要枚举目录，file_open 只收文件。 */
+int file_open_dir(zfile_t *tab, int n, const char *path);
+
+/* [N3] memfd_create：分配一个匿名文件节点并占一个 fd。 */
+int file_create_anon(zfile_t *tab, int n);
+
 /* [M10] 向 fd 追加写：成功返回写入的字节数，失败 -1（fd 非法 / 只读 / 无权限）。 */
 int64_t file_append(zfile_t *tab, int n, int fd, const uint8_t *buf, uint64_t len);
 
 /* 文件大小（字节），fd 非法返回 0。 */
 uint64_t file_size(zfile_t *tab, int n, int fd);
+
+/* [N5.4] socket 层占一个 fd；node 存 socket 槽指针，成功返回 fd，表满 -1。 */
+int file_alloc_socket(zfile_t *tab, int n, void *sock);
+
+/* [N5.4] 查 fd 的 kind（ZH_FD_*）；node_out 非空时回填 node。非法 fd 返回 ZH_FD_FREE。 */
+uint32_t file_fd_kind(zfile_t *tab, int n, int fd, void **node_out);
 
 /* [M9] 验收用的计数器 */
 uint32_t file_open_ok_count(void);

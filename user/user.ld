@@ -5,26 +5,34 @@
 
 ENTRY(_start)
 
+/* N4.2a：把 ELF 文件头和程序头一起装进第一个 PT_LOAD（FILEHDR PHDRS）。
+ * Linux 的 AT_PHDR 指向内存里的程序头表；如果头不在任何 PT_LOAD 里，
+ * glibc/ld.so 读 AT_PHDR 就会读到代码而不是 phdr。 */
+PHDRS
+{
+    all PT_LOAD FILEHDR PHDRS FLAGS(7);
+}
+
 SECTIONS
 {
-    . = 0x40000000;
+    . = 0x40000000 + SIZEOF_HEADERS;
 
     .text : {
         *(.text*)
-    }
+    } :all
 
     .rodata : {
         *(.rodata*)
-    }
+    } :all
 
     .data : {
         *(.data*)
-    }
+    } :all
 
     .bss : {
         *(COMMON)
         *(.bss*)
-    }
+    } :all
 
     /DISCARD/ : {
         *(.comment) *(.note*) *(.eh_frame*)

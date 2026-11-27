@@ -21,6 +21,7 @@ typedef struct ramfs_node {
     ramfs_type_t type;             /* 文件 / 目录 */
     uint64_t size;                 /* 文件字节数；目录恒为 0 */
     uint8_t *data;                 /* 文件内容，kmalloc 分配；目录为 NULL */
+    uint8_t owns_data;             /* 1 = data 由 ramfs 分配，删除时 kfree；0 = 外部只读 blob */
     struct ramfs_node *parent;     /* 父目录；根节点的 parent 为 NULL */
     struct ramfs_node *children;   /* 目录子节点单向链表（头插） */
     struct ramfs_node *next;       /* 同级下一个 */
@@ -63,6 +64,10 @@ ramfs_node_t *ramfs_lookup(const char *path);
 /* 写文件：不存在则创建；已存在且为目录返回 ISDIR；自动 (k)malloc 内容缓冲。 */
 int ramfs_write_file(const char *path, const uint8_t *buf, uint64_t len);
 
+/* [N4.2b2b2] 绑定外部只读 blob：不复制内容，data 直接指向 buf；
+ * 用于把嵌入内核的大文件（libc.so.6）挂成 /lib/libc.so.6，避免 kmalloc 2MB 失败。 */
+int ramfs_bind_file(const char *path, const uint8_t *buf, uint64_t len);
+
 /* 读文件：写入 buf 最多 maxlen 字节，*outlen 返回实际读取数；目录返回 ISDIR。 */
 int ramfs_read_file(const char *path, uint8_t *buf, uint64_t maxlen, uint64_t *outlen);
 
@@ -77,6 +82,9 @@ int ramfs_node_read_at(ramfs_node_t *node, uint64_t off, uint8_t *buf,
 /* [ADD] M10：可写文件 ， creat（截断/新建）与追加写。 */
 int ramfs_create_file(const char *path, ramfs_node_t **out);
 int ramfs_node_append(ramfs_node_t *node, const uint8_t *buf, uint64_t len);
+
+/* [N3] 匿名文件节点（memfd_create 用）：不挂进目录树，只由 fd 持有。 */
+ramfs_node_t *ramfs_create_anon_file(void);
 
 /* [ADD] M14：按序号枚举目录（getdents 的雏形），给用户态 ls 用。 */
 int ramfs_readdir(const char *path, uint32_t index, char *name, uint32_t cap,

@@ -25,9 +25,8 @@ ELF_FB="$BUILD_DIR/$KERNEL_NAME_FB"
 KERNEL_NAME="zh_OS.elf"
 
 # [ADD] M34：真机分辨率变体（各自在 multiboot2 头里请求一个固定模式）
-FB1200_NAME="zh_OS_fb1200.elf"
-FB800_NAME="zh_OS_fb800.elf"
-FB768_NAME="zh_OS_fb768.elf"
+FB1800_NAME="zh_OS_fb1800.elf"
+FB1080_NAME="zh_OS_fb1080.elf"
 
 CFLAGS=(
   -m64
@@ -146,7 +145,7 @@ setup_toolchain() {
 # [ADD] fs/ 同样是新目录，不在自动扫描列表里，下面 main() 处显式登记 fs/ramfs.c。
 collect_sources() {
   local dir
-  for dir in kernel boot drivers mm shell users; do
+  for dir in kernel boot drivers mm shell users gui; do
     [[ -d "$ROOT/$dir" ]] || continue
     while IFS= read -r -d '' f; do
       SOURCES+=("$f")
@@ -169,7 +168,7 @@ compile_sources() {
     case "$src" in
       *.c)
         info "编译 ${src#"$ROOT"/}"
-        run_cmd "$CC" "${CFLAGS[@]}" -I"$ROOT/kernel" -I"$ROOT/drivers" -I"$ROOT/users" -I"$ROOT/shell" -c "$src" -o "$obj"
+        run_cmd "$CC" "${CFLAGS[@]}" -I"$ROOT/kernel" -I"$ROOT/drivers" -I"$ROOT/users" -I"$ROOT/shell" -I"$ROOT/gui" -c "$src" -o "$obj"
         ;;
       *.asm)
         info "汇编 ${src#"$ROOT"/}"
@@ -195,18 +194,81 @@ compile_sources() {
 build_user_programs() {
   # [ADD] M7：用户程序清单。每加一个 user/*.c，这里加一个名字即可
   #              （hello = M6 的回归例子；forkdemo = M7 的 fork/wait 演示）。
-  local progs=(hello forkdemo execdemo fddemo wrdemo spawndemo argvdemo reexec zhsh3 ls cat cowdemo demanddemo spin sigdemo sigcatch jobdemo)
+  local progs=(hello forkdemo execdemo fddemo wrdemo spawndemo argvdemo reexec zhsh3 ls cat cowdemo demanddemo spin sigdemo sigcatch jobdemo piedemo auxdemo dyndemo interp glibcdemo dynglibc pthreaddemo pthreadbig mmapbig execdyn nettest dnstest eventtest ldso libc)
   local prog
 
   mkdir -p "$BUILD_DIR/user"
   for prog in "${progs[@]}"; do
-    info "编译用户程序 user/$prog.c ..."
-    run_cmd "$CC" -m64 -ffreestanding -fno-pie -no-pie -fno-stack-protector \
-      -fno-asynchronous-unwind-tables -nostdlib -O2 -Wall -Wextra \
-      -c "$ROOT/user/$prog.c" -o "$BUILD_DIR/user/$prog.o"
-    info "链接用户程序 $prog（装载地址 0x40000000）..."
-    run_cmd "$LD" -m elf_x86_64 -T "$ROOT/user/user.ld" \
-      -o "$BUILD_DIR/$prog.elf" "$BUILD_DIR/user/$prog.o"
+    if [[ "$prog" == "ldso" ]]; then
+      # N4.2b2b2：把宿主机的真 ld.so 原样嵌进来，不编译用户程序。
+      cp /lib64/ld-linux-x86-64.so.2 "$BUILD_DIR/ldso.elf" || {
+        error "无法复制 /lib64/ld-linux-x86-64.so.2"
+        exit 1
+      }
+      info "已复制真 ld.so 到 build/ldso.elf ($(stat -c%s "$BUILD_DIR/ldso.elf") 字节）"
+    elif [[ "$prog" == "libc" ]]; then
+      # N4.2b2b2：真 libc.so.6，运行时写进 ramfs 的 /lib/libc.so.6。
+      cp /lib/x86_64-linux-gnu/libc.so.6 "$BUILD_DIR/libc.elf" || {
+        error "无法复制 /lib/x86_64-linux-gnu/libc.so.6"
+        exit 1
+      }
+      info "已复制真 libc.so.6 到 build/libc.elf ($(stat -c%s "$BUILD_DIR/libc.elf") 字节）"
+    elif [[ "$prog" == "piedemo" ]]; then
+      # N4.1：ET_DYN（static PIE）。不链接到 user.ld 的固定地址，
+      # 由内核在装载时加 load_bias，再处理 .rela.dyn 的相对重定位。
+      run_cmd "$CC" -m64 -ffreestanding -fPIE -fno-stack-protector \
+        -fno-asynchronous-unwind-tables -nostdlib -O2 -Wall -Wextra \
+        -c "$ROOT/user/$prog.c" -o "$BUILD_DIR/user/$prog.o"
+      info "链接用户程序 $prog（ET_DYN，--no-dynamic-linker）..."
+      run_cmd "$LD" -m elf_x86_64 -pie --no-dynamic-linker \
+        -o "$BUILD_DIR/$prog.elf" "$BUILD_DIR/user/$prog.o"
+    elif [[ "$prog" == "glibcdemo" ]]; then
+      # N4.2b2a：真正的静态 glibc 程序，走 __libc_start_main。
+      # 不用内核那套 freestanding 选项；固定链接到 0x40000000，头也装进第一个 LOAD。
+      info "链接用户程序 $prog（static glibc，0x40000000）..."
+      run_cmd "$CC" -m64 -static -O2 -no-pie \
+        -Wl,-Ttext-segment=0x40000000 -Wl,-z,noexecstack \
+        -o "$BUILD_DIR/$prog.elf" "$ROOT/user/$prog.c"
+    elif [[ "$prog" == "dynglibc" ]]; then
+      # N4.2b2b2：真正动态链接的 glibc 程序，带 PT_INTERP 和 DT_NEEDED libc.so.6。
+      info "链接用户程序 $prog（dynamic glibc，0x40000000）..."
+      run_cmd "$CC" -m64 -O2 -no-pie \
+        -Wl,-Ttext-segment=0x40000000 -Wl,-z,noexecstack \
+        -o "$BUILD_DIR/$prog.elf" "$ROOT/user/$prog.c"
+    elif [[ "$prog" == "pthreaddemo" || "$prog" == "pthreadbig" || "$prog" == "mmapbig" ]]; then
+      # N5.1/N5.2：动态 glibc + pthread，仍固定到 0x40000000。
+      info "链接用户程序 $prog（dynamic glibc + pthread，0x40000000）..."
+      run_cmd "$CC" -m64 -O2 -no-pie -pthread \
+        -Wl,-Ttext-segment=0x40000000 -Wl,-z,noexecstack \
+        -o "$BUILD_DIR/$prog.elf" "$ROOT/user/$prog.c"
+    elif [[ "$prog" == "execdyn" || "$prog" == "nettest" || "$prog" == "dnstest" || "$prog" == "eventtest" ]]; then
+      # N5.3/N5.4：正常动态 glibc 程序（走 crt0 + __libc_start_main）。
+      info "链接用户程序 $prog（dynamic glibc，0x40000000）..."
+      run_cmd "$CC" -m64 -O2 -no-pie \
+        -Wl,-Ttext-segment=0x40000000 -Wl,-z,noexecstack \
+        -o "$BUILD_DIR/$prog.elf" "$ROOT/user/$prog.c"
+    elif [[ "$prog" == "dyndemo" || "$prog" == "interp" ]]; then
+      # N4.2b：dyndemo 带 PT_INTERP，interp 固定装在 0x40080000。
+      run_cmd "$CC" -m64 -ffreestanding -fno-pie -no-pie -fno-stack-protector \
+        -fno-asynchronous-unwind-tables -nostdlib -O2 -Wall -Wextra \
+        -c "$ROOT/user/$prog.c" -o "$BUILD_DIR/user/$prog.o"
+      if [[ "$prog" == "dyndemo" ]]; then
+        info "链接用户程序 $prog（PT_INTERP + 固定地址）..."
+        run_cmd "$LD" -m elf_x86_64 -T "$ROOT/user/dyn.ld" \
+          -o "$BUILD_DIR/$prog.elf" "$BUILD_DIR/user/$prog.o"
+      else
+        info "链接 interpreter $prog（固定地址 0x40080000）..."
+        run_cmd "$LD" -m elf_x86_64 -T "$ROOT/user/interp.ld" \
+          -o "$BUILD_DIR/$prog.elf" "$BUILD_DIR/user/$prog.o"
+      fi
+    else
+      run_cmd "$CC" -m64 -ffreestanding -fno-pie -no-pie -fno-stack-protector \
+        -fno-asynchronous-unwind-tables -nostdlib -O2 -Wall -Wextra \
+        -c "$ROOT/user/$prog.c" -o "$BUILD_DIR/user/$prog.o"
+      info "链接用户程序 $prog（装载地址 0x40000000）..."
+      run_cmd "$LD" -m elf_x86_64 -T "$ROOT/user/user.ld" \
+        -o "$BUILD_DIR/$prog.elf" "$BUILD_DIR/user/$prog.o"
+    fi
     info "把 $prog.elf 嵌进内核镜像（ld -r -b binary）..."
     (cd "$BUILD_DIR" && "$LD" -r -b binary "$prog.elf" -o "${prog}_blob.o") || {
       die "嵌入 $prog.elf 失败"
@@ -242,9 +304,10 @@ link_kernel() {
   # [ADD] M34：真机改分辨率。GRUB 只认 multiboot2 头里写的帧缓冲请求，
   # gfxpayload 在带请求标签时会被忽略（实测），所以每个目标分辨率编一个内核，
   # 菜单里选哪个就加载哪个。
-  link_fb_variant 1920 1200 "$FB1200_NAME"
-  link_fb_variant 1280 800  "$FB800_NAME"
-  link_fb_variant 1024 768  "$FB768_NAME"
+  # 只挑 16:9 / 4:3 的标准档位：16:10 的 1920x1200 / 1280x800 在真机 GOP 上
+  # 根本没有，选了会切不过去、屏幕直接黑（M34 真机实测）。
+  # 单一启动项之后不再需要"每个分辨率一个内核变体"：
+  # 宽高写 0 的帧缓冲请求会让 GRUB 直接给原生分辨率，缩放交给 fontscale。
 }
 
 # [ADD] M34：编一个"明确请求 WxHx32 帧缓冲"的内核变体。
@@ -285,46 +348,32 @@ write_grub_cfg() {
 # File:    iso/boot/grub/grub.cfg
 # Version: $VERSION
 # Brief:   GRUB2 菜单，用 multiboot2 加载内核 ELF（由 build.sh 自动生成）。
+#          只有一个启动项：图形模式（帧缓冲）内核，分辨率由固件/GRUB 自动挑。
 # ============================================================================
 set timeout=3
 set default=0
 
-# [ADD] M25：分辨率。GRUB 用 gfxpayload 控制交给内核的图形模式，
-# multiboot2 会把 framebuffer 标签（type 8）一起传下去，内核据此算行列。
-insmod vbe
-insmod gfxterm
-set gfxmode=auto
-terminal_output gfxterm
+# 只有一个启动项。内核头里带 multiboot2 帧缓冲请求标签（宽高写 0 = 不指定），
+# 所以 GRUB 一定要给图形模式，具体模式由固件/GRUB 按 gfxmode=auto 挑：
+#   QEMU(OVMF/BIOS) -> 1280x800，真机 2K 屏 -> 2880x1800，都是一次到位的。
+# 文字缩放用 fontscale 调，不需要再为每个分辨率编一个内核、也不需要多开菜单项。
+# 菜单也走 gfxterm（图形菜单），分辨率用 auto：QEMU 给 1280x800，真机 2K 屏给
+# 原生 2880x1800。gfxterm 必须先把 unicode 字体 loadfont 进来，否则边框字符会
+# 渲染成乱码（▁）。
+insmod all_video
+insmod font
+if loadfont /boot/grub/fonts/unicode.pf2 ; then
+    insmod gfxterm
+    set gfxmode=auto
+    terminal_output gfxterm
+fi
+# gfxpayload=keep 表示"把菜单这个模式原样交给内核"。菜单分辨率由 gfxmode=auto 定：
+# QEMU(UEFI/GOP) -> 1280x800，真机 2K 屏 -> 原生 2880x1800，所以内核也跟着拿到原生模式。
+# 不写 keep 时 GRUB 会按帧缓冲请求标签另挑一个（实测 QEMU 掉到 800x600），反而更差。
 set gfxpayload=keep
 
-# 默认进文本模式：这样老的分等效验证脚本（靠读 0xB8000）都还能跑。
-# 想要图形模式在第 2 项，按一下方向键下再回车即可（res 命令只在图形模式下有效）。
-menuentry "$VERSION_TEXT  text mode 80x25 (no framebuffer)" {
-    set gfxpayload=text
-    multiboot2 /boot/$KERNEL_NAME
-    boot
-}
-menuentry "$VERSION_TEXT  graphics (framebuffer, res switchable)" {
+menuentry "$VERSION_TEXT" {
     multiboot2 /boot/$KERNEL_NAME_FB
-    boot
-}
-# [ADD] M34：真机改分辨率。
-#
-# 为什么不在这里写 set gfxmode / set gfxpayload：只要内核的 multiboot2 头里带了
-# 帧缓冲请求标签（type 5），GRUB 就按"请求里写的宽高"去要模式，gfxpayload 会被
-# 忽略（实测：写 1920x1200x32 内核照样拿到 1280x800）。所以每个目标分辨率单独
-# 编一个内核变体（头里写死 1920x1200/1280x800/1024x768 + 32bpp），菜单项直接
-# 加载对应的那个 ELF —— 简单、确定、不依赖 GRUB 的模式选择策略。
-menuentry "$VERSION_TEXT  graphics  1920x1200x32" {
-    multiboot2 /boot/$FB1200_NAME
-    boot
-}
-menuentry "$VERSION_TEXT  graphics  1280x800x32" {
-    multiboot2 /boot/$FB800_NAME
-    boot
-}
-menuentry "$VERSION_TEXT  graphics  1024x768x32" {
-    multiboot2 /boot/$FB768_NAME
     boot
 }
 EOF
@@ -334,11 +383,13 @@ build_iso() {
   info "组织 ISO 目录 ..."
   rm -rf "$ISO_DIR"
   mkdir -p "$ISO_DIR/boot/grub"
-  cp "$ELF" "$ISO_DIR/boot/$KERNEL_NAME"
   cp "$ELF_FB" "$ISO_DIR/boot/$KERNEL_NAME_FB"
-  cp "$BUILD_DIR/$FB1200_NAME" "$ISO_DIR/boot/$FB1200_NAME"
-  cp "$BUILD_DIR/$FB800_NAME"  "$ISO_DIR/boot/$FB800_NAME"
-  cp "$BUILD_DIR/$FB768_NAME"  "$ISO_DIR/boot/$FB768_NAME"
+  mkdir -p "$ISO_DIR/boot/grub/fonts"
+  if [ -f /usr/share/grub/unicode.pf2 ]; then
+    cp -f /usr/share/grub/unicode.pf2 "$ISO_DIR/boot/grub/fonts/unicode.pf2"
+  else
+    warn "缺少 /usr/share/grub/unicode.pf2，图形菜单字体可能显示异常"
+  fi
   write_grub_cfg
 
   build_efi_image
@@ -383,13 +434,10 @@ build_efi_image() {
   # 干脆让它不依赖光驱 —— 镜像本身就是内核的载体。
   run_cmd grub-mkstandalone -d "$efi_mods" -O x86_64-efi \
     --fonts="" --locales="" --themes="" \
-    --modules="multiboot2 normal iso9660 part_msdos part_gpt video all_video gfxterm boot" \
+    --modules="multiboot2 normal iso9660 part_msdos part_gpt video all_video gfxterm font boot" \
     -o "$bootx" "boot/grub/grub.cfg=$efi_cfg" \
     "boot/$KERNEL_NAME_FB=$ELF_FB" \
-    "boot/$FB1200_NAME=$BUILD_DIR/$FB1200_NAME" \
-    "boot/$FB800_NAME=$BUILD_DIR/$FB800_NAME" \
-    "boot/$FB768_NAME=$BUILD_DIR/$FB768_NAME" \
-    "boot/$KERNEL_NAME=$ELF"
+    "boot/grub/fonts/unicode.pf2=/usr/share/grub/unicode.pf2"
 
   rm -f "$efi_img"
   dd if=/dev/zero of="$efi_img" bs=1M count=12 status=none
@@ -407,27 +455,17 @@ write_efi_grub_cfg() {
   cat > "$out" <<EOF
 set timeout=3
 set default=0
-insmod all_video
-insmod gfxterm
-set gfxmode=auto
-terminal_output gfxterm
-set gfxpayload=keep
 set root=(memdisk)
-menuentry "$VERSION_TEXT  UEFI graphics (framebuffer)" {
+insmod all_video
+insmod font
+if loadfont /boot/grub/fonts/unicode.pf2 ; then
+    insmod gfxterm
+    set gfxmode=auto
+    terminal_output gfxterm
+fi
+set gfxpayload=keep
+menuentry "$VERSION_TEXT" {
     multiboot2 /boot/$KERNEL_NAME_FB
-    boot
-}
-# [ADD] M34：真机（UEFI/GOP）分辨率 —— 同样靠内核变体，理由见 BIOS 那份注释。
-menuentry "$VERSION_TEXT  UEFI graphics  1920x1200x32" {
-    multiboot2 /boot/$FB1200_NAME
-    boot
-}
-menuentry "$VERSION_TEXT  UEFI graphics  1280x800x32" {
-    multiboot2 /boot/$FB800_NAME
-    boot
-}
-menuentry "$VERSION_TEXT  UEFI graphics  1024x768x32" {
-    multiboot2 /boot/$FB768_NAME
     boot
 }
 EOF

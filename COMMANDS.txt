@@ -1,7 +1,7 @@
 zh_OS 1.0 (x86_64) 命令说明
 
 这份文件是内置 Shell 的速查手册，外加构建和运行时用到的命令。内容跟
-shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参与编译，
+shell/commands.c 的 shell_command_table 对齐（当前 78 条）。它不参与编译，
 改完源码照样得重新跑 ./build.sh。
 
 一、登录与提示符
@@ -47,7 +47,7 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
  10    passwd     [user]          见下方说明  修改密码
  11    color                      所有用户    一屏显示 16 色调色板
  12    reboot                     所有用户    复位 CPU 重新启动
- 13    shutdown                   所有用户    打印提示后停机
+ 13    shutdown                   所有用户    ACPI S5 软关机（无 S5 时回退停机）
  14    meminfo    [test]          所有用户    显示内核堆用量 / 可选自测
  15    uptime                     所有用户    显示开机时长
  16    date                       所有用户    显示 RTC 日期与时间
@@ -73,7 +73,7 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
  32    memmap     [test]          所有用户    显示物理内存图 / 页帧分配器 / 可选自测
  33    taskrun    [fault]         所有用户    跑两个 ring3 任务（时钟抢占交替）
  34    tasks                      所有用户    打印 TCB 表（状态/ticks/切换数/退出或被杀）
- 35    vmspace                    所有用户    打印每个进程的页表（VA->PA、CR3、PML4/PT 地址）
+ 35    vmspace                    所有用户    打印每个进程的地址空间（CR3、1GB arena、惰性 PTE 页数、mapped 页数）
  36    elf                        所有用户    解析内嵌的 hello.elf 并装进新进程跑 ring3（M6）
  37    fd                         所有用户    让 ring3 程序自己 open/read/close 文件（M9）
  38    wr                         所有用户    ring3 程序 creat/write/close 一个文件再读回（M10）
@@ -166,8 +166,13 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
     复位 CPU；QEMU 加 -no-reboot 时虚拟机会直接退出。
 
 [13] shutdown
-    打印黄色 System halted. 后 cli; hlt 停机。
-    尚无 ACPI/APM 电源管理，不会真正断电，需在 QEMU 终端按 Ctrl+C 退出。
+    从 FADT 的 PM1a_CNT_BLK 与 DSDT 的 _S5_ 取到 SLP_TYP 后，绿色提示
+    Powering off via ACPI S5...，向端口写 SLP_TYP<<10 | SLP_EN(bit13)；
+    若没有立即断电，再依次写 SLP_TYP=0（QEMU）与 5（VirtualBox）兜底，
+    固件切断电源，QEMU/VirtualBox 里的虚拟机会真正关机退出。
+    找不到 FADT 电源寄存器时黄色提示 ACPI S5 unavailable, halting instead.，
+    再打印 System halted. 并 cli; hlt 停机（此时仍需手动退出虚拟机）。
+    `acpi` 命令会显示 S5 shutdown 的端口与 SLP_TYP，便于排查。
 
 [14] meminfo [test]
     无参数: 绿标题 + 浅灰数据，显示 pool / used / free / blocks，
@@ -296,6 +301,88 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
        同时会看到: 越界缓冲被拒（buf 不在用户窗口内返回 -1）、
                    res[2] caller cpl = 3。
 
+[31b] syscall64（N1.1：x86_64 syscall 指令）
+    ABI：rax=调用号，rdi/rsi/rdx/r10/r8/r9=参数，返回值写回 rax。
+    入口 syscall64_entry.asm 在 CPL=3 执行 syscall 后，把用户 RIP/RSP/RFLAGS
+    切到当前任务内核栈，构造与中断帧同形的 struct regs，再复用现有分发器。
+       预期末行: 绿字 "N1.1 PASS: ring 3 -> syscall -> kernel -> sys_exit -> shell"
+       同时会看到: res[0] write ret = 42、res[2] caller cpl = 3。
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31c] syscall64task（N1.2：真实 TCB 里跑 syscall）
+    用 task_create 建一个真实任务，在属于它的 2MB 用户窗口里执行 write，
+    然后 sys_exit -> task_exit -> 回 shell。验证 64 任务槽、懒分配用户窗口、
+    每任务 syscall 现场（rsp/rip/rflags）和内核栈切换。
+       预期末行: 绿字 "N1.2 PASS: task -> syscall -> task_exit -> shell"
+       同时会看到: task pid、write ret = 42、caller cpl = 3。
+       验收：bash build/qemu_syscall64.py（headless QEMU，先跑 N1.1 再跑 N1.2）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31d] syscall64linux（N1.3：Linux x86_64 ABI 号）
+    在真实 TCB 里按 Linux 调用号执行 write(1,msg,len)、getpid()、
+    mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)，
+    再从 ring3 往 mmap 返回的页写标记并读回，最后 exit(0) 走 Linux 号 60。
+       预期末行: 绿字 "N1.3 PASS: Linux ABI numbers -> write/getpid/mmap/exit"
+       同时会看到: write ret=36、getpid=0、mmap ptr、mmap write=1515870810。
+       实现限制: 匿名 mmap 只映射在当前任务 2MB 用户窗口的 1MB 偏移处，
+                 任意地址/文件映射/munmap 留给 N2。
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31e] syscall64thread（N2.1：Linux clone(CLONE_VM) 线程）
+    主线程用 Linux 号 56 调 clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|
+    CLONE_THREAD|CLONE_SYSVSEM, 子栈, 0, 0, 0)，父子共用同一张页表/2MB 窗口。
+    子线程在共享窗口 res[4] 写 0x600DF00D 后 exit；父线程 sleep 后读回。
+       预期末行: 绿字 "N2.1 PASS: clone(CLONE_VM) thread + CLONE_CHILD_CLEARTID join"
+       同时会看到: child tid=1、seen flag=1611526157、threads created=1、ctid=0、
+                   shared fd table: yes (CLONE_FILES)、shared sighand: yes (CLONE_SIGHAND)。
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31f] syscall64futex（N2.2：Linux futex）
+    子线程 clone 后写 ready，再 futex(FUTEX_WAIT, var, 0) 阻塞；
+    父线程 sleep 后把 var 写 1，再 futex(FUTEX_WAKE, var, 1)。子线程被唤醒后写 flag。
+       预期末行: 绿字 "N2.2 PASS: futex FUTEX_WAIT blocked, FUTEX_WAKE resumed the thread"
+       同时会看到: child tid=1、woken flag=4027445261。
+       实现限制: 只做 FUTEX_WAIT/FUTEX_WAKE，FUTEX_WAIT_BITSET/ROBUST 留给后面。
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31g] syscall64tls（N2.3：arch_prctl FS 基址 / TLS）
+    单任务 arch_prctl(ARCH_SET_FS, tls_addr)，用户态写 tls 页，再 mov eax,fs:[0] 读回，
+    最后 ARCH_GET_FS 把基址写回用户缓冲区。
+       预期末行: 绿字 "N2.3 PASS: arch_prctl FS base works, fs:[0] reads the TLS word"
+       同时会看到: set_fs ret=0、fs:[0]=287454020、get_fs value=35258368。
+       验证点: 线程切换时 task.c 会保存/恢复 IA32_FS_BASE（MSR 0xC0000100）。
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31h] syscall64mmap（N3.1：匿名 mmap / brk / mprotect / munmap）
+    用 task_create_va 建独立四层页表进程，在第二段 2MB 堆窗口 0x40200000 上：
+    mmap(8192) -> 写 0xDEADBEEF / 0xCAFEBABE 两页并读回 -> brk(0) -> mprotect 只读
+    -> 读回第一页 -> munmap 第二页。
+       预期末行: 绿字 "N3 PASS: anonymous mmap/brk/mprotect/munmap on demand heap"
+       同时会看到: mmap ptr=1075838976、page0/page1 mark、brk()=1075847168。
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31i] syscall64file（N3.2：openat / write / lseek / read / close / statx / getdents64 / 文件 mmap）
+    在独立地址空间里创建 /home/zh/n3file.txt，写 14 字节后倒回偏移读回；
+    statx 读 size；打开 /home/zh 目录做 getdents64；再对同一文件做 mmap 文件映射，
+    读映射页首 dword；最后打开 /proc/self/maps 并读 128 字节。
+       预期末行: 绿字 "N3 FILE PASS: openat/write/lseek/read/close/statx/getdents64"
+       同时会看到: write/read=14、statx size=14、getdents=32、file mmap mark=1713386318、
+                   proc read=128。
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
+[31j] syscall64memfd（N3.2：memfd_create 匿名文件）
+    memfd_create(NULL,0) 拿 fd，写 5 字节、lseek 回 0、读回 5 字节、close。
+       预期末行: 绿字 "N3 MEMFD PASS: memfd_create + write/lseek/read/close"
+       验收：bash build/qemu_syscall64.py（headless QEMU）
+             build/vbox_syscall64.ps1（headless VirtualBox）
+
 [32] memmap [test]
     无参数打印两部分:
       1) Physical memory map (Multiboot2 tag 6 / E820):
@@ -359,6 +446,53 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
     M6 的主角：内核第一次"装载别人的程序"，而不是自己拼机器码。
       用法1：elf parse   只解析不装载（VGA 只有 25 行，所以单独一条看得清）
       用法2：elf         解析 -> 建进程 + 装载 -> 进 ring3 跑 -> 校验结果
+      用法3：elf pie     N4.1：装载 ET_DYN（static PIE），处理 .rela.dyn 后跑
+                         build/piedemo.elf，期望末行
+                         "N4.1 PASS: ET_DYN loaded at a bias, R_X86_64_RELATIVE applied, PIE exited 0"
+      用法4：elf aux     N4.2a：验证 Linux 初始栈 argc/argv/envp/auxv；期望末行
+                         "N4.2a PASS: argc/argv/envp/auxv laid out on the Linux initial stack"
+      用法5：elf dyn     N4.2b1：main 带 PT_INTERP，内核把 interp 装到 0x40080000，
+                         再从 interp 入口进 ring3；期望末行
+                         "N4.2b PASS: PT_INTERP loaded, AT_BASE/AT_ENTRY handed to the interpreter"
+      用法6：elf glibc   N4.2b2a：装载 gcc -static 生成的 build/glibcdemo.elf，
+                         跑真实 glibc 的 __libc_start_main 到 main()；期望末行
+                         "N4.2b2a PASS: static glibc reached main() and returned 0"
+      用法7：elf so      N4.2b2b2：装载动态链接的 build/dynglibc.elf，把真 ld.so
+                         和真 libc.so.6 挂到 /lib，交给 ld.so 完成重定位和初始化；
+                         期望末行
+                         "N4.2b2b2 PASS: real ld.so loaded and the dynamic program exited 0"
+      用法8：elf pthread N5.1：装载动态 glibc 的 build/pthreaddemo.elf，线程栈 256KB，
+                         pthread_create 一个 worker，pthread_join 校验返回值 42 和共享变量 41；
+                         期望末行
+                         "N5.1 PASS: dynamic glibc pthread_create/join reached clean exit 0"
+      用法9：elf pthreadbig N5.2：装载 build/pthreadbig.elf，不设 stacksize，
+                         让 glibc 用默认 8MB 线程栈；期望末行
+                         "N5.2 PASS: default 8MB pthread stack reached clean exit 0"
+      用法10：elf mmapbig N5.2d：装载 build/mmapbig.elf，在 16TB 高区申请 1GB/2GB
+                         PROT_NONE 保留区，只碰首尾页后 mprotect/munmap；期望末行
+                         "N5.2d PASS: 16TB high VA reservations + lazy PT + mprotect + munmap OK"
+      用法11：elf execdyn N5.3：装载动态 glibc 的 build/execdyn.elf，父进程 fork 后
+                         子进程用 Linux execve(59) 重新 exec 自己，ld.so 装起新映像、
+                         进入 glibc main()，子进程 exit(7)，父进程 wait4 收到 7；期望
+                         "N5.3 PASS: Linux execve dynamic ELF + wait4 OK"
+                         和 "N5.3: parent clean exit 0 (child exit 7 handled by the program)"
+      用法12：elf nettest N5.4a：装载动态 glibc 的 build/nettest.elf，ring3 用
+                         socket()/connect()/send()/recv()/close() 连 10.0.2.2:8080
+                         （QEMU slirp / VBox NAT 的宿主别名），取回 HTTP 200；期望
+                         "N5.4a PASS: ring3 socket + TCP send/recv over e1000"
+                         测试前宿主（QEMU 要在 WSL 内）需起 python -m http.server 8080
+      用法13：elf dnstest N5.4b：装载动态 glibc 的 build/dnstest.elf，ring3 用
+                         UDP socket + getaddrinfo 解析 example.com / www.example.com，
+                         期望两条 "A record 93.184.216.34" 与
+                         "N5.4b PASS: glibc getaddrinfo over ring3 UDP + DNS"
+                         测试前宿主需起 DNS 服务：build/net_test/dns_server.py 绑 53
+                         （QEMU：WSL 内以 root 起；VBox：Windows 上绑 127.0.0.1:53）
+      用法14：elf eventtest N5.4c：装载动态 glibc 的 build/eventtest.elf，ring3 用
+                         epoll_create1/eventfd/epoll_ctl/epoll_wait——eventfd 写 1、
+                         epoll_wait 拿到 data=0x1234、read 清零、无事件 300ms 返回 0，
+                         再把 UDP socket 挂进去等 DNS 回包；期望
+                         "N5.4c PASS: epoll + eventfd for Chromium message loop"
+                         测试前宿主需起 DNS 服务（同 dnstest；UDP 那一项没有服务会自动 SKIP）
 
     elf parse 打出来的东西：
       blob size : 4744 bytes, embedded in the kernel image (no file system yet)
@@ -374,7 +508,7 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
     elf 的完整流程（一屏能看全）：
       load:
         PT_LOAD segments : 1   pages mapped: 1 (4 KB each)   .bss: 0
-        entry            : 0x40000000   user stack: 0x401ffff0
+        entry            : 0x40000080   user stack: 0x401ffe00
         pid              : 0   cr3: 0x355000
       run (ring3, rip = e_entry, own CR3, own stack):
       hello from a real ELF64 binary (M6)
@@ -390,9 +524,15 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
     （相当于 Linux 的 initrd），符号名 _binary_hello_elf_start/_end/_size。
 
     装载器支持的子集（kernel/elf.c）：
-      ET_EXEC + EM_X86_64 + PT_LOAD；无重定位、无动态链接、无 PT_INTERP。
-      逐段 -> 逐页 vmm_probe() -> 没有就 phys_alloc_frame() + vmm_map_4k()
-      -> 拷 p_filesz 字节 -> 清零 .bss -> rip = e_entry。
+      ET_EXEC + ET_DYN(static PIE) + EM_X86_64 + PT_LOAD。
+      ET_DYN 加 load_bias，遍历 PT_DYNAMIC 的 .rela.dyn，只处理 R_X86_64_RELATIVE；
+      N4.2a 记录 PT_INTERP 路径并计算内存中的 AT_PHDR；N4.2b1 由 task_create_elf_dyn()
+      把测试 interp 装到 0x40080000，auxv 的 AT_ENTRY 指 main、AT_BASE 指 interp；
+      真 ld.so 的 DT_NEEDED/GOT/PLT 仍留给 N4.2b2。N4.2b2a 先验证静态 glibc：
+      4 个 PT_LOAD / 178 页，64KB 栈，auxv 补 AT_RANDOM，syscall64 补
+      exit_group/set_tid_address/set_robust_list/rseq/clock_gettime。逐段 -> 逐页
+      vmm_probe() -> 没有就 phys_alloc_frame() + vmm_map_4k() -> 拷 p_filesz 字节 ->
+      清零 .bss -> 处理重定位 -> rip = entry。
 
     失败时会打印具体原因，例如：
       not an ELF file (bad magic)
@@ -1235,3 +1375,171 @@ shell/commands.c 的 shell_command_table 对齐（当前 67 条）。它不参�
         不可打印字符打成 '.'。
   典型：ext2big 写出来的文件末尾有 END-OF-HUGE-WRITE!，
         ext2tail 能把它读出来 == 二级间接块的读路径通了。
+
+[68] wc on | wc off（M34：运行时开关帧缓冲的 write-combining）
+--------------------------------------------------------------------------------
+  用法：wc on        打开（改 IA32_PAT 的 PA4 为 WC，再给 2MB 页置 PAT 位，最后试插 MTRR）
+        wc off       关掉（把 PAT 位摘掉，回到默认内存类型）
+        wc           只打印当前状态（等于再跑一遍 videomode）
+  干什么：启动时是一律不开的 —— 真机上"改内存类型"是唯一能把整机搞黑屏的动作，
+        而且发生在能打印任何日志之前，黑了没法定位。所以默认走安全路径，
+        想加速由用户显式打开；黑了断电重启就恢复。
+  说明：如果固件已经用一条 MTRR 罩住这段（绝大多数笔记本都罩着 MMIO 空洞），
+        mtrr_wc_range() 会直接放弃并且一个字节都不改 —— 这时只有 PAT 生效，
+        有效类型仍可能是 UC。要不要 MTRR 那一步，看 bench 的 cycles/byte。
+  实测：真机 2880x1800 默认就报 0.33 cycles/byte（比 WC 还快，因为 Intel 核显的
+        显示读取走 LLC），所以这台机器上 wc on 只会更慢，不要开。
+
+--------------------------------------------------------------------------------
+  mouse  -  PS/2 鼠标状态 / 开关指针（M37）
+--------------------------------------------------------------------------------
+  用法：mouse         打印 present / pointer / position / buttons / aux_skip / packets / desync / dev id / wheel
+        mouse on      打开软件指针（屏幕上的十字准星）
+        mouse off     关掉指针
+
+  wheel 是收到的滚轮事件数（滚一格算一次）。滚轮向上 = 往回翻控制台历史，
+  向下 = 回到最新，一格 3 行；登录界面和 shell 提示符下都能用（M46）。
+
+  desync 是包头 bit3 不对被丢掉的次数，dev id 是 0xF2 读到的设备 ID
+  （0x00 普通三字节 / 0x03 滚轮四字节）。指针快速移动乱跳时先看这两个数（M43）。
+  滚轮翻页见 M46：dev id 是 0x03/0x04 就说明已经在四字节模式，wheel 会随滚轮增长。
+  说明：present = 初始化握手是否成功；aux_skip = IRQ1 误收到 AUX 数据的次数（应为 0）；
+        packets = 已解析的 3 字节包数量。
+
+--------------------------------------------------------------------------------
+wget
+  用法: wget <http:// 或 https://host[:port]/path> [ext2_path]
+        wget -n <url>
+  说明: 下载到 ext2（默认 /download.bin）；目标存在则覆盖；-n 只测网络不写盘。
+        http 与 https 都支持（M52：TLS 1.2，x25519 或 secp256r1 ECDHE + AES-128-GCM）。
+        https 只加密、不校验证书（等价 curl -k），握手成功会打印警告。
+        响应必须带 Content-Length；301/302 等最多跟 3 跳。
+  示例: wget https://10.0.2.2:8445/big.bin /big.bin
+        wget https://raw.githubusercontent.com/ZhangHaojun1234/zh_OS/main/README.md /readme.md
+        wget -n http://10.0.2.2:8000/big.bin
+
+desktop
+  用法: desktop
+  说明: 进入 M52 图形桌面（渐变壁纸 / 顶部状态栏 / Dock / 窗口 / Activities 总览）。
+        鼠标点 Dock 启动应用，拖标题栏移动、双击最大化、边框缩放、右上角关闭/最大化/最小化；
+        Tab 循环焦点，Ctrl+1..5 直接启动应用，Ctrl+O 总览；PgUp/PgDn 或 Ctrl+Left/Right
+        切两个工作区；键盘 1..5 启动 Terminal/Files/Settings/About/Browser，
+        Esc 关闭总览或退回文本 Shell。
+        窗口内 Terminal 直接复用完整 shell_command_table[]（help/ls/cd/cat/uname/date/
+        meminfo/res/su 等，约 80 条）；help 列全部命令名，help <cmd> 看详情。
+        su [user] 在窗口内提示 Password: 并以 * 回显，成功后提示符切到该用户；
+        su root 后 useradd 可用；passwd [user] 在窗口内做两次密码输入；
+        res 可切分辨率并重排窗口与指针。
+        login/logout/reboot/shutdown/desktop 及需要切任务或独占键盘的命令
+        仍会提示改用文本控制台，不是 command not found。
+        Files 读真实 ramfs，窗口内容区为全深色（侧栏、路径、文件名统一深底浅字）；
+        列表按窗口可见高度裁剪，超出部分用右侧滚动条和鼠标滚轮浏览，不会画到窗口外。
+        Terminal 里 open files [path] 可直接打开指定目录，例如 open files /bin。
+        Browser 是第 5 个应用：Dock 地球图标、Ctrl+5/数字 5、open browser [url] 均可打开；
+        起始页 about:start 内置说明和示例链接。工具栏有 < 后退、> 前进、R 重载和 URL 框，
+        Ctrl+L 聚焦 URL，Backspace 在非编辑状态后退，Ctrl+R 重载。
+        取页走 net_http_get_mem()，HTTP/HTTPS body 直接进内存（上限 262,144 字节，
+        超时 8,000 ms），不写 ext2；支持 Content-Length、chunked 和连接关闭三种 body，
+        响应头缓冲 8 KB。HTML 做纯文本解析（标题/段落/链接/列表），<img src> 抓取并解码成
+        240×160 缩略图，每页最多 4 张；og:image 作为页面主图插到顶部。支持 JPEG baseline、
+        8 位非隔行 PNG（灰度/RGB/调色板/RGBA）和 24/32 位 BMP；GIF/WebP/SVG/CSS 背景图不支持。
+        CSS/JS/表单/视频不支持，正文按 67 字符优先在空格处折行，滚轮翻页。
+        字体只有 ASCII，中文网页只显示其中的英文和数字。
+        Terminal 里 open browser http://10.0.2.2:8000/index.html 可直接打开指定网址。
+        指针为 28x40 经典金边箭头（Adwaita 轮廓 + 极简主义 V5 金色），带 alpha 混合，
+        移到屏幕边缘只裁切、不改热点。
+  示例: desktop
+
+diskspeed
+  用法: diskspeed [MB]
+  说明: 在 ext2 上写一个 /speed.bin 测顺序写速度，MB 取 1..1024，默认 8。
+        自动挂载主盘 ext2、删除旧文件，用 off+i 模式填充并打印
+        elapsed_ms / blocks / speed KB/s；结束后可用 e2fsck 与 debugfs 校验。
+  示例: diskspeed 8
+        对应 M49：批量分配 + 多扇区 PIO（rep outsw）。
+
+  vmx  -  Intel VT-x 探测 / VMXON 试运行（M47）
+--------------------------------------------------------------------------------
+  用法：vmx        只读探测：CPUID.1:ECX[5] / IA32_FEATURE_CONTROL / VMX_BASIC /
+                   CR0/CR4 固定位 / 二级控制能力位（EPT、unrestricted guest）
+        vmx on     在 CPUID 支持时真的执行 VMXON + VMXOFF；失败不影响系统
+
+  说明：QEMU（TCG，含 -cpu max）和 VirtualBox（宿主 Hyper-V 占用 VT-x 时退回 NEM）
+        都会打印 cpuid vmx: no；MSR 缺失时打印 #GP 而不是 panic。
+        要看真实结果得在真机（zh_OS 原生启动）或嵌套 KVM 上跑。
+
+--------------------------------------------------------------------------------
+  draw  -  图形原语演示 / 单次绘制（M37）
+--------------------------------------------------------------------------------
+  用法：draw demo                                  蓝色实心矩形 + 白色描边 + 绿色直线 + 红色圆
+        draw clear                                 清屏（等同 clear）
+        draw rect <x> <y> <w> <h> <color>
+        draw line <x0> <y0> <x1> <y1> <color>
+        draw circle <cx> <cy> <r> <color>
+        draw pixel <x> <y> <color>
+  说明：坐标和颜色支持十进制与 0x 十六进制，颜色格式 0xRRGGBB。
+
+--------------------------------------------------------------------------------
+  acpi  -  ACPI 表清单 / MCFG 段 / PCI 配置空间后端（M38）
+--------------------------------------------------------------------------------
+  用法：acpi
+  输出：acpi: RSDP @ 0x........ rev N OEM XXXXXX, N table(s)
+          FACP len 244 @ 0x1f779000
+          APIC len 120 @ 0x1f778000
+          ...
+        MCFG: N segment(s)
+          ecam 0xe0000000 seg 0 bus 0-255
+        PCI config backend: ECAM
+  说明：只读，不写任何 ACPI 寄存器。RSDP 先看 Multiboot2 的 ACPI 标签（里面存的是
+        RSDP 本体，不是指针），没有就在 0xE0000-0xFFFFF 扫 "RSD PTR "。
+        MCFG 给出 ECAM 基址后，pci / nvme / ahci / xhci 的配置空间读全都改走 MMIO，
+        真机上 0xCF8 读不到 PCIe 设备（读到全 0 或全 1），必须靠 ECAM。
+        没有 MCFG（比如 i440fx）时最后一行会显示 legacy 0xCF8/0xCFC。
+
+--------------------------------------------------------------------------------
+  smp  -  MADT 解析：CPU / APIC / I/O APIC / IRQ 覆盖（M39）
+--------------------------------------------------------------------------------
+  用法：smp
+  输出：smp: MADT present, N usable CPU(s)
+          cpu0..cpuN apic_id <id> [disabled] [x2APIC]
+          lapic base 0x00000000:0xfee00000
+          ioapic0 id 0 @ 0x00000000:0xfec00000 gsi_base 0
+        irq overrides:
+          ISA IRQ0 -> GSI 2 flags 0x000d
+          ...
+        this cpu: apic id 0, apic_base_msr 0x00000000:0xfee00900
+        cpuid max logical processors 4
+  说明：只读解析，不启动 AP、不改 LAPIC/IOAPIC。长度字段坏掉的条目会被跳过。
+
+--------------------------------------------------------------------------------
+  net  -  e1000 网卡状态 / 改本机 IP（M40）
+--------------------------------------------------------------------------------
+  用法：net
+        net ip a.b.c.d
+  输出：net: e1000 8086:100e, link up
+          mac 52:54:00:12:34:56
+          ip 10.0.2.15  mask 255.255.255.0  gw 10.0.2.2
+          status 0x0000007d
+          tx N  rx M
+  说明：默认按 QEMU user-mode 的地址（10.0.2.15/24，网关 10.0.2.2）。
+        没接 e1000 时打印 net: no e1000 controller。
+
+--------------------------------------------------------------------------------
+  ping  -  ARP + ICMP echo（M40 / M45 支持域名）
+--------------------------------------------------------------------------------
+  用法：ping
+        ping a.b.c.d
+        ping www.baidu.com
+  输出：PING 180.101.49.44 via e1000
+          arp reply: 52:55:0a:00:02:02
+          reply from 180.101.49.44  seq 1 rtt 10 ms
+          ...
+        带域名时先多打一行：dns: www.baidu.com -> 180.101.49.44
+  说明：不带参数打网关。目标不在本网段时先 ARP 网关（外网地址只 ARP 网关）；
+        域名走最小 DNS 客户端（UDP 53，先 10.0.2.3 再 8.8.8.8，800ms 超时）。
+        每个 echo 最多等 1000ms，超时打印 timeout seq N。
+  keys
+        按键诊断：PS/2 扫描码总数 / 最后一个扫描码 / 特殊键事件数 / Del 次数 /
+        普通字符数 / USB HID 是否就绪与最后一个用法码（Del 是 0x4c）。
+        用法：先 keys 记一组数，按几下键，再 keys 比差值 —— 涨了说明键到了内核。
+

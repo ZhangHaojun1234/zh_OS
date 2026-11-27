@@ -6,9 +6,11 @@
 #include "isr.h"
 #include "paging.h"
 #include "syscall.h"
+#include "syscall64.h"  // [ADD] N1.1：切换任务时同步 syscall 入口内核栈
 #include "tss.h"
 #include "vga.h"
 #include "../mm/phys.h"
+#include "../fs/ramfs.h"
 #include "../shell/shell.h"
 
 /* [M7] fork 出来的子进程记父进程；内核直接造出来的任务用这个"没有父进程"标记。 */
@@ -43,13 +45,24 @@
 typedef char task_frame_size_check[(sizeof(struct regs) == 22u * 8u) ? 1 : -1];
 
 static task_t g_tasks[TASK_MAX];
-static uint8_t *g_user_pool;      /* TASK_MAX 个连续的 2MB 窗口 */
+static uint8_t *g_user_windows[TASK_MAX];   /* N1.2：按需分配的 2MB 用户窗口 */
 static int g_current = -1;        /* 正在跑的任务下标；-1 = 内核（Shell）在跑 */
+
+/* N1.2：syscall64_entry 里的全局现场；切换任务时和 TCB 字段互相同步。 */
+extern uint64_t syscall_user_rsp;
+extern uint64_t syscall_user_rip;
+extern uint64_t syscall_user_rflags;
 static int g_inited;
 static int g_active;              /* 调度器是否在接管 CPU */
 static uint64_t g_quantum_left;
 static uint64_t g_switches;
 static uint32_t g_created;
+static uint32_t g_thread_count; /* [N2.1] */
+static uint32_t g_last_wait_pid; /* [N5.3] Linux wait4 返回的子进程 pid */
+
+static uint64_t read_fs_base(void);
+static void write_fs_base(uint64_t base);
+static int user_word_ok(uint64_t addr);
 
 /* 小工具                                                             */
 
@@ -154,15 +167,6 @@ int task_init(void)
         return 0;
     }
 
-    /* 一次要 TASK_MAX×2MB，且首地址 2MB 对齐：正好凑成连续的大页。 */
-    g_user_pool = (uint8_t *)phys_alloc_frames(
-        (uint64_t)TASK_MAX * (TASK_USER_WINDOW / PHYS_PAGE_SIZE), TASK_USER_WINDOW);
-    if (g_user_pool == (uint8_t *)0) {
-        err("task: cannot allocate 8 MB of 2 MB-aligned user windows");
-        plain("  run 'memmap' to see what the frame allocator has left");
-        return -1;
-    }
-
     for (i = 0u; i < TASK_MAX; ++i) {
         uint64_t *sp = (uint64_t *)(void *)&g_tasks[i].space;
         uint32_t k;
@@ -188,6 +192,13 @@ int task_init(void)
         g_tasks[i].code_pa = 0u;
         g_tasks[i].stack_pa = 0u;
         g_tasks[i].space_ready = 0u;
+        /* [N2.4] 每任务先绑定自己的 fd / signal 后备表；clone 时再把指针换成共享表。 */
+        g_tasks[i].fds = g_tasks[i].fd_storage;
+        g_tasks[i].sig_handler = g_tasks[i].sig_handler_storage;
+        /* [N1.2] syscall 指令入口现场 */
+        g_tasks[i].syscall_rsp = 0u;
+        g_tasks[i].syscall_rip = 0u;
+        g_tasks[i].syscall_rflags = 0u;
         for (k = 0u; k < (uint32_t)(sizeof(vmm_space_t) / 8u); ++k) {
             sp[k] = 0u;
         }
@@ -251,20 +262,37 @@ void task_reset(void)
         g_tasks[i].fault_vector = 0;
         g_tasks[i].fault_addr = 0u;
         g_tasks[i].fault_rip = 0u;
+        g_tasks[i].syscall_rsp = 0u;
+        g_tasks[i].syscall_rip = 0u;
+        g_tasks[i].syscall_rflags = 0u;
+        g_tasks[i].tgid = 0u;
+        g_tasks[i].is_thread = 0u;
+        g_tasks[i].fs_base = 0u;
+        g_tasks[i].clear_child_tid = 0u;
+        g_tasks[i].futex_addr = 0u;
+        g_tasks[i].futex_waiting = 0u;
+        g_tasks[i].linux_wait_status = 0u;
+        g_tasks[i].linux_wait_pid = 0u;
+        g_tasks[i].linux_wait_active = 0u;
     }
     g_current = -1;
     g_active = 0;
     g_quantum_left = 0u;
     g_switches = 0u;
     g_created = 0u;
+    g_thread_count = 0u;
 }
 
 uint8_t *task_user_window(uint32_t pid)
 {
-    if (pid >= TASK_MAX || g_user_pool == (uint8_t *)0) {
+    if (pid >= TASK_MAX) {
         return (uint8_t *)0;
     }
-    return g_user_pool + (uint64_t)pid * TASK_USER_WINDOW;
+    if (g_user_windows[pid] == (uint8_t *)0) {
+        g_user_windows[pid] = (uint8_t *)phys_alloc_frames(
+            TASK_USER_WINDOW / PHYS_PAGE_SIZE, TASK_USER_WINDOW);
+    }
+    return g_user_windows[pid];
 }
 
 int task_create(const char *name, uint64_t entry, uint64_t user_sp)
@@ -272,6 +300,7 @@ int task_create(const char *name, uint64_t entry, uint64_t user_sp)
     uint32_t i;
     task_t *t;
     uint8_t *ks;
+    uint8_t *win;
 
     if (!g_inited && task_init() != 0) {
         return -1;
@@ -284,6 +313,12 @@ int task_create(const char *name, uint64_t entry, uint64_t user_sp)
     }
     if (i == TASK_MAX) {
         err("task: no free TCB slot");
+        return -1;
+    }
+
+    win = task_user_window(i);
+    if (win == (uint8_t *)0) {
+        err("task: no frames left for a 2MB user window");
         return -1;
     }
 
@@ -303,10 +338,12 @@ int task_create(const char *name, uint64_t entry, uint64_t user_sp)
     t->pid = i;
     t->parent_pid = TASK_NO_PARENT;   /* [M7] 内核造出来的任务没有父进程 */
     t->has_wait_code = 0u;
+    t->fds = t->fd_storage;                 /* [N2.4] 新进程用私有 fd 表 */
+    t->sig_handler = t->sig_handler_storage;
     file_table_init(t->fds, ZH_MAX_FDS);   /* [M9] 新进程没有任何打开的文件 */
     t->name = name;
     t->state = TASK_READY;
-    t->user_base = (uint64_t)(uintptr_t)task_user_window(i);
+    t->user_base = (uint64_t)(uintptr_t)win;
     t->user_sp = user_sp;
     t->entry = entry;
     t->ticks = 0u;
@@ -396,6 +433,8 @@ int task_create_va(const char *name)
     t->pid = i;
     t->parent_pid = TASK_NO_PARENT;   /* [M7] 内核造出来的任务没有父进程 */
     t->has_wait_code = 0u;
+    t->fds = t->fd_storage;                 /* [N2.4] 新进程用私有 fd 表 */
+    t->sig_handler = t->sig_handler_storage;
     file_table_init(t->fds, ZH_MAX_FDS);   /* [M9] 新进程没有任何打开的文件 */
     t->name = name;
     t->state = TASK_READY;
@@ -430,12 +469,83 @@ int task_create_va(const char *name)
 }
 
 /*
+ * [N4.2a] 按 Linux 进程初始栈布局铺一页：argc, argv, envp, auxv, argv[0] 字符串。
+ * rsp 指向页首，16 字节对齐；AT_PHDR/AT_PHENT/AT_PHNUM/AT_PAGESZ/AT_ENTRY/AT_BASE
+ * 都是真实值。glibc 的 _start 和 ld.so 都从这个布局取参数；本版先让自检程序读它。
+ */
+static void build_linux_stack(task_t *t, const char *argv0, const elf_image_t *img)
+{
+    uint8_t *mem = (uint8_t *)(uintptr_t)t->stack_pa;
+    /* 栈页在窗口最后 4KB；Linux 初始栈从页顶往下留 0x200 字节，
+     * 因为 _start 的 push rbp 会先写 rsp-8。不能把 rsp 放在页首。 */
+    uint64_t stack_va = VMM_USER_BASE + VMM_USER_SPAN - 0x200u;
+    uint64_t page_off = VMM_PAGE_SIZE - 0x200u;
+    uint64_t *sp = (uint64_t *)(void *)(mem + page_off);
+    uint64_t *aux;
+    uint64_t str_off = 0x100u;
+    uint64_t env_off = 0x1C0u;
+    uint64_t env2_off = 0x1E0u;
+    uint64_t i;
+    uint64_t len = 0u;
+
+    while (argv0 != (const char *)0 && argv0[len] != '\0' && len < 96u) {
+        ++len;
+    }
+
+    sp[0] = 1u;                                  /* argc */
+    sp[1] = stack_va + str_off;                  /* argv[0] */
+    sp[2] = 0u;                                  /* argv[1] == NULL */
+    sp[3] = stack_va + env_off;                  /* envp[0] */
+    sp[4] = stack_va + env2_off;                 /* envp[1] */
+    sp[5] = 0u;                                  /* envp[2] == NULL */
+    aux = &sp[6];
+    aux[0] = 6u;  aux[1] = VMM_PAGE_SIZE;        /* AT_PAGESZ */
+    aux[2] = 3u;  aux[3] = img->phdr;            /* AT_PHDR */
+    aux[4] = 4u;  aux[5] = img->phent;           /* AT_PHENT */
+    aux[6] = 5u;  aux[7] = img->phnum;           /* AT_PHNUM */
+    aux[8] = 9u;  aux[9] = (img->main_entry != 0u) ? img->main_entry : img->entry; /* AT_ENTRY */
+    aux[10] = 7u; aux[11] = img->interp_base;    /* AT_BASE: 0 表示没有 interpreter */
+    aux[12] = 31u; aux[13] = stack_va + str_off; /* AT_EXECFN */
+    aux[14] = 25u; aux[15] = stack_va + 0x180u;  /* AT_RANDOM */
+    aux[16] = 0u;  aux[17] = 0u;                  /* AT_NULL */
+
+    for (i = 0u; i < len; ++i) {
+        mem[page_off + str_off + i] = (uint8_t)argv0[i];
+    }
+    mem[page_off + str_off + len] = '\0';
+
+    /* 动态链接器要能找到 /lib/libc.so.6；默认搜索路径里没有本内核的 /lib。 */
+    {
+        static const char env_lib[] = "LD_LIBRARY_PATH=/lib";
+        static const char env_dbg[] = "LD_DEBUG=libs";
+        for (i = 0u; env_lib[i] != '\0'; ++i) {
+            mem[page_off + env_off + i] = (uint8_t)env_lib[i];
+        }
+        mem[page_off + env_off + i] = '\0';
+        for (i = 0u; env_dbg[i] != '\0'; ++i) {
+            mem[page_off + env2_off + i] = (uint8_t)env_dbg[i];
+        }
+        mem[page_off + env2_off + i] = '\0';
+    }
+
+    /* AT_RANDOM 是 glibc 的 stack guard 来源；静态 glibc 会在
+     * __libc_start_main 里直接解引用它。先给 16 个非零字节，
+     * 不是密码学随机数，但足以让启动流程不摸空指针。 */
+    for (i = 0u; i < 16u; ++i) {
+        mem[page_off + 0x180u + i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 17u));
+    }
+
+    t->user_sp = stack_va;   /* argc 在栈上，rsp 16 字节对齐 */
+}
+
+/*
  * [ADD] M6：按 ELF 文件建进程。跟 task_create_va 只差一处，但这一处最要紧：代码页不再由内核
  * 往里铺机器码，交给 elf_load_into() 按程序头逐段装进来。页数、内容、入口地址全来自那个外部
  * 编译出来的文件，内核从造程序变成装程序。
  */
-int task_create_elf(const char *name, const uint8_t *blob, uint64_t size,
-                    elf_image_t *img)
+static int task_create_elf_common(const char *name, const uint8_t *blob, uint64_t size,
+                                  const uint8_t *interp_blob, uint64_t interp_size,
+                                  elf_image_t *img)
 {
     uint32_t i;
     task_t *t;
@@ -487,6 +597,33 @@ int task_create_elf(const char *name, const uint8_t *blob, uint64_t size,
             return -1;
         }
 
+        /* [N4.2b2a] 静态 glibc 的启动栈比裸 _start 用得多：给它 64KB。
+         * 只对 glibcdemo 放宽，其他 ELF 仍是一页，避免改变 M7 的 fork 计数。 */
+        if (name != (const char *)0 &&
+            ((name[0] == 'g' && name[1] == 'l') ||
+             (name[0] == 'd' && name[1] == 'y') ||
+             (name[0] == 'p' && name[1] == 't') ||
+             (name[0] == 'e' && name[1] == 'x') ||   /* [N5.3] execdyn */
+             (name[0] == 'n' && name[1] == 'e') ||   /* [N5.4a] nettest */
+             (name[0] == 'd' && name[1] == 'n') ||   /* [N5.4b] dnstest */
+             (name[0] == 'e' && name[1] == 'v') ||   /* [N5.4c] eventtest */
+             (name[0] == 'm' && name[1] == 'm'))) {   /* [N5.2d] mmapbig */
+            uint64_t k;
+            for (k = 1u; k <= 15u; ++k) {
+                uint64_t extra = (uint64_t)(uintptr_t)phys_alloc_frame();
+                if (extra == 0u) {
+                    err("task: no frames left for the glibc stack");
+                    return -1;
+                }
+                if (vmm_map_4k(&t->space,
+                               VMM_USER_BASE + VMM_USER_SPAN - (k + 1u) * VMM_PAGE_SIZE,
+                               extra, 1) != 0) {
+                    err("task: mapping the extended user stack failed");
+                    return -1;
+                }
+            }
+        }
+
         t->stack_pa = stack_pa;
         t->space_ready = 1u;
     }
@@ -499,20 +636,42 @@ int task_create_elf(const char *name, const uint8_t *blob, uint64_t size,
         return -1;
     }
 
+    /* [N4.2b] 有 PT_INTERP 时，再把 interpreter 装进同一个地址空间。
+     * 本版先验证交棒：main 停在 e_entry，boot 到 interp，auxv 里
+     * AT_ENTRY 指 main、AT_BASE 指 interp。真正 ld.so 的共享库装载留给下一步。 */
+    if (img->has_interp != 0u) {
+        elf_image_t interp_img;
+        if (interp_blob == (const uint8_t *)0 || interp_size == 0u) {
+            err("task: PT_INTERP found, but no interpreter blob was supplied");
+            t->state = TASK_FREE;
+            return -1;
+        }
+        if (elf_load_at(&t->space, interp_blob, interp_size,
+                        VMM_USER_BASE + 0x300000u, 1, &interp_img) != 0) {
+            err("task: interpreter load failed");
+            plain(elf_last_error());
+            t->state = TASK_FREE;
+            return -1;
+        }
+        img->main_entry = img->entry;
+        img->interp_entry = interp_img.entry;
+        img->interp_base = interp_img.load_base;
+        img->entry = interp_img.entry;   /* 第一次进 ring3 从 interpreter 开始 */
+    }
+
     t->pid = i;
     t->parent_pid = TASK_NO_PARENT;   /* [M7] 内核造出来的任务没有父进程 */
     t->has_wait_code = 0u;
+    t->fds = t->fd_storage;                 /* [N2.4] 新进程用私有 fd 表 */
+    t->sig_handler = t->sig_handler_storage;
     file_table_init(t->fds, ZH_MAX_FDS);   /* [M9] 新进程没有任何打开的文件 */
     t->name = name;
     t->state = TASK_READY;
     t->cr3 = t->space.cr3;
     t->user_base = VMM_USER_BASE;
-    /* [M11] 栈顶往下留 8 字节，让 _start 入口处 rsp ≡ 8 (mod 16)。gcc 认为函数是被
-     * call 进来的（入口 rsp+8 对齐），iretq 不会替我们压返回地址；对不上，
-     * movaps %xmm0,(%rsp) 就成 #GP（vector 13）。 */
-    t->user_sp = VMM_USER_BASE + VMM_USER_SPAN - 8u;
     t->entry = img->entry;
     t->code_pa = vmm_probe(&t->space, img->entry & ~0xFFFULL);
+    build_linux_stack(t, name, img);   /* [N4.2a] 铺 Linux 初始栈，rsp/argv/auxv */
     t->ticks = 0u;
     t->switches = 0u;
     t->exit_code = 0;
@@ -534,6 +693,21 @@ int task_create_elf(const char *name, const uint8_t *blob, uint64_t size,
 
     ++g_created;
     return (int)t->pid;   /* 不能 return i：上面的 sig_handler 循环已经把 i 跑成了 32 */
+}
+
+int task_create_elf(const char *name, const uint8_t *blob, uint64_t size,
+                    elf_image_t *img)
+{
+    return task_create_elf_common(name, blob, size,
+                                  (const uint8_t *)0, 0u, img);
+}
+
+int task_create_elf_dyn(const char *name, const uint8_t *blob, uint64_t size,
+                        const uint8_t *interp_blob, uint64_t interp_size,
+                        elf_image_t *img)
+{
+    return task_create_elf_common(name, blob, size,
+                                  interp_blob, interp_size, img);
 }
 
 /* [M7] fork / wait：进程第一次能"生"出自己                          */
@@ -564,9 +738,24 @@ uint32_t task_wait_count(void)
     return g_wait_count;
 }
 
+uint32_t task_last_wait_pid(void)
+{
+    return g_last_wait_pid;
+}
+
+uint32_t task_thread_count(void)
+{
+    return g_thread_count;
+}
+
 void task_set_exec_verbose(int on)
 {
     g_exec_verbose = (on != 0) ? 1 : 0;
+}
+
+int task_exec_verbose_enabled(void)
+{
+    return g_exec_verbose;
 }
 
 uint32_t task_reclaim_space_count(void)
@@ -618,7 +807,7 @@ int task_fork_current(struct regs *r)
         }
     }
     if (i == TASK_MAX) {
-        err("fork: no free TCB slot (TASK_MAX is 4)");
+        err("fork: no free TCB slot (TASK_MAX is 64)");
         return -1;
     }
     child = &g_tasks[i];
@@ -669,7 +858,17 @@ int task_fork_current(struct regs *r)
     child->fault_error = 0u;
     child->parent_pid = parent->pid;
     child->has_wait_code = 0u;
+    child->linux_wait_status = 0u;
+    child->linux_wait_pid = 0u;
+    child->linux_wait_active = 0u;
+    /* [N5.3] fork 出来的进程要继承父进程的 FS 基址：动态 glibc 的 errno/TLS
+     * 全在 fs:[...]，少了这一行子进程一回用户态就会在栈/TCB 上跑飞。 */
+    child->fs_base = parent->fs_base;
+    child->is_thread = 0u;
+    child->tgid = (uint32_t)i;
     /* [M9] 子进程继承父进程的 fd 表（Linux：fork 之后父子共享同一批打开的文件） */
+    child->fds = child->fd_storage;       /* [N2.4] fork 不共享 fd 表，只复制内容 */
+    child->sig_handler = child->sig_handler_storage;
     file_table_clone(child->fds, parent->fds, ZH_MAX_FDS);
 
     /* [ADD] M18：信号相关状态。handler 表继承，Linux 的 fork 也一样，除非 handler 是
@@ -703,8 +902,257 @@ int task_fork_current(struct regs *r)
         sh_newline();
     }
 
+    /* [N5.3 fix] COW 之后父进程自己的 PTE 已被改成只读+COW，但 TLB 里还留着
+     * 可写的陈旧项。不刷新的话，父进程继续写栈不会触发 COW，父子就会共享
+     * 同一帧——子进程 fork 后一写栈就踩了父进程的栈，父进程返回时 glibc 的
+     * 栈 canary 已经变了，于是 "stack smashing detected"。重载 CR3 冲掉 TLB。 */
+    vmm_load_cr3(parent->cr3);
+
     return (int)child->pid;   /* [ADD] M18：同理，不能用被 handler 循环/日志用过的 i */
  }
+
+/* [N2.1] clone：共享地址空间的线程 TCB。
+ * 和 fork 的关键差别：不复制页表，子线程直接继承父线程的 CR3 / user_base；
+ * 只复制中断帧并把 rsp 换成调用者给的线程栈，rax 置 0。Linux 的 copy_thread()
+ * 对 CLONE_VM 的线程也是这样做的。
+ */
+int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
+                       uint64_t tls, uint64_t clear_child_tid)
+{
+    task_t *parent;
+    task_t *child;
+    struct regs *cframe;
+    uint8_t *ks;
+    uint32_t i;
+
+    #define CLONE_VM 0x00000100u
+    #define CLONE_CHILD_SETTID 0x01000000u
+    if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX ||
+        r == (struct regs *)0) {
+        err("clone: no current task");
+        return -1;
+    }
+    /* [N5.2d] glibc fork() 走 clone(SIGCHLD) 而不是 clone(CLONE_VM)；
+     * 没有 CLONE_VM 就是进程复制，直接复用 M7 的 fork 路径（含高区 VMA/COW）。 */
+    if ((flags & CLONE_VM) == 0u) {
+        return task_fork_current(r);
+    }
+    if (child_stack == 0u) {
+        err("clone: CLONE_VM thread needs a child stack");
+        return -1;
+    }
+    parent = &g_tasks[g_current];
+
+    for (i = 0u; i < TASK_MAX; ++i) {
+        if (g_tasks[i].state == TASK_FREE) {
+            break;
+        }
+    }
+    if (i == TASK_MAX) {
+        err("clone: no free TCB slot (TASK_MAX is 64)");
+        return -1;
+    }
+    child = &g_tasks[i];
+
+    if (child->kstack_base == 0u) {
+        ks = (uint8_t *)phys_alloc_frames(TASK_KSTACK_BYTES / PHYS_PAGE_SIZE, 16u);
+        if (ks == (uint8_t *)0) {
+            err("clone: no frames left for a kernel stack");
+            return -1;
+        }
+        child->kstack_base = (uint64_t)(uintptr_t)ks;
+        child->kstack_top = child->kstack_base + TASK_KSTACK_BYTES;
+    }
+
+    /* 共享地址空间：不复制 space，只借用父线程的 CR3。space_ready=0 表示
+     * "这个 TCB 不拥有页表"，退出时不能回收父线程的空间。 */
+    child->space_ready = 0u;
+    child->cr3 = parent->cr3;
+    child->user_base = parent->user_base;
+    child->user_sp = child_stack;
+    child->entry = parent->entry;
+    child->code_pa = parent->code_pa;
+    child->stack_pa = parent->stack_pa;
+    child->is_thread = 1u;
+    child->tgid = (parent->is_thread != 0u) ? parent->tgid : parent->pid;
+    child->fs_base = tls;
+    child->clear_child_tid = clear_child_tid;
+
+    cframe = (struct regs *)(uintptr_t)(child->kstack_top - sizeof(struct regs));
+    *cframe = *r;
+    cframe->rax = 0u;
+    cframe->rsp = child_stack;
+    child->frame = (uint64_t)(uintptr_t)cframe;
+
+    child->pid = i;
+    child->name = parent->name;
+    child->state = TASK_READY;
+    child->ticks = 0u;
+    child->switches = 0u;
+    child->exit_code = 0;
+    child->fault_vector = 0;
+    child->fault_addr = 0u;
+    child->fault_rip = 0u;
+    child->fault_error = 0u;
+    child->parent_pid = TASK_NO_PARENT;   /* 线程不是 wait() 的子进程 */
+    child->has_wait_code = 0u;
+    child->linux_wait_status = 0u;
+    child->linux_wait_pid = 0u;
+    child->linux_wait_active = 0u;
+    /* [N2.4] CLONE_FILES / CLONE_SIGHAND：线程直接共用父线程的指针，
+     * 不复制表；这样 open/close 和 signal() 对所有线程立刻可见。 */
+    child->fds = parent->fds;
+    child->sig_handler = parent->sig_handler;
+
+    /* CLONE_CHILD_SETTID：把线程 id 写进用户给的 ctid，pthread_join 靠它判断线程
+     * 有没有退出；退出时 CLONE_CHILD_CLEARTID 再清零并 futex_wake。 */
+    if ((flags & CLONE_CHILD_SETTID) != 0u && clear_child_tid != 0u &&
+        user_word_ok(clear_child_tid)) {
+        *(uint32_t *)(uintptr_t)clear_child_tid = child->pid;
+    }
+
+    i = (uint32_t)child->pid;
+    child->sig_pending = 0u;
+    child->sig_mask = parent->sig_mask;
+    child->term_sig = 0u;
+    child->foreground = 0u;
+    child->sig_in_handler = 0u;
+    child->sig_handling = 0u;
+    child->tramp_pa = parent->tramp_pa;
+
+    ++g_created;
+    ++g_thread_count;
+
+    if (g_exec_verbose) {
+        sh_print(SH_PLAIN, "[kernel] clone: pid ");
+        sh_print_u32(SH_PLAIN, parent->pid);
+        sh_print(SH_PLAIN, " -> tid ");
+        sh_print_u32(SH_PLAIN, i);
+        sh_print(SH_PLAIN, "  shared cr3=");
+        show_hex64(child->cr3);
+        sh_newline();
+    }
+
+    return (int)child->pid;
+}
+
+/* [N2.2] futex 的最小实现：只做 FUTEX_WAIT / FUTEX_WAKE。
+ * 单 CPU 上没有真正的原子性竞争，先检查用户字的值，再挂起；唤醒者把
+ * 阻塞线程的帧从 TASK_FUTEX 拉回 READY，并把 rax 写 0（Linux 的 0 = 被唤醒）。
+ */
+static int user_word_ok(uint64_t addr)
+{
+    uint64_t low_end = VMM_USER_BASE + VMM_USER_SPAN;
+    uint64_t heap_end = VMM_USER_HEAP_BASE + VMM_USER_HEAP_SPAN;
+
+    /* libc 的 futex 常落在匿名堆窗口，不只看主窗口。 */
+    if (addr >= VMM_USER_BASE && addr + 4u <= low_end) {
+        return 1;
+    }
+    if (addr >= VMM_USER_HEAP_BASE && addr + 4u <= heap_end) {
+        return 1;
+    }
+    /* [N5.2d] glibc 的 futex/TLS 也可能落在大 mmap 高区。 */
+    if (addr >= VMM_HIGH_BASE && addr + 4u <= VMM_HIGH_END) {
+        return 1;
+    }
+    /* N1/N2 的旧自检仍用 identity 映射的 2MB 物理窗口（user_base 不是
+     * VMM_USER_BASE）。arch_prctl GET_FS 和旧 futex 测试都落在这里。 */
+    if (g_active && g_current >= 0 && g_current < (int)TASK_MAX) {
+        uint64_t ubase = g_tasks[g_current].user_base;
+        if (ubase != 0u && addr >= ubase &&
+            addr + 4u <= ubase + TASK_USER_WINDOW) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val)
+{
+    task_t *cur;
+
+    if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX ||
+        r == (struct regs *)0) {
+        return -1;
+    }
+    if (!user_word_ok(uaddr)) {
+        return -1;
+    }
+    if (*(volatile uint32_t *)(uintptr_t)uaddr != (uint32_t)val) {
+        return -11;                    /* Linux 的 -EAGAIN：值已经变了 */
+    }
+
+    cur = &g_tasks[g_current];
+    cur->frame = (uint64_t)(uintptr_t)r;
+    cur->futex_addr = uaddr;
+    cur->futex_waiting = 1u;
+    cur->state = TASK_FUTEX;
+    r->rax = 0u;                       /* 被唤醒时看到 0 */
+    schedule_away();                   /* 不返回 */
+    return 0;                          /* 不可达 */
+}
+
+uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
+{
+    uint32_t i;
+    uint32_t woken = 0u;
+
+    for (i = 0u; i < (uint32_t)TASK_MAX; ++i) {
+        task_t *t = &g_tasks[i];
+        if (t->state != TASK_FUTEX || t->futex_addr != uaddr ||
+            t->futex_waiting == 0u) {
+            continue;
+        }
+        t->futex_waiting = 0u;
+        t->futex_addr = 0u;
+        t->state = TASK_READY;
+        if (t->frame != 0u) {
+            ((struct regs *)(uintptr_t)t->frame)->rax = 0u;
+        }
+        ++woken;
+        if (count != 0u && woken >= count) {
+            break;
+        }
+    }
+    return woken;
+}
+
+/* [N2.3] arch_prctl：ARCH_SET_FS=0x1002，ARCH_GET_FS=0x1003。
+ * FS 基址是线程私有的，必须同时写 TCB 和当前 CPU 的 IA32_FS_BASE。 */
+int task_arch_prctl_current(struct regs *r, uint64_t code, uint64_t addr)
+{
+    task_t *cur;
+
+    (void)r;
+    if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX) {
+        return -1;
+    }
+    cur = &g_tasks[g_current];
+
+    if (code == 0x1002u) {              /* ARCH_SET_FS */
+        cur->fs_base = addr;
+        write_fs_base(addr);
+        return 0;
+    }
+    if (code == 0x1003u) {              /* ARCH_GET_FS */
+        if (!user_word_ok(addr) ||
+            !user_word_ok(addr + 4u)) {  /* 8 字节分两段检查 */
+            return -1;
+        }
+        *(uint64_t *)(uintptr_t)addr = cur->fs_base;
+        return 0;
+    }
+    return -1;
+}
+
+uint64_t task_fs_base_current(void)
+{
+    if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX) {
+        return 0u;
+    }
+    return g_tasks[g_current].fs_base;
+}
 
 int task_wait_current(struct regs *r)
 {
@@ -778,7 +1226,7 @@ int task_exec_current_argv(struct regs *r, const uint8_t *blob, uint64_t size,
 {
     task_t *t;
     vmm_space_t ns;
-    vmm_space_t old_space = { 0u, 0u, 0u, 0u, 0u, 0u, { 0u } };  /* [M12] 旧空间 */
+    vmm_space_t old_space = { 0 };  /* [M12] 旧空间 */
     uint64_t stack_pa;
     uint64_t argv_off[16];      /* [M11] 每个参数字符串在栈页里的偏移 */
     uint64_t arg_rsi = 0u;      /* [M11] 指针数组的虚拟地址（没有参数就是 0） */
@@ -923,8 +1371,264 @@ int task_exec_current_argv(struct regs *r, const uint8_t *blob, uint64_t size,
     return 0;
 }
 
-uint8_t *task_code_phys(uint32_t pid)
+/* [N5.3] 临时调试：把 64 位数按 16 进制打到 VGA，避免依赖 shell 的私有 helper。 */
+static void dbg_hex64(uint64_t v)
 {
+    char b[17];
+    for (int i = 15; i >= 0; --i) {
+        b[i] = (char)('0' + (v & 15u));
+        if (b[i] > '9') b[i] = (char)('a' + (v & 15u) - 10u);
+        v >>= 4;
+    }
+    b[16] = '\0';
+    sh_print(SH_PLAIN, b);
+}
+
+/* [N5.3] Linux execve 的初始栈：argc, argv[], NULL, envp[], NULL, auxv。
+ * 只铺一页，给 ld.so 启动用；Chromium 那种超长命令行后面再扩栈。 */
+static uint64_t build_execve_stack(uint64_t stack_pa, uint64_t stack_va,
+                                   const elf_image_t *img,
+                                   char *const *argv, uint32_t argc,
+                                   char *const *envp, uint32_t envc)
+{
+    uint8_t *mem = (uint8_t *)(uintptr_t)stack_pa;
+    uint64_t str_off;
+    uint64_t str_va[32];
+    uint64_t env_va[32];
+    uint64_t argv_off;
+    uint64_t envp_off;
+    uint64_t aux_off;
+    uint64_t sp_off = 0x40u;
+    uint64_t random_va;
+    uint64_t plat_va;
+    uint64_t i;
+    uint64_t *p;
+
+    if (argc > 32u) argc = 32u;
+    if (envc > 32u) envc = 32u;
+
+    /* [N5.3] 标准 Linux 栈布局：rsp 在最低处，往上依次是 argc、argv[]、
+     * envp[]、auxv，字符串池在最高处。
+     * 之前把字符串放在页首 0x40、rsp 放在 0xCC0，等于把字符串放在栈顶下方
+     * 3KB 处；ld.so 一压栈就把 "child" 踩成 0，导致 argv[1] 永远对不上。 */
+    argv_off = sp_off + 8u;
+    envp_off = argv_off + (uint64_t)(argc + 1u) * 8u;
+    aux_off = envp_off + (uint64_t)(envc + 1u) * 8u;
+    str_off = (aux_off + 17u * 16u + 15u) & ~15ull;
+    if (str_off >= 0x1000u) {
+        return 0u;                      /* 参数/环境太多，塞不下 */
+    }
+
+    for (i = 0u; i < argc; ++i) {
+        const char *s = argv[i];
+        uint64_t n = 0u;
+        if (s == (const char *)0) break;
+        while (s[n] != '\0' && n < 127u) ++n;
+        if (str_off + n + 1u > 0xF80u) break;
+        for (uint64_t k = 0u; k < n; ++k) mem[str_off + k] = (uint8_t)s[k];
+        mem[str_off + n] = '\0';
+        str_va[i] = stack_va + str_off;
+        str_off += n + 1u;
+    }
+    for (i = 0u; i < envc; ++i) {
+        const char *s = envp[i];
+        uint64_t n = 0u;
+        if (s == (const char *)0) break;
+        while (s[n] != '\0' && n < 127u) ++n;
+        if (str_off + n + 1u > 0xF80u) break;
+        for (uint64_t k = 0u; k < n; ++k) mem[str_off + k] = (uint8_t)s[k];
+        mem[str_off + n] = '\0';
+        env_va[i] = stack_va + str_off;
+        str_off += n + 1u;
+    }
+
+    /* AT_RANDOM 的 16 字节和 AT_PLATFORM 字符串也放进字符串池。 */
+    if (str_off + 16u > 0xFC0u) {
+        return 0u;
+    }
+    for (i = 0u; i < 16u; ++i) {
+        mem[str_off + i] = (uint8_t)(0x5Au + i);
+    }
+    random_va = stack_va + str_off;
+    str_off += 16u;
+    if (str_off + 7u > 0xFC0u) {
+        return 0u;
+    }
+    mem[str_off + 0u] = 'x'; mem[str_off + 1u] = '8'; mem[str_off + 2u] = '6';
+    mem[str_off + 3u] = '_'; mem[str_off + 4u] = '6'; mem[str_off + 5u] = '4';
+    mem[str_off + 6u] = '\0';
+    plat_va = stack_va + str_off;
+    str_off += 7u;
+
+    *(uint64_t *)(uintptr_t)(mem + sp_off) = (uint64_t)argc;
+    for (i = 0u; i < argc; ++i) {
+        *(uint64_t *)(uintptr_t)(mem + argv_off + i * 8u) = str_va[i];
+    }
+    *(uint64_t *)(uintptr_t)(mem + argv_off + (uint64_t)argc * 8u) = 0u;
+    for (i = 0u; i < envc; ++i) {
+        *(uint64_t *)(uintptr_t)(mem + envp_off + i * 8u) = env_va[i];
+    }
+    *(uint64_t *)(uintptr_t)(mem + envp_off + (uint64_t)envc * 8u) = 0u;
+
+    p = (uint64_t *)(uintptr_t)(mem + aux_off);
+    *p++ = 6u;  *p++ = VMM_PAGE_SIZE;                         /* AT_PAGESZ */
+    *p++ = 3u;  *p++ = img->phdr;                             /* AT_PHDR */
+    *p++ = 4u;  *p++ = img->phent;                            /* AT_PHENT */
+    *p++ = 5u;  *p++ = img->phnum;                            /* AT_PHNUM */
+    *p++ = 9u;  *p++ = (img->main_entry != 0u) ? img->main_entry : img->entry;
+    *p++ = 7u;  *p++ = img->interp_base;                      /* AT_BASE */
+    *p++ = 31u; *p++ = (argc != 0u) ? str_va[0] : 0u;         /* AT_EXECFN */
+    *p++ = 25u; *p++ = random_va;                             /* AT_RANDOM */
+    *p++ = 16u; *p++ = 0u;                                    /* AT_HWCAP */
+    *p++ = 17u; *p++ = 100u;                                  /* AT_CLKTCK */
+    *p++ = 23u; *p++ = 0u;                                    /* AT_SECURE */
+    *p++ = 11u; *p++ = 0u;                                    /* AT_UID */
+    *p++ = 12u; *p++ = 0u;                                    /* AT_EUID */
+    *p++ = 13u; *p++ = 0u;                                    /* AT_GID */
+    *p++ = 14u; *p++ = 0u;                                    /* AT_EGID */
+    *p++ = 15u; *p++ = plat_va;                               /* AT_PLATFORM */
+    *p++ = 0u;  *p++ = 0u;                                    /* AT_NULL */
+
+    if (g_exec_verbose) {
+        sh_print(SH_PLAIN, "[kernel] execve stack: va=");
+        dbg_hex64(stack_va);
+        sh_print(SH_PLAIN, " rsp_off=");
+        dbg_hex64(sp_off);
+        sh_print(SH_PLAIN, " argc=");
+        dbg_hex64((uint64_t)argc);
+        sh_newline();
+    }
+    return stack_va + sp_off;
+}
+
+/* [N5.3] 真正的 Linux execve：主 ELF + PT_INTERP 都装进新空间，
+ * 铺 auxv，从 ld.so 入口起跑。旧映像在换 CR3 之后回收。 */
+int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
+                            elf_image_t *img, char *const *argv, uint32_t argc,
+                            char *const *envp, uint32_t envc)
+{
+    static uint8_t s_interp_blob[512u * 1024u];
+    task_t *t;
+    vmm_space_t ns;
+    vmm_space_t old_space = { 0 };
+    uint64_t stack_pa;
+    uint64_t stack_va;
+    uint64_t user_rsp;
+    uint64_t interp_size = 0u;
+
+    if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX ||
+        r == (struct regs *)0) {
+        err("execve: no current task");
+        return -1;
+    }
+    t = &g_tasks[g_current];
+
+    if (vmm_space_create(&ns, VMM_USER_BASE) != 0) {
+        err("execve: no page table frames");
+        return -1;
+    }
+    stack_pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+    if (stack_pa == 0u) {
+        err("execve: no stack frame");
+        return -1;
+    }
+    stack_va = VMM_USER_BASE + VMM_USER_SPAN - VMM_PAGE_SIZE;
+    if (vmm_map_4k(&ns, stack_va, stack_pa, 1) != 0) {
+        err("execve: stack map failed");
+        return -1;
+    }
+    /* [N5.3] 动态 glibc 的启动栈不止一页：ld.so 在 main 之前会用到 >4KB。
+     * 先给 16 页（64KB），后面的 execve 测试就不会在 0x43ffee80 处掉页。 */
+    for (uint64_t k = 1u; k <= 15u; ++k) {
+        uint64_t extra = (uint64_t)(uintptr_t)phys_alloc_frame();
+        if (extra == 0u ||
+            vmm_map_4k(&ns, stack_va - k * VMM_PAGE_SIZE, extra, 1) != 0) {
+            err("execve: extended stack map failed");
+            return -1;
+        }
+    }
+    if (elf_load_into(&ns, blob, size, img) != 0) {
+        err("execve: main ELF load failed");
+        plain(elf_last_error());
+        return -1;
+    }
+    if (img->has_interp != 0u) {
+        elf_image_t interp_img;
+        if (ramfs_read_file(img->interp, s_interp_blob,
+                            (uint64_t)sizeof(s_interp_blob), &interp_size) != RAMFS_OK) {
+            err("execve: interpreter missing");
+            plain(img->interp);
+            return -1;
+        }
+        if (elf_load_at(&ns, s_interp_blob, interp_size,
+                        VMM_USER_BASE + 0x300000u, 1, &interp_img) != 0) {
+            err("execve: interpreter load failed");
+            plain(elf_last_error());
+            return -1;
+        }
+        img->main_entry = img->entry;
+        img->interp_entry = interp_img.entry;
+        img->interp_base = interp_img.load_base;
+        img->entry = interp_img.entry;
+    }
+
+    user_rsp = build_execve_stack(stack_pa, stack_va, img, argv, argc, envp, envc);
+    if (user_rsp == 0u) {
+        err("execve: initial stack overflow");
+        return -1;
+    }
+    old_space = t->space;
+    t->space = ns;
+    t->cr3 = ns.cr3;
+    t->space_ready = 1u;
+    t->entry = img->entry;
+    t->code_pa = vmm_probe(&t->space, t->entry & ~0xFFFULL);
+    t->stack_pa = stack_pa;
+    t->user_sp = user_rsp;
+    t->fs_base = 0u;
+    /* [N5.3] 换了新地址空间，老的 2MB 窗口基点必须同步到新的 1GB arena，
+     * 否则 sys_write/read 的 user_ptr_ok 会把合法用户指针判成越界。 */
+    t->user_base = VMM_USER_BASE;
+    t->syscall_rsp = user_rsp;
+    syscall_user_rsp = user_rsp;
+
+    r->rip = t->entry;
+    r->rsp = user_rsp;
+    r->rax = 0u;
+    r->rbp = 0u;
+    r->rbx = 0u;
+    r->rcx = 0u;
+    r->rdi = (uint64_t)argc;
+    r->rsi = 0u;
+    r->rdx = 0u;
+    r->r8 = 0u;
+    r->r9 = 0u;
+    r->r10 = 0u;
+    r->r11 = 0u;
+    r->r12 = 0u;
+    r->r13 = 0u;
+    r->r14 = 0u;
+    r->r15 = 0u;
+
+    vmm_load_cr3(t->cr3);
+    task_arch_prctl_current(r, 0x1002u, 0u);   /* 清 FS，ld.so 会重设 TLS */
+
+    if (old_space.cr3 != 0u) {
+        reclaim_space(&old_space);
+    }
+    ++g_exec_count;
+
+    if (g_exec_verbose) {
+        sh_print(SH_PLAIN, "[kernel] execve: pid ");
+        sh_print_u32(SH_PLAIN, t->pid);
+        sh_print(SH_PLAIN, " entry=");
+        show_hex64(t->entry);
+        sh_newline();
+    }
+    return 0;
+}
+
+uint8_t *task_code_phys(uint32_t pid){
     if (pid >= TASK_MAX || !g_tasks[pid].space_ready) {
         return (uint8_t *)0;
     }
@@ -960,11 +1664,23 @@ int vmm_current_space(vmm_space_t *out)
     if (g_current < 0 || g_current >= (int)TASK_MAX) {
         return -1;
     }
-    if (!g_tasks[g_current].space_ready || g_tasks[g_current].space.pt_pa == 0u) {
+    if (!g_tasks[g_current].space_ready || g_tasks[g_current].space.pml4_pa == 0u) {
         return -1;
     }
     *out = g_tasks[g_current].space;
     return 0;
+}
+
+/* [N3] mmap/brk 要改 heap_top，不能改副本。 */
+vmm_space_t *vmm_current_space_ptr(void)
+{
+    if (g_current < 0 || g_current >= (int)TASK_MAX) {
+        return (vmm_space_t *)0;
+    }
+    if (!g_tasks[g_current].space_ready || g_tasks[g_current].space.pml4_pa == 0u) {
+        return (vmm_space_t *)0;
+    }
+    return &g_tasks[g_current].space;
 }
 
 uint64_t task_user_window_current(void)
@@ -972,9 +1688,8 @@ uint64_t task_user_window_current(void)
     if (g_current < 0 || g_current >= (int)TASK_MAX) {
         return 0u;
     }
-    if (!g_tasks[g_current].space_ready) {
-        return 0u;             /* 老路径（M1 那种共用页表的窗口）不走这里 */
-    }
+    /* 老 task_create 路径共用内核 CR3，但仍有一块独立的 2MB 用户窗口；
+     * N1.2 的 syscall64task 就走这条路径。space_ready 只标记独立地址空间。 */
     return g_tasks[g_current].user_base;
 }
 
@@ -1011,6 +1726,50 @@ int task_sched_active(void)
     return g_active;
 }
 
+/* [N1.2] 保存/恢复 syscall 指令入口的全局现场。只在单 CPU 上跑，所以一组
+ * 全局槽 + 任务切换时搬运就够；SMP 时再改成 GS 基址。 */
+static void save_syscall_ctx(task_t *t)
+{
+    t->syscall_rsp = syscall_user_rsp;
+    t->syscall_rip = syscall_user_rip;
+    t->syscall_rflags = syscall_user_rflags;
+}
+
+static void load_syscall_ctx(const task_t *t)
+{
+    syscall_user_rsp = t->syscall_rsp;
+    syscall_user_rip = t->syscall_rip;
+    syscall_user_rflags = t->syscall_rflags;
+    syscall64_set_kstack(t->kstack_top);
+}
+
+/* [N2.3] IA32_FS_BASE 是每 CPU 的 MSR，不是每线程自动保存的；
+ * 线程切换必须自己把它搬进 TCB、再搬出来。用户态 fs:[0] 的 TLS 就靠这个。 */
+static uint64_t read_fs_base(void)
+{
+    uint32_t lo;
+    uint32_t hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000100u));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static void write_fs_base(uint64_t base)
+{
+    __asm__ volatile("wrmsr" : : "c"(0xC0000100u),
+                     "a"((uint32_t)(base & 0xFFFFFFFFu)),
+                     "d"((uint32_t)(base >> 32)));
+}
+
+static void save_fs_ctx(task_t *t)
+{
+    t->fs_base = read_fs_base();
+}
+
+static void load_fs_ctx(const task_t *t)
+{
+    write_fs_base(t->fs_base);
+}
+
 void sched_tick(struct regs *r)
 {
     int next;
@@ -1041,11 +1800,15 @@ void sched_tick(struct regs *r)
 
     g_tasks[next].state = TASK_RUNNING;
     ++g_tasks[next].switches;
+    save_syscall_ctx(cur);
+    save_fs_ctx(cur);
     g_current = next;
     ++g_switches;
 
     /* 坑 1：必须换 RSP0，否则下一个任务从 ring3 陷入时用的是旧栈。 */
     tss_set_rsp0(g_tasks[next].kstack_top);
+    load_syscall_ctx(&g_tasks[next]);
+    load_fs_ctx(&g_tasks[next]);
 
     /* 还得换 CR3。换 CR3 顺带把非全局 TLB 项刷掉，不用 invlpg。换完这一瞬间已经在新地址
      * 空间里执行了，能继续跑是因为每个进程的地址空间都把内核那 1GB 恒等映射（含本函数所在
@@ -1072,9 +1835,14 @@ static void schedule_away(void)
         }
         g_tasks[next].state = TASK_RUNNING;
         ++g_tasks[next].switches;
+        if (g_current >= 0 && g_current < (int)TASK_MAX) {
+            save_fs_ctx(&g_tasks[g_current]);
+        }
         g_current = next;
         ++g_switches;
         tss_set_rsp0(g_tasks[next].kstack_top);
+        load_syscall_ctx(&g_tasks[next]);
+        load_fs_ctx(&g_tasks[next]);
         if (g_tasks[next].cr3 != 0u) {
             vmm_load_cr3(g_tasks[next].cr3);
         }
@@ -1086,6 +1854,7 @@ static void schedule_away(void)
     /* [M5] 回 Shell 之前把 CR3 换回内核自己的：Shell 的代码/数据虽然也在每个
      * 进程地址空间里挂着，但状态还是应该回到内核自己的那一份。 */
     vmm_load_cr3(vmm_kernel_cr3());
+    write_fs_base(0u);                 /* [N2.3] Shell 不继承任何线程的 TLS */
     zh_sched_leave();                 /* 回到 task_run_all() 里 call 的下一条指令 */
 
     /*
@@ -1115,6 +1884,28 @@ static void notify_parent(task_t *cur, int code)
     if (p->state != TASK_WAIT || p->frame == 0u) {
         return;                        /* 父进程没在等，就留着僵尸位等它 wait */
     }
+    /* [N5.3] Linux wait4 正阻塞：按 Linux 语义回子进程 pid，并把 status 写回用户地址。
+     * 子进程和父进程 CR3 不同，写 status 前要临时切到父进程的页表。 */
+    if (p->linux_wait_active != 0u) {
+        if (p->linux_wait_pid != 0u && p->linux_wait_pid != cur->pid) {
+            return;                    /* 等的是别的 pid，别叫醒它 */
+        }
+        if (p->linux_wait_status != 0u) {
+            uint64_t old_cr3 = paging_get_cr3() & 0x000FFFFFFFFFF000ULL;
+            vmm_load_cr3(p->cr3);
+            *((uint32_t *)(uintptr_t)p->linux_wait_status) =
+                ((uint32_t)code & 0xFFu) << 8;
+            vmm_load_cr3(old_cr3);
+        }
+        ((struct regs *)(uintptr_t)p->frame)->rax = (uint64_t)cur->pid;
+        p->linux_wait_active = 0u;
+        p->linux_wait_status = 0u;
+        g_last_wait_pid = cur->pid;
+        p->state = TASK_READY;
+        ++g_wait_count;
+        cur->has_wait_code = 0u;
+        return;
+    }
 
     ((struct regs *)(uintptr_t)p->frame)->rax = (uint64_t)(int64_t)code;
     p->state = TASK_READY;             /* 唤醒：下一次调度就会轮到它 */
@@ -1125,6 +1916,14 @@ static void notify_parent(task_t *cur, int code)
 void task_exit(int code)
 {
     task_t *cur = &g_tasks[g_current];
+
+    /* [N2.2] pthread_join 的退出握手：CLONE_CHILD_CLEARTID 把 ctid 清零，
+     * 再 futex_wake 等在它上面的 join 线程。清零必须在标 DEAD 之前做。 */
+    if (cur->clear_child_tid != 0u && user_word_ok(cur->clear_child_tid)) {
+        *(uint32_t *)(uintptr_t)cur->clear_child_tid = 0u;
+        (void)task_futex_wake(cur->clear_child_tid, 1u);
+        cur->clear_child_tid = 0u;
+    }
 
     cur->state = TASK_DEAD;
     cur->fault_vector = 0;
@@ -1155,6 +1954,20 @@ void task_fault(struct regs *r)
     sh_print_u32(SH_ERR, (uint32_t)r->vector);
     sh_print(SH_ERR, " rip=");
     show_hex64(r->rip);
+    sh_print(SH_ERR, " rsp=");
+    show_hex64(r->rsp);
+    sh_print(SH_ERR, " rbp=");
+    show_hex64(r->rbp);
+    if (r->rbp >= VMM_USER_BASE && r->rbp + 16u < VMM_USER_BASE + VMM_USER_TOTAL_SPAN) {
+        sh_print(SH_ERR, " [rbp]=");
+        show_hex64(*(uint64_t *)(uintptr_t)r->rbp);
+        sh_print(SH_ERR, " [rbp+8]=");
+        show_hex64(*(uint64_t *)(uintptr_t)(r->rbp + 8u));
+    }
+    if (r->rsp >= VMM_USER_BASE && r->rsp < VMM_USER_BASE + VMM_USER_TOTAL_SPAN) {
+        sh_print(SH_ERR, " ret=");
+        show_hex64(*(uint64_t *)(uintptr_t)r->rsp);
+    }
     if (r->vector == 14u) {
         sh_print(SH_ERR, " cr2=");
         show_hex64(cur->fault_addr);
@@ -1188,6 +2001,8 @@ void task_run_all(void)
     ++g_switches;
 
     tss_set_rsp0(g_tasks[first].kstack_top);
+    load_syscall_ctx(&g_tasks[first]);
+    load_fs_ctx(&g_tasks[first]);
     g_active = 1;
 
     /*
@@ -1206,6 +2021,7 @@ void task_run_all(void)
 
     /* 走到这一行 = 所有任务都结束，zh_sched_leave 把 Shell 现场还了回来。 */
     vmm_load_cr3(vmm_kernel_cr3());         /* [M5] 兜底：地址空间回到内核自己的 */
+    write_fs_base(0u);                      /* [N2.3] 别把线程 TLS 带进 Shell */
     __asm__ volatile("sti");                /* 回来时 IF 还是 0，不开中断键盘就没反应了 */
     g_active = 0;
     g_current = -1;
@@ -1432,9 +2248,12 @@ int task_demo(int mode)
         sh_print(SH_PLAIN, "         pd[0]=");
         show_hex64(*(uint64_t *)(uintptr_t)g_tasks[pid_a].space.pd_pa);
         sh_print(SH_PLAIN, " pt[0]=");
-        show_hex64(*(uint64_t *)(uintptr_t)g_tasks[pid_a].space.pt_pa);
-        sh_print(SH_PLAIN, " pt[511]=");
-        show_hex64(*(uint64_t *)(uintptr_t)(g_tasks[pid_a].space.pt_pa + 511u * 8u));
+        {
+            uint64_t pt0 = g_tasks[pid_a].space.pt_pages[0];
+            show_hex64(pt0 != 0u ? *(uint64_t *)(uintptr_t)pt0 : 0u);
+            sh_print(SH_PLAIN, " pt[511]=");
+            show_hex64(pt0 != 0u ? *(uint64_t *)(uintptr_t)(pt0 + 511u * 8u) : 0u);
+        }
         sh_newline();
         ok("dry run: both processes created, scheduler NOT started");
         return 0;
@@ -1678,6 +2497,7 @@ int task_waitpid_current(struct regs *r, int32_t pid, uint32_t flags)
             c->has_wait_code = 0u;
             file_table_init(c->fds, ZH_MAX_FDS);
             c->state = TASK_FREE;
+            g_last_wait_pid = i;
             ++g_wait_count;
             return code;
         }

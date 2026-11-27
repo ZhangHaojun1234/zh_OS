@@ -4,6 +4,74 @@
 
 #include <stdint.h>
 
+#include "acpi.h"
+#include "paging.h"
+
+/* [ADD] M38：PCIe ECAM 配置空间。
+ * 0xCF8/0xCFC 那套只在 segment 0、且固件实现了它的时候有用；现代笔记本上
+ * 大量设备（NVMe、显卡）只有 ECAM 才读得到，直接读老端口会拿到全 0 或全 1
+ * ——真机 `nvme` 里 BAR0=0x0 就是这么来的。 */
+static int      g_ecam_state;          /* 0=没试过 1=可用 2=不可用 */
+static uint64_t g_ecam_base;
+static uint16_t g_ecam_seg;
+static uint8_t  g_ecam_lo;
+static uint8_t  g_ecam_hi;
+
+static void ecam_probe(void)
+{
+    uint32_t count;
+    uint8_t lo = 0u;
+    uint8_t hi = 0u;
+
+    if (g_ecam_state != 0) {
+        return;
+    }
+    g_ecam_state = 2;                  /* 先按"不可用"处理 */
+    if (!acpi_present()) {
+        return;
+    }
+    count = acpi_mcfg_count();
+    if (count == 0u) {
+        return;
+    }
+    if (!acpi_mcfg_at(0u, &g_ecam_base, &g_ecam_seg, &lo, &hi) ||
+        g_ecam_base == 0ull) {
+        return;
+    }
+    /* 每段 ECAM 覆盖 (hi-lo+1) 个 bus，每个 bus 占 1MB。
+     * 只映射实际声明的那一段：256MB 全映射在真机上很浪费页表。 */
+    if (paging_map_2mb_range(g_ecam_base,
+                             (uint64_t)(hi - lo + 1u) * 0x100000ull) == 0) {
+        return;
+    }
+    g_ecam_lo = lo;
+    g_ecam_hi = hi;
+    g_ecam_state = 1;
+}
+
+int pci_config_backend(void)
+{
+    ecam_probe();
+    return (g_ecam_state == 1) ? 1 : 0;
+}
+
+uint64_t pci_ecam_base(void)
+{
+    ecam_probe();
+    return g_ecam_base;
+}
+
+static volatile uint8_t *ecam_ptr(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off)
+{
+    /* ECAM: base + (bus - lo) << 20 | device << 15 | function << 12 | offset */
+    uint64_t a = g_ecam_base
+               + ((uint64_t)(bus - g_ecam_lo) << 20u)
+               + ((uint64_t)(slot & 0x1Fu) << 15u)
+               + ((uint64_t)(func & 0x07u) << 12u)
+               + (uint64_t)(off & 0xFFFu);
+    return (volatile uint8_t *)(uintptr_t)a;
+}
+
 static inline void pci_outl(uint16_t port, uint32_t value)
 {
     __asm__ volatile("outl %0, %1" : : "a"(value), "Nd"(port));
@@ -38,7 +106,13 @@ static inline uint16_t pci_inw(uint16_t port)
  */
 uint32_t pci_config_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off)
 {
-    uint32_t addr = 0x80000000u | ((uint32_t)bus << 16u)
+    uint32_t addr;
+
+    ecam_probe();
+    if (g_ecam_state == 1 && bus >= g_ecam_lo && bus <= g_ecam_hi) {
+        return *(volatile uint32_t *)ecam_ptr(bus, slot, func, off);
+    }
+    addr = 0x80000000u | ((uint32_t)bus << 16u)
                   | ((uint32_t)(slot & 0x1Fu) << 11u)
                   | ((uint32_t)(func & 0x07u) << 8u)
                   | ((uint32_t)off & 0xFCu);
@@ -56,7 +130,14 @@ uint16_t pci_config_read16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off)
 void pci_config_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off,
                         uint32_t value)
 {
-    uint32_t addr = 0x80000000u | ((uint32_t)bus << 16u)
+    uint32_t addr;
+
+    ecam_probe();
+    if (g_ecam_state == 1 && bus >= g_ecam_lo && bus <= g_ecam_hi) {
+        *(volatile uint32_t *)ecam_ptr(bus, slot, func, off) = value;
+        return;
+    }
+    addr = 0x80000000u | ((uint32_t)bus << 16u)
                   | ((uint32_t)(slot & 0x1Fu) << 11u)
                   | ((uint32_t)(func & 0x07u) << 8u)
                   | ((uint32_t)off & 0xFCu);

@@ -4,6 +4,7 @@
 
 #include "paging.h"
 #include "../mm/phys.h"
+#include "../mm/heap.h"
 #include "../shell/shell.h"
 
 /*
@@ -18,6 +19,15 @@
 #define PHYS_MASK   0x000FFFFFFFFFF000ULL
 
 static uint64_t g_kernel_cr3;       /* 抓到之后不再变 */
+
+/* [N5.2d] 高地址区间的 VMA：只记录存在和 PROT 位，不按页记位图。
+ * start/end 按 4KB 对齐，end 是开区间；prot 是 Linux PROT_READ/WRITE/EXEC 位。 */
+struct vmm_vma {
+    uint64_t start;
+    uint64_t end;
+    uint32_t prot;
+    struct vmm_vma *next;
+};
 
 /* [ADD] M15：COW 的两个计数器 ， 验收时要看到的"证据"。 */
 static uint32_t g_cow_shared;       /* fork 时共享（而不是复制）了几页 */
@@ -47,9 +57,116 @@ static void zero_page(uint64_t *page)
 {
     uint32_t i;
 
-    for (i = 0u; i < VMM_ENTRIES; ++i) {
+    for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
         page[i] = 0u;
     }
+}
+
+/* [N5.2d] 取（必要时创建）某个地址的 PTE 页。
+ * 低 1GB arena 仍用一张 PD + pt_pages[]；16TB 起的 2TB 高区走通用 PML4→PDPT→PD
+ * 走表，PD/PTE 页在第一次碰到的 1GB/2MB 段才分配。这样 1TB 级 PROT_NONE 保留区
+ * 只花 4 张常驻 PDPT，不会为每个任务预占几 MB 页表。 */
+static uint64_t *vmm_pte_page(vmm_space_t *s, uint64_t va, int create)
+{
+    uint64_t idx;
+    uint64_t *dir;
+    uint64_t *pd;
+    uint64_t *pdpt;
+    uint64_t pa;
+    uint32_t pml4_idx;
+    uint32_t pdpt_idx;
+    uint32_t pd_idx;
+
+    if (s == (vmm_space_t *)0 || s->pml4_pa == 0u) {
+        return (uint64_t *)0;
+    }
+
+    /* 低 1GB：和 N5.2c 一样，单 PD + 2MB 槽数组。 */
+    if (va >= s->va_base && va < s->va_base + VMM_USER_ARENA_SPAN) {
+        if (s->pd_pa == 0u || s->pt_pages == (uint64_t *)0) {
+            return (uint64_t *)0;
+        }
+        dir = s->pt_pages;
+        idx = (va - s->va_base) >> 21;          /* 每 2MB 一个槽 */
+        pd = as_ptr(s->pd_pa);
+        if (idx >= (uint64_t)VMM_PT_PAGES) {
+            return (uint64_t *)0;
+        }
+        if (dir[idx] == 0u) {
+            if (create == 0) {
+                return (uint64_t *)0;
+            }
+            pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+            if (pa == 0u) {
+                return (uint64_t *)0;
+            }
+            dir[idx] = pa;
+            zero_page(as_ptr(pa));
+            pd[idx] = pa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+            if (s->pt_pa == 0u) {
+                s->pt_pa = pa;
+            }
+        }
+        return as_ptr(dir[idx]);
+    }
+
+    /* [N5.2d] 16TB..18TB 高区：PML4 项 -> PDPT -> PD -> PTE 逐级懒建。 */
+    if (va < VMM_HIGH_BASE || va >= VMM_HIGH_END) {
+        return (uint64_t *)0;
+    }
+    pml4_idx = (uint32_t)((va >> 39) & 0x1FFu);
+    if (pml4_idx < VMM_HIGH_PML4_FIRST ||
+        pml4_idx >= VMM_HIGH_PML4_FIRST + VMM_HIGH_PML4_COUNT) {
+        return (uint64_t *)0;
+    }
+    pdpt = as_ptr(s->high_pdpt_pa[pml4_idx - VMM_HIGH_PML4_FIRST]);
+    if (pdpt == (uint64_t *)0) {
+        return (uint64_t *)0;
+    }
+
+    pdpt_idx = (uint32_t)((va >> 30) & 0x1FFu);
+    if ((pdpt[pdpt_idx] & PAGE_PRESENT) == 0u) {
+        if (create == 0) {
+            return (uint64_t *)0;
+        }
+        pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+        if (pa == 0u) {
+            return (uint64_t *)0;
+        }
+        zero_page(as_ptr(pa));
+        pdpt[pdpt_idx] = pa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    }
+    pd = as_ptr(pdpt[pdpt_idx] & PHYS_MASK);
+
+    pd_idx = (uint32_t)((va >> 21) & 0x1FFu);
+    if ((pd[pd_idx] & PAGE_PRESENT) == 0u) {
+        if (create == 0) {
+            return (uint64_t *)0;
+        }
+        pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+        if (pa == 0u) {
+            return (uint64_t *)0;
+        }
+        zero_page(as_ptr(pa));
+        pd[pd_idx] = pa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    }
+    return as_ptr(pd[pd_idx] & PHYS_MASK);
+}
+
+/* [N5.2c] 2 bit/页的按需标记：低两位保存 flags，0 表示没有承诺。 */
+static uint8_t vmm_want_get(const uint8_t *bits, uint64_t page_index)
+{
+    uint64_t byte = page_index >> 2;
+    uint32_t shift = (uint32_t)(page_index & 3u) * 2u;
+    return (uint8_t)((bits[byte] >> shift) & 0x3u);
+}
+
+static void vmm_want_set(uint8_t *bits, uint64_t page_index, uint8_t flags)
+{
+    uint64_t byte = page_index >> 2;
+    uint32_t shift = (uint32_t)(page_index & 3u) * 2u;
+    bits[byte] = (uint8_t)((bits[byte] & (uint8_t)~(0x3u << shift)) |
+                           ((flags & 0x3u) << shift));
 }
 
 uint64_t vmm_kernel_cr3(void)
@@ -73,78 +190,135 @@ int vmm_space_create(vmm_space_t *s, uint64_t va_base)
     uint64_t pml4_pa;
     uint64_t pdpt_pa;
     uint64_t pd_pa;
-    uint64_t pt_pa;
     uint64_t kernel_pml4_pa;
     uint64_t kernel_pdpt_pa;
-    uint64_t kernel_pd_pa;
     uint64_t *pml4;
     uint64_t *pdpt;
     uint64_t *pd;
-    uint64_t *pt;
+    uint8_t *desire;
+    uint64_t *pt_pages;
+    uint64_t high_pdpt[VMM_HIGH_PML4_COUNT];
+    uint32_t k;
 
     if (s == (vmm_space_t *)0) {
         return -1;
     }
-    /* 只支持 2MB 对齐、且落在内核恒等映射之外的基点（本版就是 1GB 处）。 */
+    /* 只支持 64MB 对齐、且落在内核恒等映射之外的基点（本版就是 1GB 处）。 */
     if ((va_base & (VMM_USER_SPAN - 1u)) != 0u || va_base < PAGE_1GB) {
         return -1;
     }
 
-    /* 一层一帧，全从页帧分配器拿（分配出来已经是清零的）。 */
+    /* [N5.2c] PML4/PDPT/PD 各一帧；PTE 页不预分配，512 个 2MB 槽按需挂页。
+     * pt_pages[] 4KB，desire 位图 64KB；相比 N5.2a 的 256KB 连续 PTE + 32KB 数组，
+     * 每个新地址空间少预占约 220KB。 */
+    for (k = 0u; k < VMM_HIGH_PML4_COUNT; ++k) {
+        high_pdpt[k] = 0u;
+    }
     pml4_pa = (uint64_t)(uintptr_t)phys_alloc_frame();
     pdpt_pa = (uint64_t)(uintptr_t)phys_alloc_frame();
     pd_pa = (uint64_t)(uintptr_t)phys_alloc_frame();
-    pt_pa = (uint64_t)(uintptr_t)phys_alloc_frame();
-    if (pml4_pa == 0u || pdpt_pa == 0u || pd_pa == 0u || pt_pa == 0u) {
-        if (pt_pa != 0u) { phys_free_frame((void *)(uintptr_t)pt_pa); }
+    for (k = 0u; k < VMM_HIGH_PML4_COUNT; ++k) {
+        high_pdpt[k] = (uint64_t)(uintptr_t)phys_alloc_frame();
+    }
+    if (pml4_pa == 0u || pdpt_pa == 0u || pd_pa == 0u) {
+        for (k = 0u; k < VMM_HIGH_PML4_COUNT; ++k) {
+            if (high_pdpt[k] != 0u) {
+                phys_free_frame((void *)(uintptr_t)high_pdpt[k]);
+            }
+        }
         if (pd_pa != 0u) { phys_free_frame((void *)(uintptr_t)pd_pa); }
         if (pdpt_pa != 0u) { phys_free_frame((void *)(uintptr_t)pdpt_pa); }
         if (pml4_pa != 0u) { phys_free_frame((void *)(uintptr_t)pml4_pa); }
+        return -1;
+    }
+    for (k = 0u; k < VMM_HIGH_PML4_COUNT; ++k) {
+        if (high_pdpt[k] == 0u) {
+            uint32_t j;
+            for (j = 0u; j < VMM_HIGH_PML4_COUNT; ++j) {
+                if (high_pdpt[j] != 0u) {
+                    phys_free_frame((void *)(uintptr_t)high_pdpt[j]);
+                }
+            }
+            phys_free_frame((void *)(uintptr_t)pd_pa);
+            phys_free_frame((void *)(uintptr_t)pdpt_pa);
+            phys_free_frame((void *)(uintptr_t)pml4_pa);
+            return -1;
+        }
+    }
+
+    desire = (uint8_t *)kmalloc(VMM_DESIRE_BYTES);
+    pt_pages = (uint64_t *)kmalloc(VMM_PT_PAGES * sizeof(uint64_t));
+    if (desire == (uint8_t *)0 || pt_pages == (uint64_t *)0) {
+        if (desire != (uint8_t *)0) { kfree(desire); }
+        if (pt_pages != (uint64_t *)0) { kfree(pt_pages); }
+        for (k = 0u; k < VMM_HIGH_PML4_COUNT; ++k) {
+            phys_free_frame((void *)(uintptr_t)high_pdpt[k]);
+        }
+        phys_free_frame((void *)(uintptr_t)pd_pa);
+        phys_free_frame((void *)(uintptr_t)pdpt_pa);
+        phys_free_frame((void *)(uintptr_t)pml4_pa);
         return -1;
     }
 
     pml4 = as_ptr(pml4_pa);
     pdpt = as_ptr(pdpt_pa);
     pd = as_ptr(pd_pa);
-    pt = as_ptr(pt_pa);
     zero_page(pml4);
     zero_page(pdpt);
     zero_page(pd);
-    zero_page(pt);
 
-    /* 内核那一半：把内核自己的 PDPT 抄过来（0~1GB 的 2MB 大页恒等映射），U/S 保持 0，
-     * 用户态访问内核地址就在这一级被挡住。这里是共享同一张 PDPT/PD，不复制：内核映射
-     * 每个进程都一样，复制一份既浪费又容易改一处忘一处，Linux 也是共享内核页表上半部分。 */
+    /* 内核那一半：把内核 PDPT 的条目整套抄过来，再覆盖用户窗口那一项。
+     * 光抄 0~1GB 的 PD 不够：帧缓冲在 0xfd000000（PDPT 索引 3），任务在
+     * sys_write 里切到内核 CR3 打屏幕时也会缺映射。整套抄过来，U/S 保持 0，
+     * 用户态仍然在 PDPT[0] 这一级被挡住。 */
     kernel_pml4_pa = paging_get_cr3() & PHYS_MASK;
     kernel_pdpt_pa = as_ptr(kernel_pml4_pa)[0] & PHYS_MASK;
-    kernel_pd_pa = as_ptr(kernel_pdpt_pa)[0] & PHYS_MASK;
-    pdpt[0] = kernel_pd_pa | PAGE_PRESENT | PAGE_WRITABLE;
+    {
+        uint32_t k;
+        uint64_t *kernel_pdpt = as_ptr(kernel_pdpt_pa);
+        for (k = 0u; k < VMM_PT_ENTRIES; ++k) {
+            pdpt[k] = kernel_pdpt[k];
+        }
+    }
 
-    /* M5 踩过的坑，第一版就死在这儿。上面那行起初把 pdpt[0] 指向了内核的 PDPT 本身，
-     * 于是新表里 PDPT[0] 指向一个 PDPT，可 CPU 认为 PDPT 项一定指向 PD。多抄或少抄一层的
-     * 后果是恒等映射整段错位，现象是 mov cr3 的下一条指令就 #PF，而且 CR2 恰好等于 CR3 的值，
-     * 取指走的就是那张坏表。正确的做法是新 PDPT[0] 指向内核的 PD，再往下一层。 */
-
-    /* 用户那一半：1GB 处（PDPT 索引 1）指向本进程私有的 PD。 */
+    /* 用户那一半：1GB 处（PDPT 索引 1）指向本进程私有的 PD。PD 项先全部清零，
+     * 等 vmm_pte_page() 第一次碰某个 2MB 槽时再挂 PTE 页。 */
     pdpt[1] = pd_pa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
-    pd[0] = pt_pa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
 
     /* 顶层必须 U=1，否则用户态连"走到 PDPT[1]"这一步都做不到；
      * 挡不挡得住内核地址，靠的是 pdpt[0] 的 U=0，而不是这一位。 */
     pml4[0] = pdpt_pa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
 
+    /* [N5.2d] 16TB..18TB：4 个 PML4 项各挂一张常驻 PDPT；PD/PTE 全部惰性。 */
+    for (k = 0u; k < VMM_HIGH_PML4_COUNT; ++k) {
+        zero_page(as_ptr(high_pdpt[k]));
+        pml4[VMM_HIGH_PML4_FIRST + k] =
+            high_pdpt[k] | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    }
+
     {
-        uint32_t k;
-        for (k = 0u; k < VMM_ENTRIES; ++k) {
-            s->desire[k] = 0u;      /* [M16] 新空间没有任何按需承诺 */
+        uint32_t k2;
+        for (k2 = 0u; k2 < VMM_DESIRE_BYTES; ++k2) {
+            desire[k2] = 0u;      /* [M16] 新空间没有任何按需承诺 */
+        }
+        for (k2 = 0u; k2 < VMM_PT_PAGES; ++k2) {
+            pt_pages[k2] = 0u;
         }
     }
     s->cr3 = pml4_pa;
     s->pml4_pa = pml4_pa;
     s->pdpt_pa = pdpt_pa;
     s->pd_pa = pd_pa;
-    s->pt_pa = pt_pa;
+    s->pt_pa = 0u;
+    s->heap_top = 0u;
     s->va_base = va_base;
+    s->desire = desire;
+    s->pt_pages = pt_pages;
+    for (k = 0u; k < VMM_HIGH_PML4_COUNT; ++k) {
+        s->high_pdpt_pa[k] = high_pdpt[k];
+    }
+    s->high_top = 0u;
+    s->vmas = (struct vmm_vma *)0;
 
     return 0;
 }
@@ -153,40 +327,64 @@ int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable)
 {
     uint64_t flags;
     uint64_t index;
+    uint64_t desire_index;
+    uint64_t *pt;
 
-    if (s == (vmm_space_t *)0 || s->pt_pa == 0u) {
+    if (s == (vmm_space_t *)0 || s->pd_pa == 0u) {
         return -1;
     }
     if ((va & (VMM_PAGE_SIZE - 1u)) != 0u || (pa & (VMM_PAGE_SIZE - 1u)) != 0u) {
         return -1;
     }
-    if (va < s->va_base || va >= (s->va_base + VMM_USER_SPAN)) {
+    if (!((va >= s->va_base && va < s->va_base + VMM_USER_ARENA_SPAN) ||
+          (va >= VMM_HIGH_BASE && va < VMM_HIGH_END))) {
         return -1;
     }
+    if (va >= VMM_HIGH_BASE) {
+        /* 高区没有 desire 位图：VMA 本身就是"存在"的记录。 */
+        pt = vmm_pte_page(s, va, 1);
+        if (pt == (uint64_t *)0) {
+            return -1;
+        }
+        index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+        flags = PAGE_PRESENT | PAGE_USER;
+        if (writable) {
+            flags |= PAGE_WRITABLE;
+        }
+        pt[index] = (pa & PHYS_MASK) | flags;
+        return 0;
+    }
+    desire_index = (va - s->va_base) >> 12;
+    pt = vmm_pte_page(s, va, 1);        /* [N5.2c] 第一次碰这个 2MB 槽才建 PTE 页 */
+    if (pt == (uint64_t *)0) {
+        return -1;
+    }
+    index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
 
     flags = PAGE_PRESENT | PAGE_USER;
     if (writable) {
         flags |= PAGE_WRITABLE;
     }
 
-    index = (va - s->va_base) >> 12;
-    as_ptr(s->pt_pa)[index] = (pa & PHYS_MASK) | flags;
-    s->desire[index] = 0u;      /* [M16] 映射成真的了，撤销按需登记 */
+    pt[index] = (pa & PHYS_MASK) | flags;
+    vmm_want_set(s->desire, desire_index, 0u); /* 映射成真的了，撤销按需登记 */
     return 0;
 }
 
 uint64_t vmm_probe(const vmm_space_t *s, uint64_t va)
 {
     uint64_t i;
+    uint64_t *pt;
 
-    if (s == (vmm_space_t *)0 || s->pt_pa == 0u) {
+    if (s == (vmm_space_t *)0 || s->pd_pa == 0u) {
         return 0u;
     }
-    if (va < s->va_base || va >= (s->va_base + VMM_USER_SPAN)) {
+    pt = vmm_pte_page((vmm_space_t *)s, va, 0);
+    if (pt == (uint64_t *)0) {
         return 0u;
     }
-    i = (va - s->va_base) >> 12;
-    return as_ptr(s->pt_pa)[i] & PHYS_MASK;
+    i = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+    return pt[i] & PHYS_MASK;
 }
 
 /*
@@ -200,10 +398,10 @@ int vmm_space_want(vmm_space_t *s, uint64_t va, uint64_t size, uint32_t flags)
     uint64_t last;
     uint64_t i;
 
-    if (s == (vmm_space_t *)0 || s->pt_pa == 0u || size == 0u) {
+    if (s == (vmm_space_t *)0 || s->pd_pa == 0u || size == 0u) {
         return -1;
     }
-    if (va < s->va_base || va >= (s->va_base + VMM_USER_SPAN)) {
+    if (va < s->va_base || va + size > s->va_base + VMM_USER_ARENA_SPAN) {
         return -1;
     }
     first = (va - s->va_base) >> 12;
@@ -212,25 +410,29 @@ int vmm_space_want(vmm_space_t *s, uint64_t va, uint64_t size, uint32_t flags)
         return -1;
     }
     for (i = first; i <= last; ++i) {
-        /* 已经映射的页不需要"愿望"：它已经存在了。 */
-        if ((as_ptr(s->pt_pa)[i] & PAGE_PRESENT) != 0u) {
+        uint64_t cur_va = s->va_base + i * VMM_PAGE_SIZE;
+        uint64_t *pt = vmm_pte_page(s, cur_va, 0);
+        uint64_t pte_index = (cur_va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+
+        /* 已经映射的页不需要"愿望"：它已经存在了。PTE 页还没建也算不存在。 */
+        if (pt != (uint64_t *)0 && (pt[pte_index] & PAGE_PRESENT) != 0u) {
             continue;
         }
-        s->desire[i] = (uint8_t)flags;
+        vmm_want_set(s->desire, i, (uint8_t)flags);
     }
     return 0;
 }
 
 uint32_t vmm_count_wanted(const vmm_space_t *s)
 {
-    uint32_t i;
+    uint64_t i;
     uint32_t n = 0u;
 
-    if (s == (vmm_space_t *)0) {
+    if (s == (vmm_space_t *)0 || s->desire == (uint8_t *)0) {
         return 0u;
     }
-    for (i = 0u; i < VMM_ENTRIES; ++i) {
-        if (s->desire[i] != 0u) {
+    for (i = 0u; i < (uint64_t)VMM_ENTRIES; ++i) {
+        if (vmm_want_get(s->desire, i) != 0u) {
             ++n;
         }
     }
@@ -241,20 +443,37 @@ uint32_t vmm_count_wanted(const vmm_space_t *s)
 int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa)
 {
     uint64_t index;
+    uint64_t desire_index;
+    uint64_t *pt;
 
-    if (s == (vmm_space_t *)0 || s->pt_pa == 0u) {
+    if (s == (vmm_space_t *)0 || s->pd_pa == 0u) {
         return -1;
     }
     if ((va & (VMM_PAGE_SIZE - 1u)) != 0u || (pa & (VMM_PAGE_SIZE - 1u)) != 0u) {
         return -1;
     }
-    if (va < s->va_base || va >= (s->va_base + VMM_USER_SPAN)) {
+    if (!((va >= s->va_base && va < s->va_base + VMM_USER_ARENA_SPAN) ||
+          (va >= VMM_HIGH_BASE && va < VMM_HIGH_END))) {
         return -1;
     }
-    index = (va - s->va_base) >> 12;
+    if (va >= VMM_HIGH_BASE) {
+        pt = vmm_pte_page(s, va, 1);
+        if (pt == (uint64_t *)0) {
+            return -1;
+        }
+        index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+        pt[index] = (pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+        return 0;
+    }
+    desire_index = (va - s->va_base) >> 12;
+    pt = vmm_pte_page(s, va, 1);
+    if (pt == (uint64_t *)0) {
+        return -1;
+    }
+    index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
     /* 注意：这里不带 PAGE_WRITABLE ， 写就会 #PF，那就是 COW 的入口。 */
-    as_ptr(s->pt_pa)[index] = (pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
-    s->desire[index] = 0u;      /* [M16] 已经存在的页不再需要"愿望" */
+    pt[index] = (pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+    vmm_want_set(s->desire, desire_index, 0u); /* 已经存在的页不再需要"愿望" */
     return 0;
 }
 
@@ -267,7 +486,7 @@ int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa)
  */
 int vmm_cow_fault(uint64_t va, uint64_t err)
 {
-    vmm_space_t space;
+    vmm_space_t *space;
     uint64_t *pt;
     uint64_t index;
     uint64_t pte;
@@ -289,15 +508,20 @@ int vmm_cow_fault(uint64_t va, uint64_t err)
     if ((err & 0x1u) == 0u || (err & 0x2u) == 0u) {   /* 必须"存在"且"写" */
         return 0;
     }
-    if (vmm_current_space(&space) != 0) {
+    space = vmm_current_space_ptr();
+    if (space == (vmm_space_t *)0) {
         return 0;
     }
-    if (va < space.va_base || va >= (space.va_base + VMM_USER_SPAN)) {
+    if (!((va >= space->va_base && va < space->va_base + VMM_USER_ARENA_SPAN) ||
+          (va >= VMM_HIGH_BASE && va < VMM_HIGH_END))) {
         return 0;
     }
 
-    pt = as_ptr(space.pt_pa);
-    index = (va - space.va_base) >> 12;
+    pt = vmm_pte_page(space, va, 0);
+    if (pt == (uint64_t *)0) {
+        return 0;
+    }
+    index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
     pte = pt[index];
     if ((pte & PAGE_PRESENT) == 0u || (pte & PAGE_COW) == 0u) {
         return 0;                       /* 不是我们标的 COW 页 */
@@ -322,6 +546,59 @@ int vmm_cow_fault(uint64_t va, uint64_t err)
     return 1;
 }
 
+/* [N5.2d] 在高区 VMA 里找第一个覆盖 va 的区间。故意不排序，新加的 fixed/override
+ * 节点放表头，因此后加的权限覆盖先加的保留区。 */
+static struct vmm_vma *vmm_vma_find(const vmm_space_t *s, uint64_t va)
+{
+    struct vmm_vma *v;
+
+    v = s->vmas;
+    while (v != (struct vmm_vma *)0) {
+        if (va >= v->start && va < v->end) {
+            return v;
+        }
+        v = v->next;
+    }
+    return (struct vmm_vma *)0;
+}
+
+static int vmm_high_fault(vmm_space_t *s, uint64_t va, uint64_t err)
+{
+    struct vmm_vma *v;
+    uint64_t *pt;
+    uint64_t pte_index;
+    uint64_t pa;
+    uint64_t flags;
+
+    if ((err & 0x1u) != 0u) {
+        return 0;                   /* 已存在的页：COW 分支先处理 */
+    }
+    if (va < VMM_HIGH_BASE || va >= VMM_HIGH_END) {
+        return 0;
+    }
+    v = vmm_vma_find(s, va);
+    if (v == (struct vmm_vma *)0 || v->prot == 0u) {
+        return 0;                   /* PROT_NONE 保留区不能碰 */
+    }
+    pt = vmm_pte_page(s, va, 1);
+    if (pt == (uint64_t *)0) {
+        return 0;
+    }
+    pte_index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+    pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+    if (pa == 0u) {
+        return 0;
+    }
+    flags = PAGE_PRESENT | PAGE_USER;
+    if ((v->prot & VMM_PROT_WRITE) != 0u) {
+        flags |= PAGE_WRITABLE;
+    }
+    pt[pte_index] = (pa & PHYS_MASK) | flags;
+    ++g_demand_faults;
+    ++g_demand_pages;
+    return 1;
+}
+
 /*
  * [ADD] M16：按需分配分支，这一页你从没碰过，但装载时答应过它存在。判据是页不存在
  * （err bit0=0）、落在私有窗口内、desire[index] 非零（装载器用 vmm_space_want() 登记过）。
@@ -332,27 +609,40 @@ static int vmm_demand_fault_here(vmm_space_t *s, uint64_t va, uint64_t err)
 {
     uint64_t *pt;
     uint64_t index;
+    uint64_t pte_index;
     uint64_t pa;
     uint64_t flags;
+    uint8_t want;
 
     if ((err & 0x1u) != 0u) {
         return 0;                   /* 页是存在的：不是"按需"这条路 */
     }
-    index = (va - s->va_base) >> 12;
-    if (index >= (uint64_t)VMM_ENTRIES || s->desire[index] == 0u) {
+    if (va < s->va_base || va >= s->va_base + VMM_USER_ARENA_SPAN) {
         return 0;
     }
+    index = (va - s->va_base) >> 12;
+    if (index >= (uint64_t)VMM_ENTRIES) {
+        return 0;
+    }
+    want = vmm_want_get(s->desire, index);
+    if (want == 0u) {
+        return 0;
+    }
+    pt = vmm_pte_page(s, va, 1);       /* [N5.2c] 缺页时才建这个 2MB 槽的 PTE 页 */
+    if (pt == (uint64_t *)0) {
+        return 0;
+    }
+    pte_index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
     pa = (uint64_t)(uintptr_t)phys_alloc_frame();
     if (pa == 0u) {
         return 0;                   /* 没内存：交给上层按真异常处理 */
     }
     flags = PAGE_PRESENT | PAGE_USER;
-    if ((s->desire[index] & VMM_WANT_WRITE) != 0u) {
+    if ((want & VMM_WANT_WRITE) != 0u) {
         flags |= PAGE_WRITABLE;
     }
-    pt = as_ptr(s->pt_pa);
-    pt[index] = (pa & PHYS_MASK) | flags;
-    s->desire[index] = 0u;          /* 这个承诺已经兑现了 */
+    pt[pte_index] = (pa & PHYS_MASK) | flags;
+    vmm_want_set(s->desire, index, 0u); /* 这个承诺已经兑现了 */
 
     ++g_demand_faults;
     ++g_demand_pages;
@@ -367,30 +657,394 @@ static int vmm_demand_fault_here(vmm_space_t *s, uint64_t va, uint64_t err)
  */
 int vmm_page_fault(uint64_t va, uint64_t err)
 {
-    vmm_space_t space;
+    vmm_space_t *space;
     int fixed;
 
-    if (vmm_current_space(&space) != 0) {
+    space = vmm_current_space_ptr();
+    if (space == (vmm_space_t *)0) {
         return 0;
     }
-    if (va < space.va_base || va >= (space.va_base + VMM_USER_SPAN)) {
-        return 0;
+    if (va < space->va_base || va >= (space->va_base + VMM_USER_TOTAL_SPAN)) {
+        if (va < VMM_HIGH_BASE || va >= VMM_HIGH_END) {
+            return 0;
+        }
     }
 
     fixed = vmm_cow_fault(va, err);
     if (fixed != 0) {
         return fixed;
     }
-    return vmm_demand_fault_here(&space, va, err);
+    if (va >= VMM_HIGH_BASE && va < VMM_HIGH_END) {
+        return vmm_high_fault(space, va, err);
+    }
+    return vmm_demand_fault_here(space, va, err);
+}
+
+/* [N3] 匿名堆区：只登记按需页，第一次访问才真分配帧。 */
+uint64_t vmm_heap_alloc(vmm_space_t *s, uint64_t len, uint32_t flags)
+{
+    uint64_t need;
+    uint64_t va;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return 0u;
+    }
+    need = (len + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
+    if (need == 0u || s->heap_top + need > VMM_USER_HEAP_SPAN) {
+        return 0u;
+    }
+    va = VMM_USER_HEAP_BASE + s->heap_top;
+    if (vmm_space_want(s, va, need, flags) != 0) {
+        return 0u;
+    }
+    s->heap_top += need;
+    return va;
+}
+
+uint64_t vmm_heap_brk(vmm_space_t *s, uint64_t new_break)
+{
+    uint64_t old_va;
+    uint64_t new_va;
+    uint64_t old_top;
+
+    if (s == (vmm_space_t *)0) {
+        return 0u;
+    }
+    if (new_break == 0u) {
+        return VMM_USER_HEAP_BASE + s->heap_top;
+    }
+    if (new_break < VMM_USER_HEAP_BASE ||
+        new_break > VMM_USER_HEAP_BASE + VMM_USER_HEAP_SPAN) {
+        return 0u;
+    }
+    old_top = s->heap_top;
+    old_va = VMM_USER_HEAP_BASE + old_top;
+    new_va = new_break;
+    /* 只支持增长；缩小只改 break，不回收已映射页（够 N3 用）。 */
+    if (new_va > old_va) {
+        if (vmm_space_want(s, old_va, new_va - old_va, VMM_WANT_WRITE) != 0) {
+            return 0u;
+        }
+    }
+    s->heap_top = new_va - VMM_USER_HEAP_BASE;
+    return new_va;
+}
+
+static struct vmm_vma *vmm_vma_new(uint64_t start, uint64_t end, uint32_t prot)
+{
+    struct vmm_vma *v;
+
+    v = (struct vmm_vma *)kmalloc(sizeof(struct vmm_vma));
+    if (v == (struct vmm_vma *)0) {
+        return (struct vmm_vma *)0;
+    }
+    v->start = start;
+    v->end = end;
+    v->prot = prot;
+    v->next = (struct vmm_vma *)0;
+    return v;
+}
+
+/* [N5.2d] 16TB 高区里的 bump 分配：只登记 VMA，不碰页表。 */
+uint64_t vmm_high_alloc(vmm_space_t *s, uint64_t len, uint32_t prot)
+{
+    uint64_t need;
+    uint64_t va;
+    struct vmm_vma *v;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return 0u;
+    }
+    need = (len + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
+    if (need == 0u || s->high_top + need > VMM_HIGH_SPAN) {
+        return 0u;
+    }
+    va = VMM_HIGH_BASE + s->high_top;
+    v = vmm_vma_new(va, va + need, prot);
+    if (v == (struct vmm_vma *)0) {
+        return 0u;
+    }
+    v->next = s->vmas;
+    s->vmas = v;
+    s->high_top += need;
+    return va;
+}
+
+/* MAP_FIXED 到高区：允许落在已有的 PROT_NONE 保留区里，新节点放表头覆盖旧权限。 */
+uint64_t vmm_high_map_fixed(vmm_space_t *s, uint64_t addr, uint64_t len, uint32_t prot)
+{
+    uint64_t need;
+    struct vmm_vma *v;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return 0u;
+    }
+    if ((addr & (VMM_PAGE_SIZE - 1u)) != 0u ||
+        addr < VMM_HIGH_BASE || addr >= VMM_HIGH_END) {
+        return 0u;
+    }
+    need = (len + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
+    if (need == 0u || addr + need > VMM_HIGH_END) {
+        return 0u;
+    }
+    v = vmm_vma_new(addr, addr + need, prot);
+    if (v == (struct vmm_vma *)0) {
+        return 0u;
+    }
+    v->next = s->vmas;
+    s->vmas = v;
+    return addr;
+}
+
+/* 高区里按 2MB 槽清 PTE：没有 PT 的槽直接跳过，1TB 保留区不会逐页扫。 */
+static void vmm_high_unmap_pages(vmm_space_t *s, uint64_t va, uint64_t end)
+{
+    uint64_t cur;
+
+    for (cur = va; cur < end; cur += 0x200000ULL) {
+        uint64_t *pt = vmm_pte_page(s, cur, 0);
+        uint32_t i;
+        uint64_t slot_end = cur + 0x200000ULL;
+        if (slot_end > end) {
+            slot_end = end;
+        }
+        if (pt == (uint64_t *)0) {
+            continue;
+        }
+        for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
+            uint64_t page = cur + (uint64_t)i * VMM_PAGE_SIZE;
+            uint64_t pte;
+            if (page >= slot_end) {
+                break;
+            }
+            pte = pt[i];
+            if ((pte & PAGE_PRESENT) != 0u) {
+                pt[i] = 0u;
+                (void)phys_release_frame(pte & PHYS_MASK);
+            }
+        }
+    }
+}
+
+int vmm_high_unmap(vmm_space_t *s, uint64_t va, uint64_t len)
+{
+    uint64_t end;
+    struct vmm_vma **link;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return -1;
+    }
+    end = va + len;
+    if (va < VMM_HIGH_BASE || end > VMM_HIGH_END || end <= va) {
+        return -1;
+    }
+    vmm_high_unmap_pages(s, va, end);
+
+    /* 删掉被覆盖的节点；部分重叠的左/右残段各留一个节点。 */
+    link = &s->vmas;
+    while (*link != (struct vmm_vma *)0) {
+        struct vmm_vma *v = *link;
+        if (v->end <= va || v->start >= end) {
+            link = &v->next;
+            continue;
+        }
+        if (v->start < va) {
+            struct vmm_vma *left = vmm_vma_new(v->start, va, v->prot);
+            if (left == (struct vmm_vma *)0) {
+                return -1;
+            }
+            left->next = v->next;
+            *link = left;
+            link = &left->next;
+        }
+        if (v->end > end) {
+            struct vmm_vma *right = vmm_vma_new(end, v->end, v->prot);
+            if (right == (struct vmm_vma *)0) {
+                return -1;
+            }
+            right->next = v->next;
+            *link = right;
+            link = &right->next;
+        }
+        *link = v->next;
+        kfree(v);
+    }
+    return 0;
+}
+
+int vmm_high_protect(vmm_space_t *s, uint64_t va, uint64_t len, uint32_t prot)
+{
+    uint64_t end;
+    struct vmm_vma *v;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return -1;
+    }
+    end = va + len;
+    if (va < VMM_HIGH_BASE || end > VMM_HIGH_END || end <= va) {
+        return -1;
+    }
+    v = vmm_vma_new(va, end, prot);
+    if (v == (struct vmm_vma *)0) {
+        return -1;
+    }
+    v->next = s->vmas;
+    s->vmas = v;
+
+    /* 已经存在的页同步 W 位；PROT_NONE 的页只清 W，不从页表里摘掉，
+     * 免得 Chrome 把 JIT 页在 RW/ RX 之间来回切时丢内容。 */
+    {
+        uint64_t cur;
+        for (cur = va; cur < end; cur += 0x200000ULL) {
+            uint64_t *pt = vmm_pte_page(s, cur, 0);
+            uint64_t slot_end = cur + 0x200000ULL;
+            uint32_t i;
+            if (slot_end > end) {
+                slot_end = end;
+            }
+            if (pt == (uint64_t *)0) {
+                continue;
+            }
+            for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
+                uint64_t page = cur + (uint64_t)i * VMM_PAGE_SIZE;
+                if (page >= slot_end) {
+                    break;
+                }
+                if ((pt[i] & PAGE_PRESENT) == 0u) {
+                    continue;
+                }
+                if ((prot & VMM_PROT_WRITE) != 0u) {
+                    pt[i] |= PAGE_WRITABLE;
+                } else {
+                    pt[i] &= ~PAGE_WRITABLE;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+uint32_t vmm_count_vmas(const vmm_space_t *s)
+{
+    struct vmm_vma *v;
+    uint32_t n = 0u;
+
+    if (s == (vmm_space_t *)0) {
+        return 0u;
+    }
+    v = s->vmas;
+    while (v != (struct vmm_vma *)0) {
+        ++n;
+        v = v->next;
+    }
+    return n;
+}
+
+/* 深拷贝 VMA 链（fork 用）。失败返回 -1，已建的节点不回收，和本文件其它失败路径一致。 */
+static int vmm_vma_clone(vmm_space_t *dst, const vmm_space_t *src)
+{
+    struct vmm_vma *v;
+    struct vmm_vma *head = (struct vmm_vma *)0;
+
+    v = src->vmas;
+    while (v != (struct vmm_vma *)0) {
+        struct vmm_vma *n = vmm_vma_new(v->start, v->end, v->prot);
+        if (n == (struct vmm_vma *)0) {
+            return -1;
+        }
+        n->next = head;
+        head = n;
+        v = v->next;
+    }
+    dst->vmas = head;
+    return 0;
+}
+
+int vmm_unmap_range(vmm_space_t *s, uint64_t va, uint64_t len)
+{
+    uint64_t i;
+    uint64_t end;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return -1;
+    }
+    if (va >= VMM_HIGH_BASE) {
+        return vmm_high_unmap(s, va, len);
+    }
+    if (va < s->va_base || va + len > s->va_base + VMM_USER_ARENA_SPAN) {
+        return -1;
+    }
+    end = va + len;
+    for (i = va; i < end; i += VMM_PAGE_SIZE) {
+        uint64_t desire_idx = (i - s->va_base) >> 12;
+        uint64_t *pt = vmm_pte_page(s, i, 0);
+        uint64_t pte_idx = (i >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+
+        if (pt != (uint64_t *)0) {
+            uint64_t pte = pt[pte_idx];
+            if ((pte & PAGE_PRESENT) != 0u) {
+                pt[pte_idx] = 0u;
+                (void)phys_release_frame(pte & PHYS_MASK);
+            }
+        }
+        vmm_want_set(s->desire, desire_idx, 0u);
+    }
+    if (va >= VMM_USER_HEAP_BASE && end == VMM_USER_HEAP_BASE + s->heap_top) {
+        s->heap_top = va - VMM_USER_HEAP_BASE;   /* 正好在堆顶，回收 break */
+    }
+    return 0;
+}
+
+int vmm_protect_range(vmm_space_t *s, uint64_t va, uint64_t len, int writable)
+{
+    uint64_t i;
+    uint64_t end;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return -1;
+    }
+    if (va >= VMM_HIGH_BASE) {
+        uint32_t prot = VMM_PROT_READ;
+        if (writable) {
+            prot |= VMM_PROT_WRITE;
+        }
+        return vmm_high_protect(s, va, len, prot);
+    }
+    if (va < s->va_base || va + len > s->va_base + VMM_USER_ARENA_SPAN) {
+        return -1;
+    }
+    end = va + len;
+    for (i = va; i < end; i += VMM_PAGE_SIZE) {
+        uint64_t desire_idx = (i - s->va_base) >> 12;
+        uint64_t *pt = vmm_pte_page(s, i, 0);
+        uint64_t pte_idx = (i >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+        uint8_t want = vmm_want_get(s->desire, desire_idx);
+
+        if (pt != (uint64_t *)0 && (pt[pte_idx] & PAGE_PRESENT) != 0u) {
+            if (writable) {
+                pt[pte_idx] |= PAGE_WRITABLE;
+            } else {
+                pt[pte_idx] &= ~PAGE_WRITABLE;
+            }
+        } else if (want != 0u) {
+            if (writable) {
+                vmm_want_set(s->desire, desire_idx, (uint8_t)(want | VMM_WANT_WRITE));
+            } else {
+                vmm_want_set(s->desire, desire_idx, (uint8_t)(want & ~VMM_WANT_WRITE));
+            }
+        }
+    }
+    return 0;
 }
 
 int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src, uint32_t *pages_out)
 {
+    uint32_t slot;
     uint32_t i;
     uint32_t copied = 0u;
     uint32_t shared = 0u;
 
-    if (dst == (vmm_space_t *)0 || src == (vmm_space_t *)0 || src->pt_pa == 0u) {
+    if (dst == (vmm_space_t *)0 || src == (vmm_space_t *)0 || src->pml4_pa == 0u) {
         return -1;
     }
 
@@ -404,35 +1058,91 @@ int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src, uint32_t *pages_ou
      * 子进程 PT 项指向父进程同一帧，只读加 COW；父进程那一项也改成只读加 COW，
      * 否则父进程一写子进程就看见脏数据；这一帧引用计数加一。
      * 谁先写谁触发 #PF，那一刻才复制自己那份。父子都不写的情况下，fork 的用户页
-     * 代价是 0 帧，只花 4 张页表帧。
+     * 代价是 0 帧，只花已存在的 PTE 页和 PD/PDPT/PML4。
      */
-    for (i = 0u; i < VMM_ENTRIES; ++i) {
-        uint64_t *src_pt = as_ptr(src->pt_pa);
-        uint64_t pte = src_pt[i];
-        uint64_t src_pa;
-        uint64_t va;
+    for (slot = 0u; slot < (uint32_t)VMM_PT_PAGES; ++slot) {
+        uint64_t *src_pt;
+        uint64_t src_pa_page;
 
-        if ((pte & PAGE_PRESENT) == 0u) {
-            continue;                   /* 没映射的页在子进程里也保持"洞" */
+        src_pa_page = src->pt_pages[slot];
+        if (src_pa_page == 0u) {
+            continue;
         }
-        src_pa = pte & PHYS_MASK;
-        va = src->va_base + (uint64_t)i * VMM_PAGE_SIZE;
+        src_pt = as_ptr(src_pa_page);
+        for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
+            uint64_t pte = src_pt[i];
+            uint64_t va;
+            uint64_t src_pa;
 
-        if (vmm_map_4k_cow(dst, va, src_pa) != 0) {
-            return -1;
+            if ((pte & PAGE_PRESENT) == 0u) {
+                continue;
+            }
+            src_pa = pte & PHYS_MASK;
+            va = src->va_base + (uint64_t)slot * 0x200000ULL +
+                 (uint64_t)i * VMM_PAGE_SIZE;
+            if (vmm_map_4k_cow(dst, va, src_pa) != 0) {
+                return -1;
+            }
+            src_pt[i] = (src_pa & ~0xFFFULL) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+            phys_share_frame(src_pa);
+            ++shared;
         }
-        /* 父进程这一项：去掉 W、打上 COW（本来就是 COW 页的话只续记共享） */
-        src_pt[i] = (src_pa & ~0xFFFULL) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
-        phys_share_frame(src_pa);
+    }
 
-        ++shared;
+    /* [N5.2d] 高区同样 COW：按 PML4→PDPT→PD→PTE 走一遍，已存在的页挂给子进程。 */
+    {
+        uint32_t pi;
+        for (pi = 0u; pi < VMM_HIGH_PML4_COUNT; ++pi) {
+            uint64_t *pdpt = as_ptr(src->high_pdpt_pa[pi]);
+            uint32_t di;
+            for (di = 0u; di < VMM_PT_ENTRIES; ++di) {
+                uint64_t *pd;
+                uint32_t si;
+                if ((pdpt[di] & PAGE_PRESENT) == 0u) {
+                    continue;
+                }
+                pd = as_ptr(pdpt[di] & PHYS_MASK);
+                for (si = 0u; si < VMM_PT_ENTRIES; ++si) {
+                    uint64_t *pt;
+                    uint32_t ti;
+                    if ((pd[si] & PAGE_PRESENT) == 0u) {
+                        continue;
+                    }
+                    pt = as_ptr(pd[si] & PHYS_MASK);
+                    for (ti = 0u; ti < VMM_PT_ENTRIES; ++ti) {
+                        uint64_t pte = pt[ti];
+                        uint64_t va;
+                        uint64_t src_pa;
+
+                        if ((pte & PAGE_PRESENT) == 0u) {
+                            continue;
+                        }
+                        src_pa = pte & PHYS_MASK;
+                        va = ((uint64_t)(VMM_HIGH_PML4_FIRST + pi) << 39) +
+                             ((uint64_t)di << 30) + ((uint64_t)si << 21) +
+                             ((uint64_t)ti << 12);
+                        if (vmm_map_4k_cow(dst, va, src_pa) != 0) {
+                            return -1;
+                        }
+                        pt[ti] = (src_pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+                        phys_share_frame(src_pa);
+                        ++shared;
+                    }
+                }
+            }
+        }
     }
 
     /* [M16] 子进程继承父进程的"按需承诺"：那些还没出现的页，将来在子进程里
      * 也一样按需出现（否则子进程一碰就是真异常）。 */
-    for (i = 0u; i < VMM_ENTRIES; ++i) {
+    for (i = 0u; i < VMM_DESIRE_BYTES; ++i) {
         dst->desire[i] = src->desire[i];
     }
+    dst->heap_top = src->heap_top;
+    if (vmm_vma_clone(dst, src) != 0) {
+        return -1;
+    }
+    dst->high_top = src->high_top;
 
     if (pages_out != (uint32_t *)0) {
         *pages_out = copied;        /* COW：fork 时真正复制过的用户页 = 0 */
@@ -450,7 +1160,7 @@ int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src, uint32_t *pages_ou
  */
 int vmm_space_destroy(vmm_space_t *s, uint32_t *pages_out)
 {
-    uint64_t *pt;
+    uint32_t slot;
     uint32_t i;
     uint32_t freed_pages = 0u;
 
@@ -461,37 +1171,97 @@ int vmm_space_destroy(vmm_space_t *s, uint32_t *pages_out)
         err("vmm: refusing to destroy the kernel address space");
         return -1;
     }
-    if (s->pt_pa == 0u || s->pml4_pa == 0u) {
+    if (s->pml4_pa == 0u || s->pt_pages == (uint64_t *)0) {
         return -1;
     }
 
-    /* 1) 归还私有窗口里的每一个用户页 */
-    pt = as_ptr(s->pt_pa);
-    for (i = 0u; i < VMM_ENTRIES; ++i) {
-        uint64_t entry = pt[i];
-
-        if ((entry & PAGE_PRESENT) == 0u) {
-            continue;
-        }
-        pt[i] = 0u;
-        /* [M15] 用引用计数释放：如果这帧还和别的地址空间共享（COW），
-         * 就只减一、不归还；减到 0 才真的回分配器。 */
-        if (phys_release_frame(entry & PHYS_MASK) != 0) {
-            ++freed_pages;
+    /* 1) 归还 1GB arena 里已映射的用户页，并释放 PTE 页本身。 */
+    for (slot = 0u; slot < (uint32_t)VMM_PT_PAGES; ++slot) {
+        uint64_t page_pa = s->pt_pages[slot];
+        if (page_pa != 0u) {
+            uint64_t *pt = as_ptr(page_pa);
+            for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
+                uint64_t entry = pt[i];
+                if ((entry & PAGE_PRESENT) == 0u) {
+                    continue;
+                }
+                pt[i] = 0u;
+                if (phys_release_frame(entry & PHYS_MASK) != 0) {
+                    ++freed_pages;
+                }
+            }
+            phys_free_frame((void *)(uintptr_t)page_pa);
         }
     }
 
-    /* 2) 归还四张页表帧本身（内核共享的那个 PD 不在这里，别碰） */
-    phys_free_frame((void *)(uintptr_t)s->pt_pa);
+    /* [N5.2d] 归还高区：PML4[32..35] -> PDPT -> PD -> PTE，用户页先释放，
+     * 再把 PD/PTE/PDPT 页还给页帧分配器。 */
+    {
+        uint32_t pi;
+        for (pi = 0u; pi < VMM_HIGH_PML4_COUNT; ++pi) {
+            uint64_t *pdpt = as_ptr(s->high_pdpt_pa[pi]);
+            uint32_t di;
+            for (di = 0u; di < VMM_PT_ENTRIES; ++di) {
+                uint64_t *pd;
+                uint32_t si;
+                if ((pdpt[di] & PAGE_PRESENT) == 0u) {
+                    continue;
+                }
+                pd = as_ptr(pdpt[di] & PHYS_MASK);
+                for (si = 0u; si < VMM_PT_ENTRIES; ++si) {
+                    uint64_t *pt;
+                    uint32_t ti;
+                    if ((pd[si] & PAGE_PRESENT) == 0u) {
+                        continue;
+                    }
+                    pt = as_ptr(pd[si] & PHYS_MASK);
+                    for (ti = 0u; ti < VMM_PT_ENTRIES; ++ti) {
+                        uint64_t entry = pt[ti];
+                        if ((entry & PAGE_PRESENT) == 0u) {
+                            continue;
+                        }
+                        pt[ti] = 0u;
+                        if (phys_release_frame(entry & PHYS_MASK) != 0) {
+                            ++freed_pages;
+                        }
+                    }
+                    phys_free_frame((void *)(uintptr_t)(pd[si] & PHYS_MASK));
+                    pd[si] = 0u;
+                }
+                phys_free_frame((void *)(uintptr_t)(pdpt[di] & PHYS_MASK));
+                pdpt[di] = 0u;
+            }
+            phys_free_frame((void *)(uintptr_t)s->high_pdpt_pa[pi]);
+            s->high_pdpt_pa[pi] = 0u;
+        }
+    }
+
+    /* 2) 归还 PD/PDPT/PML4（内核共享的那个 PD 不在这里，别碰）。 */
     phys_free_frame((void *)(uintptr_t)s->pd_pa);
     phys_free_frame((void *)(uintptr_t)s->pdpt_pa);
     phys_free_frame((void *)(uintptr_t)s->pml4_pa);
+
+    if (s->desire != (uint8_t *)0) {
+        kfree(s->desire);
+    }
+    if (s->pt_pages != (uint64_t *)0) {
+        kfree(s->pt_pages);
+    }
+    while (s->vmas != (struct vmm_vma *)0) {
+        struct vmm_vma *v = s->vmas;
+        s->vmas = v->next;
+        kfree(v);
+    }
+    s->desire = (uint8_t *)0;
+    s->pt_pages = (uint64_t *)0;
+    s->high_top = 0u;
 
     s->cr3 = 0u;
     s->pml4_pa = 0u;
     s->pdpt_pa = 0u;
     s->pd_pa = 0u;
     s->pt_pa = 0u;
+    s->heap_top = 0u;
 
     if (pages_out != (uint32_t *)0) {
         *pages_out = freed_pages;
@@ -500,15 +1270,22 @@ int vmm_space_destroy(vmm_space_t *s, uint32_t *pages_out)
 }
 uint32_t vmm_count_mapped(const vmm_space_t *s)
 {
+    uint32_t slot;
     uint32_t i;
     uint32_t n = 0u;
 
-    if (s == (vmm_space_t *)0 || s->pt_pa == 0u) {
+    if (s == (vmm_space_t *)0 || s->pml4_pa == 0u ||
+        s->pt_pages == (uint64_t *)0) {
         return 0u;
     }
-    for (i = 0u; i < VMM_ENTRIES; ++i) {
-        if ((as_ptr(s->pt_pa)[i] & PAGE_PRESENT) != 0u) {
-            ++n;
+    for (slot = 0u; slot < (uint32_t)VMM_PT_PAGES; ++slot) {
+        if (s->pt_pages[slot] != 0u) {
+            uint64_t *pt = as_ptr(s->pt_pages[slot]);
+            for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
+                if ((pt[i] & PAGE_PRESENT) != 0u) {
+                    ++n;
+                }
+            }
         }
     }
     return n;

@@ -13,17 +13,41 @@
  * 跟别的进程无关。本文件就是这一层的雏形。
  * 这版的地址空间布局：
  *   0x0000000000000000 - 0x000000003FFFFFFF  内核恒等映射，2MB 大页，U=0，所有进程共享
- *   0x0000000040000000 - 0x00000000401FFFFF  本进程私有窗口，4KB 页，U=1，每进程一个 PD 一个 PT
+ *   0x0000000040000000 - 0x000000007FFFFFFF  本进程用户 arena，1GB，262144 个 4KB 页，U=1
+ *     0x40000000 - 0x43FFFFFF  低 64MB：ELF 代码/数据、主线程栈
+ *     0x44000000 - 0x7FFFFFFF  960MB：匿名 mmap / brk 堆区
  * 私有窗口放 1GB 处，是因为内核恒等映射正好占了 0~1GB（PD 的 512 个 2MB 大页），
  * 1GB 之后的 PDPT 槽位是空的，天然适合给用户空间。又因为 PML4 索引是 va >> 39，
  * 0x40000000 的 PML4 索引是 0，所以每个进程的 PML4 只有 [0] 有用：指向自己的 PDPT，
  * PDPT[0] 抄内核的恒等映射、PDPT[1] 指向自己的 PD。所谓"内核映射共享、用户空间私有"就这样。
  */
 
-#define VMM_USER_BASE       0x0000000040000000ULL   /* 用户窗口起点：1GB 处，2MB 对齐 */
-#define VMM_USER_SPAN       0x0000000000200000ULL   /* 窗口大小：2MB = 512 个 4KB 页 */
+#define VMM_USER_BASE       0x0000000040000000ULL   /* 用户窗口起点：1GB 处，64MB 对齐 */
+#define VMM_USER_SPAN       0x0000000004000000ULL   /* 低 64MB：ELF 代码/数据/主线程栈 */
+#define VMM_USER_LOW_SPAN   VMM_USER_SPAN
+#define VMM_USER_ARENA_SPAN 0x0000000040000000ULL   /* [N5.2c] 整个用户 arena：1GB */
+#define VMM_USER_HEAP_BASE  0x0000000044000000ULL   /* 匿名 mmap / brk 起点：低窗口之后 */
+#define VMM_USER_HEAP_SPAN  (VMM_USER_ARENA_SPAN - VMM_USER_LOW_SPAN) /* 960MB */
+#define VMM_USER_TOTAL_SPAN VMM_USER_ARENA_SPAN     /* 低窗口 + 堆窗口 = 1GB */
 #define VMM_PAGE_SIZE       4096ULL
-#define VMM_ENTRIES         512u
+#define VMM_PT_ENTRIES      512u                    /* 一张 PTE 页能装 512 项 */
+#define VMM_ENTRIES         (VMM_USER_ARENA_SPAN / VMM_PAGE_SIZE) /* 262144 个 4KB 页 */
+#define VMM_PT_PAGES        (VMM_USER_ARENA_SPAN / 0x200000ULL)   /* 512 个 2MB 槽 */
+#define VMM_DESIRE_BYTES    (VMM_ENTRIES / 4u)      /* 2 bit/页，1GB 只占 64KB */
+
+/*
+ * [N5.2d] 大地址空间：Chrome/V8 的 64 位进程会先 mmap 一大片 PROT_NONE 保留区
+ * （V8 sandbox 的 cage 就是 1TB 级），1GB 的堆区根本接不住。
+ * 这里在 16TB 处再开 2TB 的懒映射区：不占每页位图，只有 VMA 链表 + PTE 页，
+ * 页表按 1GB 段惰性建立。它和低 1GB 的 brk/ELF 区互不打扰。
+ */
+#define VMM_HIGH_BASE       0x0000100000000000ULL   /* 16TB，512GB 对齐 */
+#define VMM_HIGH_SPAN       0x0000020000000000ULL   /* 2TB */
+#define VMM_HIGH_PML4_FIRST 32u                     /* 16TB / 512GB = 32 */
+#define VMM_HIGH_PML4_COUNT 4u                      /* 2TB / 512GB = 4 个 PML4 项 */
+#define VMM_HIGH_END        (VMM_HIGH_BASE + VMM_HIGH_SPAN)
+
+struct vmm_vma;   /* [N5.2d] 高地址区间的权限/存在记录，定义在 vmm.c */
 
 /* 一个进程的地址空间。四个 *_pa 只是把页表的物理地址留着，方便 `vmspace` 打印。 */
 typedef struct {
@@ -32,32 +56,42 @@ typedef struct {
     uint64_t pdpt_pa;
     uint64_t pd_pa;
     uint64_t pt_pa;
-    uint64_t va_base;    /* 私有窗口的虚拟地址基点（本版固定 VMM_USER_BASE） */
-    /* [ADD] M16：这一页将来出现时长什么样。0 = 不需要，既没映射也没登记按需；
-     * VMM_WANT_* 位 = 已登记为按需页，第一次访问时才真分配一帧，零填充。 */
-    uint8_t desire[VMM_ENTRIES];
+    uint64_t va_base;    /* 私有 arena 的虚拟地址基点（本版固定 VMM_USER_BASE） */
+    /* [N5.2c] 1GB arena 的惰性页表：512 个 2MB 槽，每个槽一张 PTE 页，
+     * 只有真映射/缺页时才分配。数组本身 4KB，不再预占 2MB 页表。 */
+    uint64_t *pt_pages;
+    uint64_t heap_top;   /* 堆区已提交到的字节偏移（相对 VMM_USER_HEAP_BASE） */
+    /* [N5.2c] 按需页标记改成 2 bit/页的位图：1GB arena 只占 64KB。
+     * 0 = 没映射也没登记；VMM_WANT_* 位 = 登记为按需页。 */
+    uint8_t *desire;
+    /* [N5.2d] 16TB 起的 2TB 懒映射区：4 张 PDPT 页常驻，PD/PTE 页按 1GB/2MB
+     * 段惰性分配；high_top 是 bump 分配偏移；vmas 记录每段 PROT_* 权限。 */
+    uint64_t high_pdpt_pa[VMM_HIGH_PML4_COUNT];
+    uint64_t high_top;
+    struct vmm_vma *vmas;
 } vmm_space_t;
 
 /* [M16] 按需页的"愿望位"：告诉 #PF 处理函数这一页该不该可写。 */
 #define VMM_WANT_WRITE  0x01u   /* 出现时应为可写（.bss / 栈 / 匿名数据） */
 
 /*
- * 新建一个地址空间：PML4/PDPT/PD/PT 各分配一帧，把内核恒等映射接进来（共享内核那张
- * 2MB 大页 PD，U=0），再挂上自己的私有窗口。成功 0，帧不够 -1。
+ * 新建一个地址空间：PML4/PDPT/PD 各分配一帧，PTE 页按 2MB 槽惰性分配；
+ * 把内核恒等映射接进来，再挂上 1GB 用户 arena。成功 0，帧不够 -1。
  */
 int vmm_space_create(vmm_space_t *s, uint64_t va_base);
 
 /*
- * 在私有窗口里映射一个 4KB 页，va 到 pa，都得 4KB 对齐，va 必须落在窗口内。
- * 没调用过的页就是洞里没有页，用户一碰 #PF（err 的 P=0）。成功 0，失败 -1。
+ * 在用户 arena 里映射一个 4KB 页，va 到 pa，都得 4KB 对齐，va 必须落在 arena 内。
+ * PTE 页按 2MB 槽首次使用时分配；没调用过的页就是洞里没有页，用户一碰 #PF（err 的 P=0）。
+ * 成功 0，失败 -1。
  */
 int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable);
 
 /*
- * [M7] 克隆地址空间：新建 PML4/PDPT/PD/PT，把 src 私有窗口里已映射的每一页都分配一帧、
- * 整页拷贝、映射进 dst，可写位照抄。这就是 fork 要的地址空间复制，没有 COW，父子从这
- * 一刻起各有一份独立物理页。pages_out 回填复制了多少页，可以为 0。成功 0，失败 -1；
- * 失败时已分配的帧不回收，和本内核其它失败路径一致。
+ * [M7] 克隆地址空间：新建 PML4/PDPT/PD 和 1GB arena 的描述符，PTE 页按需建；把 src
+ * 已映射的每一页都分配一帧、整页拷贝、映射进 dst，可写位照抄。这就是 fork 要的地址
+ * 空间复制，没有 COW，父子从这一刻起各有一份独立物理页。pages_out 回填复制了多少页，
+ * 可以为 0。成功 0，失败 -1；失败时已分配的帧不回收，和本内核其它失败路径一致。
  */
 int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src,
                     uint32_t *pages_out);
@@ -78,6 +112,28 @@ int vmm_space_want(vmm_space_t *s, uint64_t va, uint64_t size, uint32_t flags);
 uint32_t vmm_count_wanted(const vmm_space_t *s);   /* 登记了但还没出现的页数 */
 uint32_t vmm_demand_fault_count(void);
 uint32_t vmm_demand_page_count(void);
+
+/* [N3] 堆区：从 VMM_USER_HEAP_BASE 起按 4KB 切一块匿名区，只登记按需页，
+ * 第一次访问时才分配物理帧。返回起始虚拟地址；失败返回 0。 */
+uint64_t vmm_heap_alloc(vmm_space_t *s, uint64_t len, uint32_t flags);
+uint64_t vmm_heap_brk(vmm_space_t *s, uint64_t new_break);
+int vmm_unmap_range(vmm_space_t *s, uint64_t va, uint64_t len);
+int vmm_protect_range(vmm_space_t *s, uint64_t va, uint64_t len, int writable);
+
+/* [N5.2d] 16TB 起的 2TB 懒映射区：PROT_NONE 只登记 VMA，不分配物理页；
+ * 第一次读写才在 VMA 里补零页。fixed 版本允许 addr 落在高区内（MAP_FIXED）。 */
+#define VMM_PROT_READ   0x1u
+#define VMM_PROT_WRITE  0x2u
+#define VMM_PROT_EXEC   0x4u
+uint64_t vmm_high_alloc(vmm_space_t *s, uint64_t len, uint32_t prot);
+uint64_t vmm_high_map_fixed(vmm_space_t *s, uint64_t addr, uint64_t len,
+                            uint32_t prot);
+int vmm_high_unmap(vmm_space_t *s, uint64_t va, uint64_t len);
+int vmm_high_protect(vmm_space_t *s, uint64_t va, uint64_t len, uint32_t prot);
+uint32_t vmm_count_vmas(const vmm_space_t *s);
+
+/* [N3] 当前任务的地址空间指针（不是副本；mmap/brk 要改 heap_top，必须用指针）。 */
+vmm_space_t *vmm_current_space_ptr(void);
 
 /* 当前任务的地址空间（由 kernel/task.c 实现，避免 vmm 反向依赖 task） */
 int vmm_current_space(vmm_space_t *out);

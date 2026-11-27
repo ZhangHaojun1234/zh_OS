@@ -642,9 +642,9 @@ static void intr_arm(void)
     *(volatile uint32_t *)(g_bar + g_db + 4u * g_dci) = g_dci;
 }
 
-int xhci_init(void)
+static int xhci_init_one(const pci_dev_t *pdev)
 {
-    pci_dev_t dev;
+    pci_dev_t dev = *pdev;
     uint64_t bar;
     uint32_t hcs1, caplen, i;
     uint32_t iface = 0u, conf_value = 0u, ep_addr = 0u;
@@ -654,10 +654,6 @@ int xhci_init(void)
     g_ready = 0;
     g_err = 0;
 
-    if (!pci_find_class(0x0Cu, 0x03u, &dev)) {
-        g_err = 1;
-        return -1;                       /* 没有 USB 控制器 */
-    }
     bar = pci_bar_mmio64(&dev, 0u);
     if (bar == 0ull) {
         g_err = 2;
@@ -823,13 +819,18 @@ static void handle_report(const uint8_t *rep)
         g_last_key = code;
         ++g_presses;
 
-        /* 方向键（HID usage 0x4F..0x52）走特殊键通道 */
-        if (code >= 0x4Fu && code <= 0x52u) {
+        /* 方向键（HID usage 0x4F..0x52）走特殊键通道；Home/End/PgUp/PgDn/Del 同路 */
+        if (code == 0x4Au || code == 0x4Bu || (code >= 0x4Cu && code <= 0x52u)) {
             uint8_t k = (uint8_t)KEY_NONE;
+            if (code == 0x4Cu) { k = (uint8_t)KEY_DEL; }   /* [FIX] HID 0x4C = Delete */
             if (code == 0x4Fu) { k = (uint8_t)KEY_RIGHT; }
             if (code == 0x50u) { k = (uint8_t)KEY_LEFT; }
             if (code == 0x51u) { k = (uint8_t)KEY_DOWN; }
             if (code == 0x52u) { k = (uint8_t)KEY_UP; }
+            if (code == 0x4Au) { k = (uint8_t)KEY_HOME; }
+            if (code == 0x4Bu) { k = (uint8_t)KEY_PGUP; }
+            if (code == 0x4Du) { k = (uint8_t)KEY_END; }
+            if (code == 0x4Eu) { k = (uint8_t)KEY_PGDN; }
             keyboard_feed_special(k);
             continue;
         }
@@ -912,3 +913,40 @@ void xhci_intr_state(uint32_t *enq, uint32_t *out, uint32_t *evt_deq)
 }
 
 uint32_t xhci_last_key(void)    { return g_last_key; }
+
+/* [ADD] M34：一台机器上常常不止一个 xHCI。
+ *
+ * 真机（Redmi Book 14 2026）就枚举出三个 class 0x0c/0x03：0:13.0 / 0:13.2 / 0:20.0。
+ * 老代码用 pci_find_class 只拿第一个，而键盘/U盘很可能挂在另一个上，
+ * 于是端口扫描全部 CCS=0，报 err 5（"没插设备"），外接键盘就用不了。
+ * 现在改成把所有 xHCI 都试一遍：哪个上面有设备、能初始化成功就用哪个。
+ */
+int xhci_init(void)
+{
+    pci_dev_t list[24];
+    uint32_t n, i;
+    int found = 0;
+
+    n = pci_scan(list, 24u);
+    for (i = 0u; i < n; ++i) {
+        if (list[i].class_code != 0x0Cu || list[i].subclass != 0x03u) {
+            continue;
+        }
+        if (list[i].prog_if != 0x30u) {
+            continue;                    /* 只看 xHCI，不碰 EHCI/UHCI */
+        }
+        found = 1;
+        if (xhci_init_one(&list[i]) == 0) {
+            return 0;
+        }
+        /* err 5 = 这个控制器上一个设备都没插，换下一个继续找；
+         * 其它错误（有设备但初始化失败）保留下来，便于定位。 */
+        if (g_err != 5) {
+            return -1;
+        }
+    }
+    if (!found) {
+        g_err = 1;
+    }
+    return -1;
+}

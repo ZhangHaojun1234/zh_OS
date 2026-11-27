@@ -9,8 +9,10 @@
 #include "syscall.h"  // [ADD]  M2 系统调用：int 0x80 分发给 syscall_dispatch
 #include "task.h"  // [ADD]  M4 调度：IRQ0 抢占点 + 用户态异常杀任务
 #include "../drivers/keyboard.h"  // [ADD] M17：Ctrl-C 检测
+#include "../drivers/mouse.h"     // [ADD] M37：PS/2 鼠标（IRQ12）
 #include "../shell/shell.h"      // [ADD] M17：^C 提示
 #include "vmm.h"  // [ADD]  M15 COW：缺页时先尝试自己修好（vmm_cow_fault）
+#include "../drivers/vmx.h"   // [ADD] M47：故障安全的 MSR / VMXON 探针
 
 /*
  * 异常和 IRQ 的默认处理。0..31 是 CPU 异常，打印异常名和错误码后停住（cli + hlt）；
@@ -78,6 +80,24 @@ static void print_hex64(uint64_t value, uint8_t color)
 
 static int handle_exception(struct regs *r)
 {
+    /* [ADD] M47：故障安全探针。vmx.c 的 rdmsr / wrmsr / vmxon 桩各有一个 insn 标签，
+     *  收到 #GP / #UD 时如果 rip 正好落在 insn 上，就改到 fixup 继续跑，
+     *  让"环境没实现这个 MSR"表现为返回值 0，而不是整机 panic。 */
+    if (r->vector == 13u || r->vector == 6u) {
+        if (r->rip == (uint64_t)(uintptr_t)zh_safe_rdmsr_insn) {
+            r->rip = (uint64_t)(uintptr_t)zh_safe_rdmsr_fixup;
+            return 1;
+        }
+        if (r->rip == (uint64_t)(uintptr_t)zh_safe_wrmsr_insn) {
+            r->rip = (uint64_t)(uintptr_t)zh_safe_wrmsr_fixup;
+            return 1;
+        }
+        if (r->rip == (uint64_t)(uintptr_t)zh_safe_vmxon_insn) {
+            r->rip = (uint64_t)(uintptr_t)zh_safe_vmxon_fixup;
+            return 1;
+        }
+    }
+
     // [ADD] M15：先给 #PF 一次"自己修好自己"的机会 ， COW fork 之后，
     //  父子共享的页是只读的，谁写谁就会在这里收到一次 #PF；
     //  vmm_cow_fault() 复制一份、改成可写，然后我们直接返回 ring3 重新执行那条写指令。
@@ -193,6 +213,13 @@ static void handle_irq(struct regs *r)
             }
         }
         return;   /* EOI 已发，这一支自己收尾 */
+    }
+
+    /* [ADD] M37：IRQ12 = PS/2 鼠标 */
+    if (irq == 12u) {
+        mouse_handle_irq();
+        pic_send_eoi(irq);
+        return;
     }
 
     /* 未注册的 IRQ 也必须回 EOI，否则该线（及同级/低优先级线）不再触发 */

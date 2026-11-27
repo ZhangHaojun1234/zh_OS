@@ -27,6 +27,36 @@ uint32_t fb_cols(void);
 uint32_t fb_rows(void);
 
 /* 字符控制台的三个原语（vga.c 在 fb 可用时转发到这里） */
+void fb_move_cursor(int32_t dx);
+/* [ADD] M36 */
+void fb_cursor_hide(void);   /* [ADD] M36 */
+void fb_cursor_show(void);   /* [ADD] M36 */
+
+/* [ADD] M52：桌面合成器的后台缓冲（32bpp、<=1920x1080）。
+ * fb_back_begin() 成功后所有 fb_* 绘制都落到内存，fb_back_present_all() 再一次性上屏。 */
+int  fb_back_begin(void);
+void fb_back_end(void);
+void fb_back_present_all(void);
+
+/* [ADD] M52：读当前画面像素（桌面自绘箭头指针时保存背景用）。 */
+uint32_t fb_get_pixel(uint32_t x, uint32_t y);
+
+/* [ADD] M37：图形原语（像素坐标，颜色是 0xRRGGBB） */
+void fb_draw_pixel(uint32_t x, uint32_t y, uint32_t rgb);
+void fb_fill_rect(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+void fb_draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t rgb);
+void fb_draw_rect(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+void fb_draw_circle(int32_t cx, int32_t cy, int32_t r, uint32_t rgb);
+
+/* [ADD] M37：软件鼠标指针（保存背景再覆盖，移动时先还原） */
+void fb_pointer_move_to(int32_t x, int32_t y);
+/* [ADD] M51：GUI 模式下指针擦除只还原背景像素，不能再用文本控制台缓冲重画字符格，
+ * 否则会在桌面上留下 8x16 的黑色方块。 */
+void fb_pointer_set_gui(int on);
+void fb_pointer_set_enabled(int on);
+int  fb_pointer_enabled(void);
+int  fb_pointer_pos(int32_t *x, int32_t *y);
+
 void fb_clear(enum vga_color fg, enum vga_color bg);
 void fb_putchar(char c, enum vga_color fg, enum vga_color bg);
 void fb_scroll(void);
@@ -54,5 +84,15 @@ int cmd_memtype(int argc, char **argv);
 int cmd_videomode(int argc, char **argv);
 int cmd_res(int argc, char **argv);
 int cmd_fontscale(int argc, char **argv);
+
+/* [ADD] M34：`wc on|off` ， 手动开关帧缓冲的 write-combining（默认关，安全第一） */
+int cmd_wc(int argc, char **argv);
+
+/* [ADD] M35：控制台历史（像鼠标滚轮一样往回翻）
+ * PgUp/PgDn 或 Shift+↑/↓ 调用，delta 为"往回翻的行数"，负数表示往前。 */
+int32_t fb_view_scroll(int32_t rows);
+void    fb_view_live(void);
+uint32_t fb_view_offset(void);
+uint32_t fb_history_lines(void);
 
 #endif /* ZH_OS_FB_H */

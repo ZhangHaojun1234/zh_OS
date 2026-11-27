@@ -7,6 +7,7 @@
 #include "../kernel/syscall.h"   /* [ADD] M7：syscall_set_write_log() */
 #include "../fs/ramfs.h"   /* [ADD] M8：按路径读 ELF */
 #include "../kernel/task.h"
+#include "../kernel/syscall64.h"   /* [N4] 普通 ELF 走 Linux ABI */
 
 /*
  * build.sh 用 ld -r -b binary hello.elf 把这个 ELF 原样嵌成内核里的一个目标文件，链接器会
@@ -17,6 +18,37 @@ extern const uint8_t _binary_hello_elf_start[];
 extern const uint8_t _binary_hello_elf_end[];
 extern const uint8_t _binary_forkdemo_elf_start[];
 extern const uint8_t _binary_forkdemo_elf_end[];
+extern const uint8_t _binary_piedemo_elf_start[];   /* [ADD] N4.1 */
+extern const uint8_t _binary_piedemo_elf_end[];
+extern const uint8_t _binary_auxdemo_elf_start[];   /* [ADD] N4.2a */
+extern const uint8_t _binary_auxdemo_elf_end[];
+extern const uint8_t _binary_dyndemo_elf_start[];   /* [ADD] N4.2b */
+extern const uint8_t _binary_dyndemo_elf_end[];
+extern const uint8_t _binary_interp_elf_start[];    /* [ADD] N4.2b */
+extern const uint8_t _binary_interp_elf_end[];
+extern const uint8_t _binary_glibcdemo_elf_start[]; /* [ADD] N4.2b2a */
+extern const uint8_t _binary_glibcdemo_elf_end[];
+extern const uint8_t _binary_dynglibc_elf_start[];  /* [ADD] N4.2b2b2 */
+extern const uint8_t _binary_dynglibc_elf_end[];
+extern const uint8_t _binary_pthreaddemo_elf_start[]; /* [ADD] N5.1 */
+extern const uint8_t _binary_pthreaddemo_elf_end[];
+extern const uint8_t _binary_pthreadbig_elf_start[];  /* [ADD] N5.2 */
+extern const uint8_t _binary_pthreadbig_elf_end[];
+extern const uint8_t _binary_mmapbig_elf_start[];     /* [ADD] N5.2d */
+extern const uint8_t _binary_mmapbig_elf_end[];
+extern const uint8_t _binary_execdyn_elf_start[];     /* [ADD] N5.3 */
+extern const uint8_t _binary_execdyn_elf_end[];
+extern const uint8_t _binary_nettest_elf_start[];     /* [ADD] N5.4a */
+extern const uint8_t _binary_nettest_elf_end[];
+extern const uint8_t _binary_dnstest_elf_start[];     /* [ADD] N5.4b */
+extern const uint8_t _binary_dnstest_elf_end[];
+extern const uint8_t _binary_eventtest_elf_start[];   /* [ADD] N5.4c */
+extern const uint8_t _binary_eventtest_elf_end[];
+extern void socket_debug(int on);                     /* [ADD] N5.4b */
+extern const uint8_t _binary_ldso_elf_start[];      /* [ADD] N4.2b2b2 */
+extern const uint8_t _binary_ldso_elf_end[];
+extern const uint8_t _binary_libc_elf_start[];      /* [ADD] N4.2b2b2 */
+extern const uint8_t _binary_libc_elf_end[];
 
 static void show_hex64(uint64_t value)
 {
@@ -201,6 +233,730 @@ static int run_execdemo(void)
     return SHELL_CONTINUE;
 }
 
+/* [N4.1] `elf pie`：装载一个 ET_DYN，内核处理相对重定位后进 ring3。 */
+static int run_piedemo(void)
+{
+    const uint8_t *blob = _binary_piedemo_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_piedemo_elf_end - _binary_piedemo_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+
+    info("N4.1 PIE: load an ET_DYN (static PIE) and apply relative relocations");
+    sh_print(SH_PLAIN, "  source    : build/piedemo.elf (user/piedemo.c)");
+    sh_newline();
+    sh_print(SH_PLAIN, "  blob      : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)size);
+    sh_println(SH_PLAIN, " bytes");
+
+    pid = task_create_elf("piedemo", blob, size, &img);
+    if (pid < 0) {
+        err("elf pie: could not create the PIE process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    sh_print(SH_PLAIN, "  load      : ET_DYN=");
+    sh_print_u32(SH_PLAIN, img.is_pie);
+    sh_print(SH_PLAIN, "  bias=");
+    show_hex64(img.load_bias);
+    sh_print(SH_PLAIN, "  entry=");
+    show_hex64(img.entry);
+    sh_print(SH_PLAIN, "  relocs=");
+    sh_print_u32(SH_PLAIN, img.relocs);
+    sh_print(SH_PLAIN, "  unsupported=");
+    sh_print_u32(SH_PLAIN, img.unsupported_relocs);
+    sh_newline();
+    plain("run: the PIE checks a function pointer that only works after RELATIVE relocation");
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+
+    t = task_lookup((uint32_t)pid);
+    syscall_set_write_log(1);
+    if (t == (const task_t *)0) {
+        err("elf pie: the TCB vanished");
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  after run        : state=");
+    sh_print(SH_PLAIN, (t->state == TASK_DEAD) ? "DEAD" : "??");
+    sh_print(SH_PLAIN, "  exit code=");
+    sh_print_u32(SH_PLAIN, (uint32_t)t->exit_code);
+    sh_print(SH_PLAIN, "  faults=");
+    sh_print_u32(SH_PLAIN, (uint32_t)t->fault_vector);
+    sh_newline();
+
+    if (t->fault_vector != 0u) {
+        err("elf pie: the PIE died on an exception");
+        return SHELL_CONTINUE;
+    }
+    if (img.is_pie == 0u || img.relocs == 0u) {
+        err("elf pie: loader did not identify/handle the PIE relocation");
+        return SHELL_CONTINUE;
+    }
+    if (t->state != TASK_DEAD || t->exit_code != 0) {
+        err("elf pie: the PIE did not exit 0");
+        return SHELL_CONTINUE;
+    }
+
+    ok("N4.1 PASS: ET_DYN loaded at a bias, R_X86_64_RELATIVE applied, PIE exited 0");
+    return SHELL_CONTINUE;
+}
+
+/* [N4.2a] `elf aux`：验证 Linux 初始栈（argc/argv/envp/auxv）。 */
+static int run_auxdemo(void)
+{
+    const uint8_t *blob = _binary_auxdemo_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_auxdemo_elf_end - _binary_auxdemo_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N4.2a initial stack: argc/argv/envp/auxv");
+    pid = task_create_elf("auxdemo", blob, size, &img);
+    if (pid < 0) {
+        err("elf aux: could not create the process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  entry=");
+    show_hex64(img.entry);
+    sh_print(SH_PLAIN, "  phdr=");
+    show_hex64(img.phdr);
+    sh_print(SH_PLAIN, "  phnum=");
+    sh_print_u32(SH_PLAIN, img.phnum);
+    sh_newline();
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        err("elf aux: initial stack test did not exit 0");
+        return SHELL_CONTINUE;
+    }
+    ok("N4.2a PASS: argc/argv/envp/auxv laid out on the Linux initial stack");
+    return SHELL_CONTINUE;
+}
+
+/* [N4.2b] `elf dyn`：主程序带 PT_INTERP，内核先装 interp，再从 interp 入口进 ring3。 */
+static int run_dyndemo(void)
+{
+    const uint8_t *blob = _binary_dyndemo_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_dyndemo_elf_end - _binary_dyndemo_elf_start);
+    const uint8_t *interp = _binary_interp_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_interp_elf_end - _binary_interp_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N4.2b PT_INTERP: load main, then hand control to /lib/interp.elf");
+    pid = task_create_elf_dyn("dyndemo", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf dyn: could not create the process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  main entry=");
+    show_hex64(img.main_entry);
+    sh_print(SH_PLAIN, "  interp base=");
+    show_hex64(img.interp_base);
+    sh_print(SH_PLAIN, "  interp entry=");
+    show_hex64(img.interp_entry);
+    sh_newline();
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        err("elf dyn: interpreter handoff did not exit 0");
+        return SHELL_CONTINUE;
+    }
+    ok("N4.2b PASS: PT_INTERP loaded, AT_BASE/AT_ENTRY handed to the interpreter");
+    return SHELL_CONTINUE;
+}
+
+/* [N4.2b2a] `elf glibc`：真正的静态 glibc 程序，验证 __libc_start_main。 */
+static int run_glibcdemo(void)
+{
+    const uint8_t *blob = _binary_glibcdemo_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_glibcdemo_elf_end - _binary_glibcdemo_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N4.2b2a static glibc: linking libc.a, running __libc_start_main");
+    pid = task_create_elf("glibcdemo", blob, size, &img);
+    if (pid < 0) {
+        err("elf glibc: could not create the process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  entry=");
+    show_hex64(img.entry);
+    sh_print(SH_PLAIN, "  segments=");
+    sh_print_u32(SH_PLAIN, img.segments);
+    sh_print(SH_PLAIN, "  pages=");
+    sh_print_u32(SH_PLAIN, img.pages);
+    sh_newline();
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        err("elf glibc: static glibc did not exit 0");
+        return SHELL_CONTINUE;
+    }
+    ok("N4.2b2a PASS: static glibc reached main() and returned 0");
+    return SHELL_CONTINUE;
+}
+
+/* [N4.2b2b2] `elf so`：真正动态链接的 glibc 程序，带真 ld.so 交棒。
+ * 这一版先看 ld.so 能不能起来；libc 的 DT_NEEDED/文件 mmap 还没接。 */
+static int run_dynso(void)
+{
+    const uint8_t *blob = _binary_dynglibc_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_dynglibc_elf_end - _binary_dynglibc_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N4.2b2b2 dynamic glibc: load main + real ld.so, hand off to ld.so");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+
+    /* 把嵌入的真 libc 放进 ramfs，让 ld.so 能按 /lib/libc.so.6 打开。 */
+    {
+        const uint64_t libc_size =
+            (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+        int irc = ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size);
+        if (irc != RAMFS_OK) {
+            err("elf so: cannot install /lib/libc.so.6 into ramfs");
+            plain(ramfs_strerror(irc));
+            syscall_set_write_log(1);
+            return SHELL_CONTINUE;
+        }
+        sh_print(SH_PLAIN, "  libc file  : /lib/libc.so.6  ");
+        sh_print_u32(SH_PLAIN, (uint32_t)libc_size);
+        sh_println(SH_PLAIN, " bytes");
+    }
+
+    pid = task_create_elf_dyn("dynglibc", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf so: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  main entry=");
+    show_hex64(img.main_entry);
+    sh_print(SH_PLAIN, "  ld.so base=");
+    show_hex64(img.interp_base);
+    sh_print(SH_PLAIN, "  ld.so entry=");
+    show_hex64(img.interp_entry);
+    sh_newline();
+    sh_print(SH_PLAIN, "  ld.so blob=");
+    sh_print_u32(SH_PLAIN, (uint32_t)interp_size);
+    sh_print(SH_PLAIN, " bytes  main=");
+    sh_print_u32(SH_PLAIN, (uint32_t)size);
+    sh_println(SH_PLAIN, " bytes");
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf so: ld.so handoff did not reach clean exit 0");
+        return SHELL_CONTINUE;
+    }
+    ok("N4.2b2b2 PASS: real ld.so loaded and the dynamic program exited 0");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.1] `elf pthread`：动态 glibc 的 pthread_create / join。 */
+static int run_pthreaddemo(void)
+{
+    const uint8_t *blob = _binary_pthreaddemo_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_pthreaddemo_elf_end - _binary_pthreaddemo_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.1 pthread: dynamic glibc create/join");
+    syscall64_set_trace(0);
+
+    if (ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf pthread: cannot install /lib/libc.so.6");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("pthreaddemo", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf pthread: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  entry=");
+    show_hex64(img.main_entry);
+    sh_print(SH_PLAIN, "  ld.so=");
+    show_hex64(img.interp_base);
+    sh_newline();
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf pthread: thread test did not reach clean exit 0");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.1 PASS: dynamic glibc pthread_create/join reached clean exit 0");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.2] `elf pthreadbig`：默认 8MB 线程栈。 */
+static int run_pthreadbig(void)
+{
+    const uint8_t *blob = _binary_pthreadbig_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_pthreadbig_elf_end - _binary_pthreadbig_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.2 pthread: default 8MB thread stack");
+    syscall64_set_trace(0);
+
+    if (ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf pthreadbig: cannot install /lib/libc.so.6");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("pthreadbig", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf pthreadbig: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  entry=");
+    show_hex64(img.main_entry);
+    sh_print(SH_PLAIN, "  ld.so=");
+    show_hex64(img.interp_base);
+    sh_newline();
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf pthreadbig: default stack test did not reach clean exit 0");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.2 PASS: default 8MB pthread stack reached clean exit 0");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.2d] `elf mmapbig`：1GB/2GB PROT_NONE 高区保留 + mprotect + munmap。 */
+static int run_mmapbig(void)
+{
+    const uint8_t *blob = _binary_mmapbig_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_mmapbig_elf_end - _binary_mmapbig_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.2d mmap: 16TB high arena, 1GB/2GB PROT_NONE reservations");
+    syscall64_set_trace(0);
+
+    if (ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf mmapbig: cannot install /lib/libc.so.6");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("mmapbig", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf mmapbig: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf mmapbig: high arena test did not reach clean exit 0");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.2d PASS: 16TB high VA reservations + lazy PT + mprotect + munmap OK");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.4a] `elf nettest`：ring3 用 glibc 的 socket 面走真实 TCP。 */
+static int run_nettest(void)
+{
+    const uint8_t *blob = _binary_nettest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_nettest_elf_end - _binary_nettest_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.4a socket: ring3 glibc socket()/connect()/send()/recv() over e1000");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf nettest: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf nettest: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("nettest", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf nettest: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf nettest: socket test did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.4a PASS: ring3 socket + TCP send/recv over e1000");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.4b] `elf dnstest`：glibc 的 getaddrinfo 走 UDP DNS。 */
+static int run_dnstest(void)
+{
+    const uint8_t *blob = _binary_dnstest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_dnstest_elf_end - _binary_dnstest_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.4b DNS: glibc getaddrinfo -> SOCK_DGRAM -> UDP 53 -> poll");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(1);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf dnstest: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf dnstest: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("dnstest", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf dnstest: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf dnstest: DNS test did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.4b PASS: glibc getaddrinfo over ring3 UDP + DNS");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.4c] `elf eventtest`：epoll + eventfd，Chromium 的消息循环底座。 */
+static int run_eventtest(void)
+{
+    const uint8_t *blob = _binary_eventtest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_eventtest_elf_end - _binary_eventtest_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.4c epoll: epoll_create1 -> epoll_ctl -> epoll_wait + eventfd");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf eventtest: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf eventtest: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("eventtest", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf eventtest: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf eventtest: epoll test did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.4c PASS: epoll + eventfd ready for the Chromium message loop");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.3] `elf execdyn`：fork -> 子进程 Linux execve 动态 ELF -> wait4。 */
+static int run_execdyn(void)
+{
+    const uint8_t *blob = _binary_execdyn_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_execdyn_elf_end - _binary_execdyn_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.3 execve: dynamic ELF + PT_INTERP + Linux auxv stack");
+    syscall64_set_trace(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf execdyn: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/bin/execdyn.elf", blob, size) != RAMFS_OK ||
+        ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf execdyn: cannot install files");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("execdyn", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf execdyn: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    /* 主进程自己负责验收（它打印 N5.3 PASS）；shell 这边只要求主进程
+     * 干净退出 0、无故障。 */
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf execdyn: parent did not exit cleanly (expected exit 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.3: parent clean exit 0 (child exit 7 handled by the program)");
+    return SHELL_CONTINUE;
+}
+
 int cmd_elf(int argc, char **argv)
 {
     const uint8_t *blob = _binary_hello_elf_start;
@@ -215,10 +971,48 @@ int cmd_elf(int argc, char **argv)
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'f') {
         return run_forkdemo();      /* [ADD] M7：elf fork */
     }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'n') {
+        return run_nettest();       /* [ADD] N5.4a：elf nettest */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'e' && argv[1][1] == 'v') {
+        return run_eventtest();     /* [ADD] N5.4c：elf eventtest */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'd' && argv[1][1] == 'n') {
+        return run_dnstest();       /* [ADD] N5.4b：elf dnstest */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'e' && argv[1][5] == 'y') {
+        return run_execdyn();       /* [ADD] N5.3：elf execdyn */
+    }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'e') {
         return run_execdemo();      /* [ADD] M8：elf exec */
     }
 
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'a') {
+        return run_auxdemo();       /* [ADD] N4.2a：elf aux */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'd') {
+        return run_dyndemo();       /* [ADD] N4.2b：elf dyn */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 's') {
+        return run_dynso();         /* [ADD] N4.2b2b2：elf so */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'g') {
+        return run_glibcdemo();     /* [ADD] N4.2b2a：elf glibc */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'm') {
+        return run_mmapbig();       /* [ADD] N5.2d：elf mmapbig */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 't' &&
+        argv[1][2] == 'h' && argv[1][3] == 'r' && argv[1][6] == 'd' &&
+        argv[1][7] == 'b') {
+        return run_pthreadbig();    /* [ADD] N5.2：elf pthreadbig */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 't') {
+        return run_pthreaddemo();   /* [ADD] N5.1：elf pthread */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 'i') {
+        return run_piedemo();       /* [ADD] N4.1：elf pie */
+    }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p') {
         info("ELF parse only (no load, no ring3): build/hello.elf");
         sh_print(SH_PLAIN, "  blob size : ");

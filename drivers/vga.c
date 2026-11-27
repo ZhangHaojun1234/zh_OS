@@ -107,6 +107,27 @@ void vga_scroll(void)
     }
 }
 
+/* [ADD] M36：行内编辑用，只移动光标不擦字符；帧缓冲和文本模式各走各的 */
+void vga_move_cursor(int dx)
+{
+    if (fb_active()) {
+        fb_move_cursor(dx);
+        return;
+    }
+    if (dx < 0) {
+        uint32_t n = (uint32_t)(-dx);
+        while (n-- > 0u && vga_col > 0u) {
+            --vga_col;
+        }
+    } else {
+        uint32_t n = (uint32_t)dx;
+        while (n-- > 0u && vga_col + 1u < VGA_WIDTH) {
+            ++vga_col;
+        }
+    }
+    update_cursor();
+}
+
 void vga_set_cursor(uint32_t row, uint32_t col)
 {
     if (row >= VGA_HEIGHT) {
@@ -120,8 +141,21 @@ void vga_set_cursor(uint32_t row, uint32_t col)
     update_cursor();
 }
 
+/* [ADD] M52.1：输出接管钩子，供桌面 Terminal 截获完整 Shell 命令的输出。 */
+static vga_output_hook_t g_output_hook = 0;
+
+void vga_set_output_hook(vga_output_hook_t hook)
+{
+    g_output_hook = hook;
+}
+
 void vga_putchar(char c, enum vga_color fg, enum vga_color bg)
 {
+    if (g_output_hook != 0) {
+        g_output_hook(c, fg, bg);
+        return;
+    }
+
     /* [ADD] M25：同上，字符交给 fb 的 8x16 点阵渲染 */
     if (fb_active()) {
         fb_putchar(c, fg, bg);

@@ -14,8 +14,8 @@
  * M6 让用户程序用 gcc 编成标准 ELF64（ET_EXEC），内核只管三件事：校验 ELF 头（magic、
  * class、machine、type、程序头表布局）；按 PT_LOAD 逐段装入进程自己的地址空间（4KB 页，
  * 按需分配帧）；用 e_entry 当 rip 进 ring3。
- * 支持范围是最小集：ET_EXEC + EM_X86_64 + PT_LOAD，无重定位、无动态链接、无解释器，
- * PT_INTERP 一律不支持。差不多是 Linux 0.01 的水平。
+ * 支持范围是最小集：ET_EXEC + ET_DYN(static PIE) + EM_X86_64 + PT_LOAD，
+ * N4 只做内核能自己完成的 R_X86_64_RELATIVE 重定位；PT_INTERP/符号重定位留给 N4.2。
  */
 
 #define ELF_MAX_PHDRS   16u
@@ -29,6 +29,19 @@ typedef struct {
     uint32_t mem_bytes;   /* p_memsz 之和 */
     uint32_t has_bss;     /* 有 p_memsz > p_filesz 的段（即 .bss） */
     uint32_t demand_pages;/* [ADD] M16：纯 .bss 页里有多少页登记成"按需"（装载时没分配） */
+    uint32_t is_pie;      /* [ADD] N4：ET_DYN，装载时加了 load_bias */
+    uint32_t relocs;      /* [ADD] N4：内核实际处理的相对重定位条数 */
+    uint32_t unsupported_relocs; /* [ADD] N4：需要 ld.so 的符号/PLT 重定位条数 */
+    uint64_t load_bias;   /* [ADD] N4：ET_DYN 的装载偏移（ET_EXEC 为 0） */
+    uint64_t phdr;        /* [ADD] N4.2a：AT_PHDR 的值 */
+    uint32_t phent;       /* [ADD] N4.2a：AT_PHENT */
+    uint32_t phnum;       /* [ADD] N4.2a：AT_PHNUM */
+    uint32_t has_interp;  /* [ADD] N4.2a：存在 PT_INTERP */
+    char interp[128];     /* [ADD] N4.2a：PT_INTERP 的路径（N4.2b 才装载） */
+    uint64_t load_base;   /* [ADD] N4.2b：第一个 PT_LOAD 的装载基址 */
+    uint64_t main_entry;  /* [ADD] N4.2b：主程序 e_entry（有 interpreter 时 boot 到 interp） */
+    uint64_t interp_base; /* [ADD] N4.2b：interpreter 的装载基址（AT_BASE） */
+    uint64_t interp_entry;/* [ADD] N4.2b：interpreter 的入口 */
 } elf_image_t;
 
 /*
@@ -37,6 +50,11 @@ typedef struct {
  */
 int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
                   elf_image_t *img);
+
+/* [N4.2b2b2] 按指定 base 装载 ET_DYN；ET_EXEC 仍按文件里的绝对地址。
+ * 用于把 main、ld.so、libc 分别装到不同地址，避免都挤在 0x40000000。 */
+int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
+                uint64_t base_hint, int is_interp, elf_image_t *img);
 
 /* 最近一次失败的原因（人类可读的一行）。 */
 const char *elf_last_error(void);

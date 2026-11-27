@@ -130,6 +130,9 @@ static void draw_login_banner(void)
     banner_rule();
     banner_title();
     banner_line("tty0  |  x86_64  |  Multiboot2", VGA_LIGHT_GREY);
+    /* [ADD] M42：把构建时间挂在登录页上 —— 一进系统就能看出跑的是哪一版 ISO，
+     * 免得"我这次到底刷没刷新盘"全靠猜。和 dmesg 首行的 __DATE__/__TIME__ 一致。 */
+    banner_line("build  " __DATE__ "  " __TIME__, VGA_DARK_GREY);
     banner_rule();
     vga_println("", VGA_LIGHT_GREY, VGA_BLACK);
     vga_println("  Default accounts: root / zh   (password: zh)",

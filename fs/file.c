@@ -25,6 +25,7 @@ void file_table_init(zfile_t *tab, int n)
     }
     for (i = 0; i < n; ++i) {
         tab[i].used = 0u;
+        tab[i].kind = ZH_FD_FREE;
         tab[i].node = (void *)0;
         tab[i].off = 0u;
     }
@@ -40,6 +41,7 @@ void file_table_clone(zfile_t *dst, const zfile_t *src, int n)
     /* 只复制"表项"：父子各自持有一份偏移，与 Linux 里 dup 语义一致 */
     for (i = 0; i < n; ++i) {
         dst[i].used = src[i].used;
+        dst[i].kind = src[i].kind;
         dst[i].node = src[i].node;
         dst[i].off = src[i].off;
     }
@@ -52,12 +54,44 @@ static int fd_alloc(zfile_t *tab, int n)
     for (i = 0; i < n; ++i) {
         if (tab[i].used == 0u) {
             tab[i].used = 1u;
+            tab[i].kind = ZH_FD_FREE;
             tab[i].node = (void *)0;
             tab[i].off = 0u;
             return i;
         }
     }
     return -1;   /* 表满，相当于 Linux 的 EMFILE */
+}
+
+/* [N5.4] socket 层占一个 fd。node 存 socket 槽指针，off 不用。 */
+int file_alloc_socket(zfile_t *tab, int n, void *sock)
+{
+    int fd;
+
+    if (tab == (zfile_t *)0 || sock == (void *)0) {
+        return -1;
+    }
+    fd = fd_alloc(tab, n);
+    if (fd < 0) {
+        return -1;
+    }
+    tab[fd].kind = ZH_FD_SOCKET;
+    tab[fd].node = sock;
+    return fd;
+}
+
+uint32_t file_fd_kind(zfile_t *tab, int n, int fd, void **node_out)
+{
+    if (node_out != (void **)0) {
+        *node_out = (void *)0;
+    }
+    if (tab == (zfile_t *)0 || fd < 0 || fd >= n || tab[fd].used == 0u) {
+        return ZH_FD_FREE;
+    }
+    if (node_out != (void **)0) {
+        *node_out = tab[fd].node;
+    }
+    return tab[fd].kind;
 }
 
 int file_open(zfile_t *tab, int n, const char *path)
@@ -79,6 +113,7 @@ int file_open(zfile_t *tab, int n, const char *path)
     if (fd < 0) {
         return -1;
     }
+    tab[fd].kind = ZH_FD_FILE;
     tab[fd].node = node;
     tab[fd].off = 0u;
     ++g_open_ok;
@@ -93,8 +128,9 @@ int64_t file_read(zfile_t *tab, int n, int fd, uint8_t *buf, uint64_t maxlen)
     if (tab == (zfile_t *)0 || buf == (uint8_t *)0) {
         return -1;
     }
-    if (fd < 0 || fd >= n || tab[fd].used == 0u || tab[fd].node == (void *)0) {
-        return -1;   /* 越界或已关闭的 fd：EBADF */
+    if (fd < 0 || fd >= n || tab[fd].used == 0u || tab[fd].node == (void *)0 ||
+        tab[fd].kind != ZH_FD_FILE) {
+        return -1;   /* 越界、已关闭、或不是普通文件（EBADF / EISDIR） */
     }
     rc = ramfs_node_read_at((ramfs_node_t *)tab[fd].node, tab[fd].off, buf, maxlen,
                             &got);
@@ -102,6 +138,27 @@ int64_t file_read(zfile_t *tab, int n, int fd, uint8_t *buf, uint64_t maxlen)
         return -1;
     }
     tab[fd].off += got;
+    ++g_read;
+    return (int64_t)got;
+}
+
+int64_t file_read_at(zfile_t *tab, int n, int fd, uint8_t *buf, uint64_t maxlen,
+                     uint64_t off)
+{
+    uint64_t got = 0u;
+    int rc;
+
+    if (tab == (zfile_t *)0 || buf == (uint8_t *)0) {
+        return -1;
+    }
+    if (fd < 0 || fd >= n || tab[fd].used == 0u || tab[fd].node == (void *)0 ||
+        tab[fd].kind != ZH_FD_FILE) {
+        return -1;
+    }
+    rc = ramfs_node_read_at((ramfs_node_t *)tab[fd].node, off, buf, maxlen, &got);
+    if (rc != RAMFS_OK) {
+        return -1;
+    }
     ++g_read;
     return (int64_t)got;
 }
@@ -115,6 +172,7 @@ int file_close(zfile_t *tab, int n, int fd)
         return -1;
     }
     tab[fd].used = 0u;
+    tab[fd].kind = ZH_FD_FREE;
     tab[fd].node = (void *)0;
     tab[fd].off = 0u;
     ++g_close;
@@ -140,6 +198,7 @@ int file_creat(zfile_t *tab, int n, const char *path)
     if (fd < 0) {
         return -1;
     }
+    tab[fd].kind = ZH_FD_FILE;
     tab[fd].node = node;
     tab[fd].off = 0u;
     ++g_creat;
@@ -154,7 +213,8 @@ int64_t file_append(zfile_t *tab, int n, int fd, const uint8_t *buf, uint64_t le
     if (tab == (zfile_t *)0 || buf == (const uint8_t *)0) {
         return -1;
     }
-    if (fd < 0 || fd >= n || tab[fd].used == 0u || tab[fd].node == (void *)0) {
+    if (fd < 0 || fd >= n || tab[fd].used == 0u || tab[fd].node == (void *)0 ||
+        tab[fd].kind != ZH_FD_FILE) {
         return -1;
     }
     rc = ramfs_node_append((ramfs_node_t *)tab[fd].node, buf, len);
@@ -165,6 +225,55 @@ int64_t file_append(zfile_t *tab, int n, int fd, const uint8_t *buf, uint64_t le
     ++g_write;
     g_bytes_written += len;
     return (int64_t)len;
+}
+
+/* [N3] 目录 fd：node 直接存目录节点，getdents64 用 node->children 枚举。
+ * 这里不做 can_read 权限裁剪，留给 VFS 权限层补齐。 */
+int file_open_dir(zfile_t *tab, int n, const char *path)
+{
+    ramfs_node_t *node;
+    int fd;
+
+    if (tab == (zfile_t *)0 || path == (const char *)0) {
+        return -1;
+    }
+    node = ramfs_lookup(path);
+    if (node == (ramfs_node_t *)0 || node->type != RAMFS_DIR) {
+        return -1;
+    }
+    fd = fd_alloc(tab, n);
+    if (fd < 0) {
+        return -1;
+    }
+    tab[fd].kind = ZH_FD_DIR;
+    tab[fd].node = node;
+    tab[fd].off = 0u;
+    ++g_open_ok;
+    return fd;
+}
+
+/* [N3] memfd_create：匿名文件节点，fd 是唯一句柄。 */
+int file_create_anon(zfile_t *tab, int n)
+{
+    ramfs_node_t *node;
+    int fd;
+
+    if (tab == (zfile_t *)0) {
+        return -1;
+    }
+    node = ramfs_create_anon_file();
+    if (node == (ramfs_node_t *)0) {
+        return -1;
+    }
+    fd = fd_alloc(tab, n);
+    if (fd < 0) {
+        return -1;
+    }
+    tab[fd].kind = ZH_FD_FILE;
+    tab[fd].node = node;
+    tab[fd].off = 0u;
+    ++g_creat;
+    return fd;
 }
 
 uint32_t file_creat_count(void)
@@ -185,7 +294,7 @@ uint64_t file_bytes_written(void)
 uint64_t file_size(zfile_t *tab, int n, int fd)
 {
     if (tab == (zfile_t *)0 || fd < 0 || fd >= n || tab[fd].used == 0u ||
-        tab[fd].node == (void *)0) {
+        tab[fd].node == (void *)0 || tab[fd].kind != ZH_FD_FILE) {
         return 0u;
     }
     return ramfs_node_size((ramfs_node_t *)tab[fd].node);

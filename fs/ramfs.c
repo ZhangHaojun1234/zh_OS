@@ -23,10 +23,14 @@ static int ramfs_strcmp(const char *a, const char *b)
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
+/* 所有目的缓冲区都是 RAMFS_COMP_SZ(=64) 字节：ramfs_node_t.name[64]、
+ * comps[RAMFS_MAX_COMP][RAMFS_COMP_SZ]、out_name。
+ * 之前这里是无界拷贝，mkdir/touch/cd 一个超过 63 字符的名字就会写穿栈/节点，
+ * 所以统一截断到 63 字符 + '\0'。 */
 static void ramfs_strcpy(char *dst, const char *src)
 {
     uint32_t i = 0;
-    while (src[i] != '\0') {
+    while (src[i] != '\0' && i + 1u < RAMFS_COMP_SZ) {
         dst[i] = src[i];
         ++i;
     }
@@ -49,6 +53,7 @@ static ramfs_node_t *ramfs_node_new(const char *name, ramfs_type_t type)
     n->type    = type;
     n->size    = 0;
     n->data    = 0;
+    n->owns_data = 0u;
     n->parent  = 0;
     n->children = 0;
     n->next    = 0;
@@ -221,6 +226,30 @@ static bool in_bin_dir(ramfs_node_t *node)
     return false;
 }
 
+/* [N5.1] /lib 是系统库目录，按 Linux 惯例对所有人可读（0755）。
+ * 之前只放行了 /bin，普通用户运行动态程序时 dlopen/open("/lib/libc.so.6")
+ * 会被当成越出 home 子树而拒绝，glibc 报 Operation not permitted。 */
+static bool in_lib_dir(ramfs_node_t *node)
+{
+    ramfs_node_t *n = node;
+    const char *want = "lib";
+
+    while (n != 0 && n->parent != 0) {
+        if (n->parent->parent == 0) {
+            int i = 0;
+            while (want[i] != '\0' && n->name[i] == want[i]) {
+                ++i;
+            }
+            return (want[i] == '\0' && n->name[i] == '\0') ||
+                   (n->name[0] == 'l' && n->name[1] == 'i' &&
+                    n->name[2] == 'b' && n->name[3] == '6' &&
+                    n->name[4] == '4' && n->name[5] == '\0');
+        }
+        n = n->parent;
+    }
+    return false;
+}
+
 /* 读/进入权限：同写权限的归属规则（读文件、cd 目录均受此约束） */
 static bool can_read(ramfs_node_t *dir)
 {
@@ -230,7 +259,7 @@ static bool can_read(ramfs_node_t *dir)
     if (user_is_root()) {
         return true;
     }
-    return in_home(dir) || in_bin_dir(dir);
+    return in_home(dir) || in_bin_dir(dir) || in_lib_dir(dir);
 }
 
 /* 路径解析                                                           */
@@ -426,6 +455,8 @@ void ramfs_init(void)
     ramfs_mkdir("/root");
     ramfs_mkdir("/home");
     ramfs_mkdir("/home/zh");
+    /* [N4.2b2b2] 动态链接器按 Linux 习惯找 /lib/libc.so.6。 */
+    ramfs_mkdir("/lib");
 }
 
 ramfs_node_t *ramfs_lookup(const char *path)
@@ -486,7 +517,7 @@ int ramfs_rm(const char *path)
         return RAMFS_ERR_NOTEMPTY;   /* 只删空目录 */
     }
     node_detach(parent, child);
-    if (child->data != 0) {
+    if (child->data != 0 && child->owns_data != 0u) {
         kfree(child->data);
     }
     kfree(child);
@@ -521,10 +552,41 @@ int ramfs_write_file(const char *path, const uint8_t *buf, uint64_t len)
     for (uint64_t i = 0; i < len; ++i) {
         nd[i] = buf[i];
     }
-    if (child->data != 0) {
+    if (child->data != 0 && child->owns_data != 0u) {
         kfree(child->data);
     }
     child->data = nd;
+    child->owns_data = 1u;
+    child->size = len;
+    return RAMFS_OK;
+}
+
+int ramfs_bind_file(const char *path, const uint8_t *buf, uint64_t len)
+{
+    int err = RAMFS_OK;
+    char name[RAMFS_COMP_SZ];
+    ramfs_node_t *parent = resolve_parent(path, name, &err);
+    ramfs_node_t *child;
+
+    if (parent == 0) {
+        return err;
+    }
+    /* 这是内核把只读嵌入 blob 挂进 VFS，不是普通用户写文件；不套 home 权限。 */
+    child = node_find_child(parent, name);
+    if (child == 0) {
+        child = ramfs_node_new(name, RAMFS_FILE);
+        if (child == 0) {
+            return RAMFS_ERR_NOMEM;
+        }
+        node_attach(parent, child);
+    } else if (child->type == RAMFS_DIR) {
+        return RAMFS_ERR_ISDIR;
+    }
+    if (child->data != 0 && child->owns_data != 0u) {
+        kfree(child->data);
+    }
+    child->data = (uint8_t *)(uintptr_t)buf;   /* 只读嵌入 blob，不复制 */
+    child->owns_data = 0u;
     child->size = len;
     return RAMFS_OK;
 }
@@ -774,13 +836,21 @@ int ramfs_create_file(const char *path, ramfs_node_t **out)
     } else if (child->type == RAMFS_DIR) {
         return RAMFS_ERR_ISDIR;
     }
-    if (child->data != 0) {
+    if (child->data != 0 && child->owns_data != 0u) {
         kfree(child->data);
-        child->data = 0;
     }
+    child->data = 0;
+    child->owns_data = 0u;
     child->size = 0u;
     *out = child;
     return RAMFS_OK;
+}
+
+/* [N3] 匿名文件节点：没有 parent，也不会出现在任何 readdir 里。
+ * memfd_create 之后只能通过 fd 读写，进程退出时由 fd 表释放（本版先不回收节点）。 */
+ramfs_node_t *ramfs_create_anon_file(void)
+{
+    return ramfs_node_new("memfd", RAMFS_FILE);
 }
 
 /*
@@ -813,10 +883,11 @@ int ramfs_node_append(ramfs_node_t *node, const uint8_t *buf, uint64_t len)
     for (i = 0u; i < len; ++i) {
         nd[old + i] = buf[i];
     }
-    if (node->data != 0) {
+    if (node->data != 0 && node->owns_data != 0u) {
         kfree(node->data);
     }
     node->data = nd;
+    node->owns_data = 1u;
     node->size = old + len;
     return RAMFS_OK;
 }

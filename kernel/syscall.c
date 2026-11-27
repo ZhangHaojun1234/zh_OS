@@ -196,6 +196,7 @@ static int user_ptr_ok(uint64_t ptr, uint64_t len)
     uint64_t base;
     uint64_t end;
     uint64_t span;
+    uint64_t heap_end;
 
     if (task_sched_active()) {
         /* [M5] 有了独立地址空间，用户递进来的指针就是虚拟地址，窗口基点由 TCB 决定，
@@ -212,42 +213,104 @@ static int user_ptr_ok(uint64_t ptr, uint64_t len)
         span = USER_WINDOW_BYTES;
     }
     end = base + span;
+    /* [N3] 独立地址空间多了一段匿名堆窗口（0x40200000 起 2MB），
+     * Chromium 的 buffer/cache 都在那里，用户指针必须也认这一段。 */
+    heap_end = VMM_USER_HEAP_BASE + VMM_USER_HEAP_SPAN;
 
     if (len == 0u) {
         return 0;                       /* 长度为 0 视为无效请求 */
     }
-    if (ptr < base) {
-        return 0;                       /* 低于窗口：直接是内核地址 */
-    }
     if (ptr + len < ptr) {
         return 0;                       /* 64 位回绕 */
     }
-    if (ptr + len > end) {
-        return 0;                       /* 越过窗口上界 */
+    if (ptr >= base && ptr + len <= end) {
+        return 1;
     }
-    return 1;
+    if (ptr >= VMM_USER_HEAP_BASE && ptr + len <= heap_end) {
+        return 1;
+    }
+    /* [N5.2d] Chrome/V8 的大 mmap 在 16TB 高区，read/write 的 buffer 可能落在那里。 */
+    if (ptr >= VMM_HIGH_BASE && ptr + len <= VMM_HIGH_END) {
+        return 1;
+    }
+    return 0;
 }
 
 /* 具体系统调用                                                       */
 
 static uint64_t sys_write(uint64_t ptr, uint64_t len)
 {
+    char buf[USER_MSG_MAX];
     uint64_t i;
+    uint64_t old_cr3;
+    int switch_space;
 
-    if (len > USER_MSG_MAX || !user_ptr_ok(ptr, len)) {
-        sh_print(SH_ERR, "[kernel] ");
-        sh_println(SH_ERR, "sys_write: buffer outside user window -> denied (-1)");
+    /* [N5.4a] glibc 的 stdio 是全缓冲：一次 flush 可能 4KB。内核栈上只有
+     * USER_MSG_MAX(256) 字节的临时缓冲，所以大块写要按 256 字节切片，
+     * 不能直接因为 len > USER_MSG_MAX 就拒绝——否则 printf 的输出会整段丢。 */
+    if (len > USER_MSG_MAX) {
+        uint64_t off;
+        if (!user_ptr_ok(ptr, len)) {
+            return (uint64_t)-1;
+        }
+        for (off = 0u; off < len; off += USER_MSG_MAX) {
+            uint64_t n = len - off;
+            if (n > USER_MSG_MAX) {
+                n = USER_MSG_MAX;
+            }
+            (void)sys_write(ptr + off, n);
+        }
+        return len;
+    }
+
+    if (!user_ptr_ok(ptr, len)) {
+        if (task_sched_active()) {
+            old_cr3 = paging_get_cr3() & 0x000FFFFFFFFFF000ULL;
+            vmm_load_cr3(vmm_kernel_cr3());
+            sh_print(SH_ERR, "[kernel] ");
+            sh_print(SH_ERR, "sys_write: buffer outside user window -> denied  ptr=");
+            sh_print_u32(SH_ERR, (uint32_t)ptr);
+            sh_print(SH_ERR, " base=");
+            sh_print_u32(SH_ERR, (uint32_t)task_user_window_current());
+            sh_print(SH_ERR, " act=");
+            sh_print_u32(SH_ERR, (uint32_t)task_sched_active());
+            sh_newline();
+            vmm_load_cr3(old_cr3);
+        } else {
+            sh_print(SH_ERR, "[kernel] ");
+            sh_print(SH_ERR, "sys_write: buffer outside user window -> denied  ptr=");
+            sh_print_u32(SH_ERR, (uint32_t)ptr);
+            sh_print(SH_ERR, " base=");
+            sh_print_u32(SH_ERR, (uint32_t)task_user_window_current());
+            sh_print(SH_ERR, " act=");
+            sh_print_u32(SH_ERR, (uint32_t)task_sched_active());
+            sh_newline();
+        }
         return (uint64_t)-1;
     }
 
+    /* N4：先把用户串拷进内核栈，再切回内核 CR3 输出。
+     * 用户地址空间只映射 0~1GB 内核恒等映射，线性帧缓冲在 0xfd000000，
+     * 直接 sh_print 会 #PF；而内核 CR3 里没有用户页，所以顺序不能反。 */
     for (i = 0u; i < len; ++i) {
-        vga_putchar(*((const char *)(uintptr_t)(ptr + i)), VGA_LIGHT_GREY, VGA_BLACK);
+        buf[i] = *((const char *)(uintptr_t)(ptr + i));
+    }
+    switch_space = task_sched_active();
+    old_cr3 = paging_get_cr3() & 0x000FFFFFFFFFF000ULL;
+    if (switch_space) {
+        vmm_load_cr3(vmm_kernel_cr3());
+    }
+    for (i = 0u; i < len; ++i) {
+        vga_putchar(buf[i], VGA_LIGHT_GREY, VGA_BLACK);
     }
 
     if (g_write_log != 0) {
         sh_print(SH_PLAIN, "[kernel] sys_write: ");
         sh_print_u32(SH_PLAIN, (uint32_t)len);
         sh_println(SH_PLAIN, " bytes delivered for ring 3");
+    }
+    if (switch_space) {
+        vmm_load_cr3(old_cr3);
     }
     return len;
 }
@@ -654,6 +717,35 @@ static uint64_t sys_unlink(uint64_t path_ptr)
     return 0u;
 }
 
+/* [N3] Linux 号分发要复用这里的用户态校验/拷贝，避免再写一份 range 逻辑。 */
+int syscall_user_ptr_ok(uint64_t ptr, uint64_t len)
+{
+    return user_ptr_ok(ptr, len);
+}
+
+int syscall_copy_path_from_user(uint64_t ptr, char *dst, uint32_t cap)
+{
+    return copy_path_from_user(ptr, dst, cap);
+}
+
+int syscall_copy_from_user(uint64_t ptr, uint8_t *dst, uint64_t len)
+{
+    return copy_buf_from_user(ptr, dst, len);
+}
+
+int syscall_copy_to_user(uint64_t ptr, const uint8_t *src, uint64_t len)
+{
+    uint64_t i;
+
+    for (i = 0u; i < len; ++i) {
+        if (!user_ptr_ok(ptr + i, 1u)) {
+            return -1;
+        }
+        *((uint8_t *)(uintptr_t)(ptr + i)) = src[i];
+    }
+    return 0;
+}
+
 /* 分发                                                               */
 
 void syscall_dispatch(struct regs *r)
@@ -797,6 +889,11 @@ void syscall_dispatch(struct regs *r)
 void syscall_set_write_log(int on)
 {
     g_write_log = (on != 0) ? 1 : 0;
+}
+
+void syscall_set_user_window(uint8_t *win)
+{
+    g_win = win;
 }
 
 /*

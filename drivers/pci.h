@@ -35,6 +35,10 @@ uint16_t pci_config_read16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off)
 void     pci_config_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off,
                             uint32_t value);
 
+/* [ADD] M38：配置空间后端。1 = PCIe ECAM（ACPI MCFG 给的），0 = 老的 0xCF8/0xCFC。 */
+int      pci_config_backend(void);
+uint64_t pci_ecam_base(void);
+
 /* 扫描总线 0..255（遇多功能设备会展开 func），最多填 max 个。
  * 返回实际找到的设备数。 */
 uint32_t pci_scan(pci_dev_t *list, uint32_t max);

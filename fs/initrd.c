@@ -43,6 +43,8 @@ extern const uint8_t _binary_sigcatch_elf_start[];  /* [ADD] M18 */
 extern const uint8_t _binary_sigcatch_elf_end[];
 extern const uint8_t _binary_jobdemo_elf_start[];   /* [ADD] M18 */
 extern const uint8_t _binary_jobdemo_elf_end[];
+extern const uint8_t _binary_execdyn_elf_start[];   /* [ADD] N5.3 */
+extern const uint8_t _binary_execdyn_elf_end[];
 
 static void install(const char *path, const uint8_t *start, const uint8_t *end)
 {
@@ -96,4 +98,31 @@ void initrd_init(void)
     install("/bin/sigdemo.elf", _binary_sigdemo_elf_start, _binary_sigdemo_elf_end); /* [ADD] M17 */
     install("/bin/sigcatch.elf", _binary_sigcatch_elf_start, _binary_sigcatch_elf_end); /* [ADD] M18 */
     install("/bin/jobdemo.elf", _binary_jobdemo_elf_start, _binary_jobdemo_elf_end);   /* [ADD] M18 */
+    install("/bin/execdyn.elf", _binary_execdyn_elf_start, _binary_execdyn_elf_end);  /* [ADD] N5.3 */
+
+    /* [N5.3] 动态程序的标准 interpreter 路径；initrd 先建目录，后面 bind_file 才放得进 ld.so。 */
+    (void)ramfs_mkdir("/lib64");
+
+    /* [N5.4b] glibc 解析域名要读的三个配置。没有 resolv.conf 时 glibc 会
+     * fallback 到 127.0.0.1，所以这三份文件是 DNS 能工作的一部分。 */
+    (void)ramfs_mkdir("/etc");
+    {
+        static const char resolv[] =
+            "nameserver 10.0.2.2\n"
+            "nameserver 192.168.2.1\n"
+            "options timeout:1 attempts:1 ndots:1\n";
+        static const char hosts[] =
+            "127.0.0.1 localhost\n"
+            "10.0.2.15 zh-os.local zh-os\n";
+        static const char nsswitch[] =
+            "hosts: files dns\n"
+            "passwd: files\n"
+            "group: files\n";
+        (void)ramfs_write_file("/etc/resolv.conf", (const uint8_t *)resolv,
+                               (uint64_t)(sizeof(resolv) - 1u));
+        (void)ramfs_write_file("/etc/hosts", (const uint8_t *)hosts,
+                               (uint64_t)(sizeof(hosts) - 1u));
+        (void)ramfs_write_file("/etc/nsswitch.conf", (const uint8_t *)nsswitch,
+                               (uint64_t)(sizeof(nsswitch) - 1u));
+    }
 }

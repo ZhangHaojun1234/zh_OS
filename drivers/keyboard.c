@@ -62,6 +62,14 @@ static int shift_right;
 static int caps_lock;
 static int extended;
 
+/* [ADD] 按键统计：keys 命令用。真机上"某个键按了没反应"时，先用它确认
+ * 扫描码到底有没有进内核 —— 进了就是上层（行编辑/渲染）的问题，没进才是驱动的问题。 */
+static volatile uint32_t g_stat_ps2;
+static volatile uint8_t  g_stat_last_code;
+static volatile uint32_t g_stat_special;
+static volatile uint32_t g_stat_del;
+static volatile uint32_t g_stat_chars;
+
 static inline uint8_t inb(uint16_t port)
 {
     uint8_t value;
@@ -79,6 +87,7 @@ static void buffer_push(char ch)
     }
     buffer[buffer_head] = (uint8_t)ch;
     buffer_head = next;
+    ++g_stat_chars;
 }
 
 static int buffer_pop(char *out)
@@ -95,6 +104,7 @@ static int buffer_pop(char *out)
 #define SPECIAL_BUFFER_SIZE 8 // [ADD]
 static volatile uint8_t special_buffer[SPECIAL_BUFFER_SIZE]; // [ADD]
 static volatile uint16_t special_head; // [ADD]
+static volatile uint32_t g_aux_skipped;   /* [ADD] M37 诊断：IRQ1 看到 AUX 数据的次数 */
 static volatile uint16_t special_tail; // [ADD]
 
 /* [ADD] 由 IRQ1 的 0xE0 前缀分支调用：忽略释放码与非方向键扩展码 */
@@ -103,9 +113,17 @@ static void keyboard_push_special(uint8_t scancode) // [ADD]
     if ((scancode & 0x80u) != 0u) {
         return;
     }
-    if (scancode != KEY_UP && scancode != KEY_DOWN &&
-        scancode != KEY_LEFT && scancode != KEY_RIGHT) {
+    if (scancode != KEY_ESC &&
+        scancode != KEY_UP && scancode != KEY_DOWN &&
+        scancode != KEY_LEFT && scancode != KEY_RIGHT &&
+        scancode != KEY_PGUP && scancode != KEY_PGDN &&
+        scancode != KEY_HOME && scancode != KEY_END &&
+        scancode != KEY_DEL) {
         return;
+    }
+    ++g_stat_special;
+    if (scancode == (uint8_t)KEY_DEL) {
+        ++g_stat_del;
     }
     const uint16_t next = (uint16_t)((special_head + 1u) % SPECIAL_BUFFER_SIZE);
     if (next == special_tail) {
@@ -114,6 +132,8 @@ static void keyboard_push_special(uint8_t scancode) // [ADD]
     special_buffer[special_head] = scancode;
     special_head = next;
 }
+
+uint32_t keyboard_aux_skipped(void) { return g_aux_skipped; }   /* [ADD] M37 */
 
 int keyboard_has_special(void) // [ADD]
 {
@@ -134,7 +154,19 @@ uint8_t keyboard_get_special(void) // [ADD]
 
 void keyboard_handle_irq(void)
 {
+    /* [ADD] M37：8042 的数据口是键盘和鼠标共用的。IRQ1 只处理"状态寄存器的 bit5=0"
+     * 那一类字节（键盘），否则会把鼠标的位移包当扫描码吃掉，屏幕上就冒出乱字符。 */
+    const uint8_t st = inb(KBD_STATUS_PORT);
+    if ((st & 0x01u) == 0u) {
+        return;
+    }
+    if ((st & 0x20u) != 0u) {
+        ++g_aux_skipped;
+        return;                        /* 这是 AUX（鼠标）的数据，留给 IRQ12 */
+    }
     const uint8_t scancode = inb(KBD_DATA_PORT);
+    ++g_stat_ps2;
+    g_stat_last_code = scancode;
 
     /* [ADD] 扩展键改由特殊键缓冲处理；下方原有 0xE0 块一行不动 */
     if (scancode == 0xE0) { extended = true; return; } // [ADD]
@@ -177,6 +209,19 @@ void keyboard_handle_irq(void)
         return;
     }
 
+    /* [ADD] M51：Esc 的字符映射是 0，以前被直接丢掉；桌面要拿它退出总览/桌面。 */
+    if (code == 0x01u) {
+        keyboard_push_special((uint8_t)KEY_ESC);
+        return;
+    }
+
+    /* [FIX] 小键盘 Delete（扫描码 0x53，没有 E0 前缀）在本项目里没有对应字符，
+     * 以前会直接落到 keymap 的空项被丢掉；现在和 E0 53 一样当"向后删一个字符"。 */
+    if (code == KEY_DEL) {
+        keyboard_feed_special((uint8_t)KEY_DEL);
+        return;
+    }
+
     const int shift = shift_left || shift_right;
     const uint8_t idx = (uint8_t)(code & 0x7Fu);
     char ch = keymap[idx];
@@ -194,6 +239,15 @@ void keyboard_handle_irq(void)
         ctrl_c_flag = 1;
         return;
     }
+    /* [ADD] M36：Ctrl-A / Ctrl-E 变成"行首 / 行尾"的编辑事件 */
+    if (ctrl_down && (ch == 'a' || ch == 'A')) {
+        keyboard_feed_special((uint8_t)KEY_CTRL_A);
+        return;
+    }
+    if (ctrl_down && (ch == 'e' || ch == 'E')) {
+        keyboard_feed_special((uint8_t)KEY_CTRL_E);
+        return;
+    }
     /* [ADD] M18：Ctrl-Z 同理，变成一个"停住前台作业"的事件（SIGTSTP） */
     if (ctrl_down && (ch == 'z' || ch == 'Z')) {
         ctrl_z_flag = 1;
@@ -209,16 +263,20 @@ void keyboard_handle_irq(void)
     buffer_push(ch);
 }
 
+/* [ADD] M35：给上层判断"是否按住 Ctrl/Shift"，翻页键的组合需要 */
+int keyboard_ctrl_down(void)  { return ctrl_down; }
+int keyboard_shift_down(void) { return shift_left || shift_right; }
+
 /* [ADD] M33：USB HID 键盘的字符入口。复用同一个缓冲，PS/2 与 USB 可同时工作。 */
 void keyboard_feed_char(char ch)
 {
-    buffer_push(ch);
+    buffer_push(ch);                   /* 计数在 buffer_push 里做 */
 }
 
 /* [ADD] M33：USB 方向键入口，直接进特殊键缓冲（控制台历史用） */
 void keyboard_feed_special(uint8_t scancode)
 {
-    keyboard_push_special(scancode);
+    keyboard_push_special(scancode);   /* 计数在 push_special 里做，PS/2 与 USB 都算到 */
 }
 
 /* [ADD] M33：USB 侧的 Ctrl-C / Ctrl-Z */
@@ -270,6 +328,12 @@ int keyboard_haschar(void)
     usb_kbd_poll();
     return buffer_tail != buffer_head;
 }
+
+uint32_t keyboard_stat_ps2_codes(void) { return g_stat_ps2; }
+uint8_t  keyboard_stat_last_code(void) { return g_stat_last_code; }
+uint32_t keyboard_stat_special(void) { return g_stat_special; }
+uint32_t keyboard_stat_del(void) { return g_stat_del; }
+uint32_t keyboard_stat_chars(void) { return g_stat_chars; }
 
 void keyboard_init(void)
 {

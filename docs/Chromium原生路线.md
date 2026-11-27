@@ -1,0 +1,901 @@
+# zh_OS 原生 Chromium 长期路线
+
+- 项目：zh_OS 1.0（x86_64，freestanding C + NASM）
+- 决策日期：2026-11-22
+- 决策：**放弃以远程 Edge 作为主线，改为原生 Chromium 长期路线。**
+- 远程 Edge PoC 的处理：代码、ISO 备份和截图全部保留，作为离线备用方案；不再继续迭代 RFB、键鼠或远程画面。
+- 目标：Chromium 进程真正运行在 zh_OS 上，不依赖宿主机、不依赖远程桌面；Edge 品牌、微软账号、同步和 Copilot 不在目标内。
+
+---
+
+## 1. 先说清楚“原生”的含义
+
+“原生”在这里不是“把 Chromium 源码改写成 zh_OS 私有 API”，而是：
+
+1. Chromium 的二进制和渲染进程在 zh_OS 的 CPU 上执行；
+2. 网页解析、JavaScript、排版、网络请求都由 zh_OS 内的 Chromium 完成；
+3. 宿主机只负责构建和调试，不参与运行时；
+4. 关机后不依赖 Windows、WSL、Edge 或任何远程服务。
+
+在这个定义下，路线分两层：
+
+| 层级 | 做法 | 定位 |
+|---|---|---|
+| A2 Linux ABI 兼容层 | zh_OS 实现 Linux x86_64 系统调用、ELF、glibc 所需语义，直接运行上游 Chromium Linux 构建 | **先走这条**，最快得到真实 Chromium |
+| A1 Chromium 平台层原生移植 | 把 Chromium 的 `base`、`net`、`Ozone` 等平台适配改成 zh_OS 原生接口 | A2 跑通后再做，工作量和风险更高 |
+
+A2 不是“远程浏览器”，也不是“虚拟机里跑 Linux”；Chromium 进程和 zh_OS 内核直接交互。它仍然是原生执行，只是系统调用 ABI 采用 Linux 兼容形态。
+
+---
+
+## 2. 为什么不能直接拉 Chromium 源码
+
+当前 zh_OS 的用户态平台与 Chromium 的要求不在一个量级：
+
+| 能力 | 当前 zh_OS | Chromium 最低要求 |
+|---|---|---|
+| 系统调用 | `int 0x80`，3 个参数，私有调用号 | x86_64 `syscall`，6 个参数，Linux 调用号 |
+| 任务 | `TASK_MAX=4`，无 pthread | 数十到数百线程，`clone`/`futex`/TLS |
+| ELF | 只支持 `ET_EXEC` | `ET_DYN`、`ld.so`、重定位、`dlopen` |
+| 内存 | 每进程 2MB 窗口，无通用 `mmap` | 数 GB 虚拟地址空间、文件映射、共享内存 |
+| 文件 | ramfs/ext2/FAT16 的最小接口 | `openat`、`statx`、`getdents64`、`memfd`、`/proc` |
+| 网络 | 自定义 TCP/TLS 客户端 | BSD socket、IPv6、epoll、TLS 1.3、HTTP/2 |
+| 图形 | 内核态 framebuffer 合成器 | Skia、共享 surface、Wayland/X11、输入法 |
+| 字体 | 8×16 ASCII 点阵 | FreeType、HarfBuzz、ICU、CJK 字体 |
+
+所以第一步不是 `git clone chromium`，而是先把“能运行一个 Linux 用户态程序”的地基做出来。直接导入 Chromium 只会得到几万个编译/链接错误，无法形成反馈环。
+
+---
+
+## 3. 总体架构
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ Chromium (Linux x86_64 build, Ozone/Wayland later)          │
+│  ├─ browser process                                         │
+│  ├─ renderer / GPU / network / utility processes            │
+│  └─ glibc or musl + libc++ + ICU + Skia + BoringSSL         │
+├─────────────────────────────────────────────────────────────┤
+│ Linux ABI personality (zh_OS native kernel module)          │
+│  ├─ syscall/sysret entry, 6 args, Linux numbers             │
+│  ├─ clone/futex/TLS/arch_prctl                              │
+│  ├─ mmap/mprotect/munmap/brk                                │
+│  ├─ openat/read/write/statx/getdents64/epoll/socket         │
+│  └─ /proc, /dev, memfd, shared memory                       │
+├─────────────────────────────────────────────────────────────┤
+│ zh_OS kernel                                                │
+│  ├─ VMM / physical frames / demand paging / COW             │
+│  ├─ scheduler / signals / task and thread model             │
+│  ├─ VFS / ext2 / FAT16 / page cache                         │
+│  ├─ e1000 / TCP/UDP / DNS                                   │
+│  └─ framebuffer / input / timer                             │
+└─────────────────────────────────────────────────────────────
+```
+
+图形层先走 **Chromium Ozone headless**（无窗口，输出 DOM/截图），再走 **Ozone/Wayland**。zh_OS 需要一个最小 Wayland compositor，负责 surface、共享内存、键盘鼠标和窗口装饰；这比直接改 Chromium Views 更可控。
+
+---
+
+## 4. Gate 计划
+
+每个 Gate 都是硬门槛，不通过不进入下一阶段。当前状态以本文件更新日为准。
+
+| Gate | 目标 | 验收标准 | 状态 |
+|---|---|---|---|
+| N0 | 路线冻结 | 远程 PoC 停止迭代；本文件入库；旧 ISO/截图保留 | 完成 |
+| N1 | Linux 系统调用地基 | ring3 用 `syscall` 指令完成 `write`/`getpid`/`mmap` 最小调用并正确返回；`int 0x80` 旧路径不回归 | 已完成：N1.1/N1.2/N1.3 |
+| N2 | 任务与线程 | 64+ 任务/线程；`clone`、`futex`、每线程 TLS、`arch_prctl`；pthread 创建/join 测试通过 | 核心已完成：N2.1-N2.4；真实 glibc pthread 留到 N4 验证 |
+| N3 | 内存与文件 | `mmap` 匿名/文件映射、`munmap`、`mprotect`、`brk`；`openat`、`read`、`write`、`statx`、`getdents64`、`memfd_create`、`/proc/self/maps` | 已完成：N3.1 内存 + N3.2 文件核心；细节限制见 N3 记录 |
+| N4 | 动态用户态 | `ET_DYN`、`ld.so` 类加载、GOT/PLT 重定位、TLS、构造函数；静态 musl 程序和动态 glibc 程序都能跑 | N4.1 已完成：ET_DYN static PIE + `R_X86_64_RELATIVE`；N4.2a 已完成：Linux 初始栈；N4.2b1 已完成：`PT_INTERP` 装载/交棒（测试 interp）；N4.2b2a 已完成：真实静态 glibc 程序跑进 `main()` 并返回 0；N4.2b2b1 已完成：用户窗口扩到 4MB + 4MB 堆；N4.2b2b2 已完成：真 `ld.so` 装载真 `libc.so.6`，动态 glibc 程序 `main()` 返回并干净退出 |
+| N5 | 运行时与网络 | 动态 glibc 多线程/信号/`execve` 闭环；BSD socket、TCP/UDP、IPv6、`epoll`、DNS、TLS 1.3；能取 `https://example.com` | N5.1 已完成：动态 glibc `pthread_create/join`；N5.2a 已完成：64MB+64MB 固定窗口 + 默认 8MB 线程栈；N5.2b 已完成：PTE 页表惰性分配；N5.2c 已完成：1GB arena（低 64MB + 960MB 堆）+ 2bit/页位图；N5.2d 已完成：16TB 起 2TB 高区 + VMA 链表 + 1GB/2GB PROT_NONE 保留；**N5.3 已完成：Linux `execve` 把动态 glibc 程序经 `ld.so` 送进 `main()`，`fork`+`wait4` 收尸闭环**；**N5.4a 已完成：ring3 BSD socket + 真实客户端 TCP 收发**；**N5.4b 已完成：UDP + DNS，glibc `getaddrinfo` 能解析域名**；**N5.4c 已完成：epoll + eventfd，Chromium 的 message loop 有底座了**（TLS 改由 Chromium 自带的 BoringSSL 负责，不再自研；自研 TLS 降级为可选） |
+| N6 | headless Chromium | 上游 `chrome-headless-shell` 在 zh_OS 内启动，`--dump-dom https://example.com` 输出正确 DOM，`--screenshot` 生成 PNG | 未开始 |
+| N7 | 有界面 Chromium | Chromium Ozone/Wayland 连接 zh_OS compositor；地址栏、标签页、滚动、键鼠、中文显示可用 | 未开始 |
+| N8 | 日常可用 | 多进程/沙箱、下载、Cookie、书签、历史、设置、崩溃恢复；10 个固定 URL 全部通过 | 未开始 |
+
+现实预期：N1-N4 是平台工程，N5-N6 才看到“Chromium 启动”，N7 才谈得上“像 Edge 一样用”。这不是下一版功能，而是跨版本的长期项目。
+
+---
+
+## 5. 第一步：N1.1 系统调用门
+
+现在立刻做的不是 Chromium，而是把系统调用入口换成 x86_64 形态：
+
+1. 新增 `syscall` 指令入口，设置 `IA32_STAR`、`IA32_LSTAR`、`IA32_FMASK`、`EFER.SCE`；
+2. 入口保存用户 `rip/rsp/rflags`，切到当前任务内核栈，构造与现有 `struct regs` 兼容的帧；
+3. 扩展参数读取：`rdi`、`rsi`、`rdx`、`r10`、`r8`、`r9`，返回值写回 `rax`；
+4. 保留现有 `int 0x80` 分发作为兼容路径，先不删除；
+5. 新增一个 ring3 测试程序：用 `syscall` 调用 `write`、`getpid`、`ticks`，打印结果后 `exit`；
+6. 在 QEMU 和 VirtualBox 双环境跑通，旧 `syscall`/`fork`/`exec` 回归不退化。
+
+验收输出应类似：
+
+```
+[syscall64] write -> 24
+[syscall64] getpid -> 3
+[syscall64] ticks -> 12345
+[syscall64] PASS
+```
+
+### N1.2 紧随其后
+
+- 每任务 syscall 暂存区（不能用一个全局变量，阻塞系统调用切换任务会串帧）；
+- 任务槽从 4 扩到 64，TCB 动态分配或静态池扩容；
+- `clone` 的最小线程语义：共享地址空间、独立栈、独立 TLS；
+- `futex` 的 wait/wake 最小实现，先支持 pthread mutex/condvar。
+
+### N1.1 验收记录（2026-11-22）
+
+已落地：
+
+- `kernel/syscall64_entry.asm`：x86_64 `syscall` 入口，切到当前任务内核栈，构造与 `struct regs` 一致的帧；
+- `kernel/syscall64.c`：`IA32_STAR`、`IA32_LSTAR`、`IA32_FMASK`、`EFER.SCE` 初始化，复用现有调用号分发；
+- `syscall64` 命令：ring3 用 `syscall` 调 `write`、`ticks`、`cpl`、`exit`；
+- `TASK_MAX` 仍是 4，`int 0x80` 旧路径保留。
+
+结果：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N1.1 PASS`，write 42 字节，cpl=3，旧 `syscall` int 0x80 仍 PASS | `build/m25_verify/n1_1_syscall64.png`、`n1_1_qemu_int80.png` |
+| VirtualBox（640×480，headless） | `N1.1 PASS`，write 42 字节，cpl=3 | `build/m25_verify/n1_1_vbox_syscall64.png` |
+
+ISO 备份：`build/zh_OS-1.0-n1_1-syscall64.iso`，MD5 `21EFD3D69AF81039294B757B9890A1FD`。
+
+当前限制：syscall 入口的用户现场还是全局暂存，只适合单 CPU、单线程自检；进入 N1.2 后必须改成每任务字段，并同时把任务槽扩到 64。
+
+### N1.2 验收记录（2026-11-22）
+
+已落地：
+
+- `TASK_MAX` 从 4 扩到 64，用户 2MB 窗口改为 `g_user_windows[64]` 懒分配；
+- `task_t` 增加 `syscall_rsp / syscall_rip / syscall_rflags`，任务切换用 `save_syscall_ctx()` / `load_syscall_ctx()` 在 TCB 与汇编全局槽之间搬运；
+- `syscall64_kstack` 随任务内核栈切换；
+- 新增 `syscall64` 的姊妹命令 `syscall64task`：用真实 `task_create` 建 TCB，在 2MB 用户窗口执行 `write`，再走 `sys_exit -> task_exit -> shell`。
+
+首轮失败与修复：`task_create` 老路径不建独立地址空间，`space_ready=false`，但仍有自己的 `user_base`；`task_user_window_current()` 原来直接返回 0，导致 `copy_from_user` 把用户缓冲区判成越界。改为对合法 `g_current` 直接返回 `user_base`，`space_ready` 只表示是否独立 CR3。
+
+结果：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N1.2 PASS`，write 42 字节，cpl=3，task 退出回 shell；同屏 `N1.1 PASS`、`int 0x80` 仍 PASS | `build/m25_verify/n1_2_qemu_syscall64task.png` |
+| VirtualBox（640×480，headless） | `N1.2 PASS`，write 42 字节，cpl=3 | `build/m25_verify/n1_2_vbox_syscall64task.png` |
+
+ISO 备份：`build/zh_OS-1.0-n1_2-syscall64task.iso`，MD5 `6C2A846C6BB2A38A4A14FC59C7B20E0E`。
+
+仍未完成：`clone`、`futex`、每线程 TLS、`arch_prctl` 和 Linux 调用号表；这些属于 N2/N1 的剩余部分。
+
+### N1.3 验收记录（2026-11-22）
+
+已落地：
+
+- `syscall64_dispatch()` 增加 Linux ABI 模式，只在新命令 `syscall64linux` 中启用，旧 `syscall64` 继续使用 zh_OS 私有号；
+- Linux 号表先覆盖 `write=1`、`getpid=39`、`mmap=9`、`exit=60`，参数按 System V AMD64 ABI 走 `rdi/rsi/rdx/r10/r8/r9`；
+- `mmap` 最小实现：只接受匿名 `MAP_PRIVATE|MAP_ANONYMOUS`，在任务 2MB 用户窗口的 1MB 偏移处返回地址；独立地址空间会实际分配 4KB 页并写入页表，老 `task_create` 路径直接使用已映射的大页；
+- `syscall64linux` 自检在真实 TCB 里依次调用 write/getpid/mmap，再从 ring3 往 mmap 页写 `0x5A5A5A5A` 并读回。
+
+结果：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N1.3 PASS`，write 36 字节、getpid=0、mmap 指针合法、用户写读回标记一致；同屏 N1.1/N1.2 仍 PASS | `build/m25_verify/n1_3_qemu_syscall64linux.png` |
+| VirtualBox（640×480，headless） | `N1.3 PASS`，同上 | `build/m25_verify/n1_3_vbox_syscall64linux.png` |
+
+ISO 备份：`build/zh_OS-1.0-n1_3-linuxabi.iso`，MD5 `51408BECF5B3754AEB4713E137F8CD4E`。
+
+当前限制：mmap 仍只支持窗口内固定地址，不支持任意地址、`MAP_FIXED`、文件映射和 `munmap/mprotect`；这些要在 N2 的地址空间扩展里补。
+
+### N2.1 验收记录（2026-11-22）
+
+已落地：
+
+- `task_clone_current()`：新线程 TCB 不复制页表，直接继承父线程的 CR3 / `user_base`；只复制 22 qword 中断帧，把 `rax` 置 0、`rsp` 换成调用者给的线程栈。
+- Linux 号 `clone=56` 接进 `syscall64_dispatch`；参数按 Linux `clone(flags, stack, ptid, ctid, tls)` 读取。
+- 线程 TCB 新增 `tgid`、`is_thread`、`fs_base`、`clear_child_tid`；`space_ready=0` 表示“不拥有页表”，退出时不能回收父线程地址空间。
+- 新增 `syscall64thread` 自检：父线程 `clone(CLONE_VM|...SYSVSEM)`，子线程在共享窗口 `res[4]` 写 flag 后 exit；父线程 sleep 后读 flag。
+
+结果：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N2.1 PASS`，child tid=1，seen flag=0x600DF00D，threads created=1，ctid 被退出清零；N1.1/N1.2/N1.3 同屏仍 PASS | `build/m25_verify/n2_1_qemu_syscall64thread.png` |
+| VirtualBox（640×480，headless） | `N2.1 PASS`，同上 | `build/m25_verify/n2_1_vbox_syscall64thread.png` |
+
+ISO 备份：`build/zh_OS-1.0-n2_1-clonethread.iso`，MD5 `2983F4B318E6140303683BE69ECC622B`。
+
+仍未完成：`futex`、每线程 TLS 的 FS 基址切换、`arch_prctl`、fd/信号表真正共享；这些在 N2.2/N2.3 已继续推进，剩余项见文末。
+
+### N2.2 验收记录（2026-11-22）
+
+已落地：
+
+- `TASK_FUTEX` 状态、TCB 的 `futex_addr / futex_waiting`；
+- `task_futex_wait_current()`：校验用户字，值不匹配返回 `-EAGAIN`，匹配则保存中断帧、标 `TASK_FUTEX`、`schedule_away()`；
+- `task_futex_wake()`：按用户地址把等待线程改回 `READY`，并把其帧的 `rax` 写 0；
+- Linux 号 `futex=202`，支持 `FUTEX_WAIT`（op 0）与 `FUTEX_WAKE`（op 1），忽略 `FUTEX_PRIVATE_FLAG`；
+- `syscall64futex` 自检：`clone` 子线程先写 ready，再 `FUTEX_WAIT(var,0)` 阻塞；父线程 sleep 后把 var 写 1 并 `FUTEX_WAKE(var,1)`，子线程醒来写 flag。
+
+结果：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N2.2 PASS`，child tid=1，woken flag=0xF00DF00D；N1/N2.1 同屏仍 PASS | `build/m25_verify/n2_2_qemu_syscall64futex.png` |
+| VirtualBox（640×480，headless） | `N2.2 PASS`，同上 | `build/m25_verify/n2_2_vbox_syscall64futex.png` |
+
+### N2.3 验收记录（2026-11-22）
+
+已落地：
+
+- TCB 增加 `fs_base`；任务切换在 `sched_tick()` / `schedule_away()` / `task_run_all()` 里保存旧线程的 `IA32_FS_BASE`（MSR `0xC0000100`）并加载新线程的值；
+- `arch_prctl(ARCH_SET_FS)` 同时写 TCB 和当前 CPU 的 FS 基址；`ARCH_GET_FS` 把值写回用户缓冲区；
+- `clone` 的 `tls` 参数写入子线程 `fs_base`，调度时自动生效；
+- `syscall64tls` 自检：`ARCH_SET_FS` 指向 TLS 页，用户态 `mov eax, fs:[0]` 读回 `0x11223344`，再用 `ARCH_GET_FS` 读回基址。
+
+结果：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N2.3 PASS`，fs:[0]=0x11223344，GET_FS=0x1A00000 | `build/m25_verify/n2_3_qemu_syscall64tls.png` |
+| VirtualBox（640×480，headless） | `N2.3 PASS`，同上 | `build/m25_verify/n2_3_vbox_syscall64tls.png` |
+
+ISO 备份：`build/zh_OS-1.0-n2_3-threadtls.iso`（N2.3 基础版，MD5 `C9502A2A7E6ED6FA1958F45F791E0334`）、`build/zh_OS-1.0-n2_3-join.iso`（含 CLEARTID join，MD5 `E0C7C837EBF8C905F5B5D421ECEA630F`）。
+
+### N2.4 验收记录（2026-11-22）
+
+已落地：
+
+- TCB 的 fd 表从内嵌数组改成 `fd_storage[ZH_MAX_FDS] + zfile_t *fds`：进程创建时指向自己的后备表，`clone(CLONE_FILES)` 的线程直接指向父线程表；
+- 信号 handler 同样改成 `sig_handler_storage[ZH_SIG_MAX] + uint64_t *sig_handler`，`CLONE_SIGHAND` 的线程共享同一张表；
+- `ZH_MAX_FDS` 从 8 扩到 32；
+- fork 仍复制 fd 表内容，线程才是真正共享指针；
+- `syscall64thread` 增加指针相等检查并打印 `shared fd table / shared sighand`。
+
+结果：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N2.1 PASS`，`shared fd table : yes (CLONE_FILES)`、`shared sighand : yes (CLONE_SIGHAND)`、ctid=0 | `build/m25_verify/n2_1_qemu_syscall64thread.png` |
+| VirtualBox（640×480，headless） | 同上 | `build/m25_verify/n2_1_vbox_syscall64thread.png` |
+
+ISO 备份：`build/zh_OS-1.0-n2_4-sharedtables.iso`，MD5 `B0BE934E6CDC6D6ECB37A05BABF1F85C`。
+
+N2 的核心 ABI 已齐：clone、futex、TLS/arch_prctl、CLEARTID join、共享 fd/sighand。真实 glibc `pthread_create/join` 还要等 N4 的 libc/动态用户态，不能在这里假装已经跑过。
+
+### N3.1 验收记录：内存（2026-11-22）
+
+已落地：
+
+- `kernel/vmm.h` 增加第二段 2MB 用户堆窗口：`VMM_USER_HEAP_BASE=0x40200000`，`vmm_space_t` 增加 `heap_pt_pa / heap_top / heap_desire[512]`；
+- `vmm_space_create` 分配第五张页表帧 `heap_pt_pa`，`pd[1]` 指向它；`vmm_space_clone / destroy / map / probe / want / COW` 全部识别两段窗口；
+- `vmm_heap_alloc / vmm_heap_brk / vmm_unmap_range / vmm_protect_range`：匿名堆只登记按需页，第一次访问才分配物理帧；
+- `vmm_page_fault` 的地址范围检查从 `VMM_USER_SPAN` 扩到 `VMM_USER_TOTAL_SPAN`，堆窗口缺页也能落到 `vmm_demand_fault_here`；
+- `kernel/task.c` 增加 `vmm_current_space_ptr()`，让 `mmap/brk` 改 TCB 里的真实 `heap_top`，而不是一份副本；
+- Linux ABI 增加 `mmap=9`（匿名 + 文件）、`mprotect=10`、`munmap=11`、`brk=12`；
+- `syscall.c` 的 `user_ptr_ok` 现在同时接受主窗口与堆窗口，否则 `read/write` 无法处理 Chromium 的堆缓冲。
+
+N3.1 自检 `syscall64mmap`：`task_create_va` 建独立四层页表进程，`mmap(8192)` 返回 `0x40200000`，两页分别写 `0xDEADBEEF/0xCAFEBABE` 并读回；`brk(0)=0x40202000`；`mprotect` 改只读后仍可读；`munmap` 成功。
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N3 PASS`，mmap ptr=1075838976，page0/page1 标记正确，brk=1075847168，mprotect/munmap=0 | `build/m25_verify/n3_qemu_syscall64mmap.png` |
+| VirtualBox（640×480，headless） | `N3 PASS`，同上 | `build/m25_verify/n3_vbox_syscall64mmap.png` |
+
+### N3.2 验收记录：文件与 mmap（2026-11-22）
+
+已落地：
+
+- Linux ABI 增加 `read=0`、`close=3`、`lseek=8`、`openat=257`、`getdents64=217`、`statx=332`、`memfd_create=319`；
+- `openat` 支持 `O_CREAT/O_TRUNC/O_DIRECTORY`，普通文件走 `file_open/file_creat`，目录走新增的 `file_open_dir`；
+- `write` 对 fd>=3 走 `file_append`；`lseek` 直接改 `zfile_t.off`；`statx` 按 Linux `struct statx` 偏移填 `mask/nlink/mode/ino/size/blocks`；
+- `getdents64` 直接遍历目录节点 `children`，输出 `linux_dirent64` 头 + 名字；
+- `memfd_create` 新增 `ramfs_create_anon_file()` + `file_create_anon()`，匿名节点只由 fd 持有，不挂目录树；
+- 文件 mmap：`mmap(fd, off)` 把文件内容按页拷进新物理页再建 PTE；`/proc/self/maps` 先返回一个格式正确的最小合成 maps 文件。
+
+N3.2 自检 `syscall64file` / `syscall64memfd`：
+
+- `syscall64file`：openat create/write/lseek/read/close/statx/getdents64，再对同一文件做 `mmap` 文件映射并读回首 dword，最后 open/read/close `/proc/self/maps`；
+- `syscall64memfd`：memfd_create + write/lseek/read/close。
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N3 FILE PASS`（open fd=0，write/read=14，statx size=14，getdents=32，file mmap mark=1713386318，proc read=128）；`N3 MEMFD PASS` | `build/m25_verify/n3_qemu_syscall64file.png`、`n3_qemu_syscall64memfd.png` |
+| VirtualBox（640×480，headless） | 同上，`N3 FILE PASS` + `N3 MEMFD PASS` | `build/m25_verify/n3_vbox_syscall64file.png`、`n3_vbox_syscall64memfd.png` |
+
+ISO 备份：`build/zh_OS-1.0-n3-memfiles.iso`，MD5 `5F3C79DA1E36B9FA29F311196FE397B8`。
+
+N3 当前限制（不装成完成品）：
+
+- 文件写是 append 语义，`pwrite`/随机写/`ftruncate` 还没做；
+- `statx` 只填基础统计，时间戳、设备号、mount id 仍为零；
+- `/proc/self/maps` 是合成文本，不是从真实页表遍历生成；
+- 文件 mmap 没有做 MAP_PRIVATE 的写时复制，写文件映射页会直接改页缓存副本；
+- memfd 还没接 seals、共享内存和 `memfd_create` 的命名/CLOEXEC 语义；
+- `clone3`、`rseq`、`epoll`、socket 仍属于 N4/N5。
+
+### N4.1 验收记录：ET_DYN / static PIE（2026-11-22）
+
+已落地：
+
+- `elf_load_into()` 接受 `ET_DYN`，在 `VMM_USER_BASE` 上加 `load_bias`；段边界改按 PIE 的相对 `p_vaddr` 检查；
+- 解析 `PT_DYNAMIC`，遍历 `DT_RELA/DT_RELASZ` 和 `DT_REL/DT_RELSZ`，内核自己处理 `R_X86_64_RELATIVE`；
+- `R_X86_64_IRELATIVE`、`DT_NEEDED`、`DT_JMPREL/PLTRELSZ` 及 `PT_INTERP` 明确报错，留给 N4.2 的 ld.so，不静默跑错；
+- 新增 `user/piedemo.c`：`-fPIE -pie --no-dynamic-linker` 链接到 0，里面放一个函数指针，链接器必须生成 `.rela.dyn`；内核不改指针，调用就会跳错；
+- `build.sh` 为 `piedemo` 单独走 PIE 编译/链接路径，其余用户程序仍是固定地址 `ET_EXEC`；
+- 新增 `elf pie` 命令；普通 ELF 任务现在可由 `syscall64_set_linux_abi(1)` 切到 Linux 号表；
+- 修复 `sys_write()` 在任务 CR3 下直接访问线性帧缓冲 `0xfd000000` 导致的 #PF：先把用户串拷进内核栈，再切到内核 CR3 输出，最后切回任务 CR3。
+
+N4.1 自检 `elf pie`：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N4.1 PASS`，ET_DYN=1，bias=0x40000000，entry=0x40001010，relocs=1，unsupported=0，exit 0，faults=0 | `build/m25_verify/n4_qemu_elfpie.png` |
+| VirtualBox（640×480，headless） | 同上，`N4.1 PASS` | `build/m25_verify/n4_vbox_elfpie.png` |
+
+ISO 备份：`build/zh_OS-1.0-n4-pie.iso`，MD5 `96B6AE777D2B80DD2912938E9B6C3057`。
+
+N4.1 当前限制（不装成完成品）：
+
+- 只支持 static PIE 的 `R_X86_64_RELATIVE`；GOT/PLT 的外部符号解析还没有；
+- `PT_INTERP` 和 `DT_NEEDED` 还不装载 `ld.so` 与共享库；
+- 还没有 Linux 启动栈的 `argc/argv/envp/auxv` 完整布局，因此真实 glibc 静态/动态程序还不能假设能直接跑；
+- `DT_INIT_ARRAY`/构造函数由程序自己处理，内核装载器不调用。
+
+### N4.2a 验收记录：Linux 初始栈（2026-11-22）
+
+已落地：
+
+- `elf_image_t` 增加 `phdr/phent/phnum/has_interp/interp[128]`；`AT_PHDR` 不再用文件偏移，而是找到包含 `e_phoff` 的 `PT_LOAD`，按 `bias + p_vaddr + (e_phoff - p_offset)` 算内存地址；`PT_INTERP` 路径会被记录，但仍明确拒绝，留给 N4.2b；
+- `task.c` 新增 `build_linux_stack()`：栈页顶端往下留 `0x200` 字节，`rsp=0x401ffe00`，依次铺 `argc/argv/envp/auxv/argv[0]`；`AT_PAGESZ/AT_PHDR/AT_PHENT/AT_PHNUM/AT_ENTRY/AT_BASE/AT_EXECFN/AT_NULL` 都有真实值，`AT_BASE` 暂为 0；
+- `task_create_elf()` 已接入 `build_linux_stack()`，普通 ELF 进程不再拿旧的 `0x401ffff8` 裸栈；
+- `user/user.ld` 改为 `PHDRS { all PT_LOAD FILEHDR PHDRS; }`，ELF 头和程序头一起装进第一个 `PT_LOAD`，这样 `AT_PHDR` 真能读到内存里的 `phdr`；`hello/forkdemo/execdemo` 的入口随之变为 `0x40000080`；
+- `vmm_space_create()` 现在把内核 PDPT 整套条目抄进任务 CR3，再覆盖用户窗口项；修掉任务里 `sys_write` 切到内核 CR3 打屏时 `0xfd000000` 帧缓冲缺映射的 #PF；
+- 新增 `user/auxdemo.c`：`naked _start` 先把初始 `rsp` 交给 `aux_main`，逐项读 `argc/argv/envp/auxv`，并验证 `AT_PHDR` 指向的第一个 `p_type` 是 `PT_LOAD`；
+- 新增 `elf aux` 命令；`build.sh` 把 `auxdemo` 加入嵌入清单。
+
+N4.2a 自检 `elf aux`：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N4.2a PASS`，entry=0x40000080，phdr=0x40000040，phnum=1，用户程序打印 `N4.2a PASS`，exit 0，faults=0 | `build/m25_verify/n4_qemu_aux.png` |
+| VirtualBox（640×480，headless） | 同上，`N4.2a PASS` | `build/m25_verify/n4_vbox_aux.png` |
+
+同一轮 QEMU/VBox N1-N4 回归仍 PASS；另跑了 `elf`（hello）、`elf fork`、`elf exec`，三者在 QEMU 下均 PASS：
+
+- `build/m25_verify/regress_elf_hello.png`
+- `build/m25_verify/regress_elf_fork.png`
+- `build/m25_verify/regress_elf_exec.png`
+
+ISO 备份：`build/zh_OS-1.0-n4.2a-stack.iso`，MD5 `CC4BB32792FD4754245D692D5A7ABE3F`。
+
+N4.2a 当时限制（部分已被 N4.2b1 接掉）：
+
+- N4.2a 阶段 `PT_INTERP` 仍被拒绝；N4.2b1 已能装测试 interp，但真 `ld.so` 尚未装载；
+- `execve` 路径还没有重建 Linux 初始栈；
+- 用户 ELF 目前是一个 RWX 的 `PT_LOAD`（头和代码/数据同段），只为先把 `AT_PHDR` 跑通，后面要拆成 R/RX/RW 段；
+- 没有 `AT_RANDOM`、`AT_HWCAP`、`AT_SYSINFO_EHDR`、`AT_PLATFORM` 等 glibc 早期初始化还会读的键；
+- `auxdemo` 只验证布局，不验证 `ld.so` 的 `_dl_start`。
+
+### N4.2b1 验收记录：PT_INTERP 交棒（2026-11-22）
+
+已落地：
+
+- `elf_image_t` 增加 `load_base/main_entry/interp_base/interp_entry`；`elf_load_into()` 不再一看到 `PT_INTERP` 就失败，而是记录路径和装载基址；
+- `task_create_elf()` 改为公共实现 + 两个入口：旧入口仍不带 interpreter；新增 `task_create_elf_dyn()`，先装 main，再把 interp 装进同一个地址空间，boot 到 interp；
+- `build_linux_stack()` 的 `AT_ENTRY` 用 main 的入口，`AT_BASE` 用 interp 的装载基址；这样 interpreter 能分清“我”和“主程序”；
+- `user/dyn.ld` 用 `PT_INTERP` + 一个 `PT_LOAD` 生成带 interpreter 的 `dyndemo.elf`；`user/interp.ld` 把测试 interpreter 固定装在 `0x40080000`；
+- 新增 `user/dyndemo.c`（只有 `.interp` 段和死循环入口，用来证明没跑到主程序）与 `user/interp.c`（naked `_start` 读初始栈，校验 `AT_BASE/AT_ENTRY/AT_PHDR`）；
+- 新增 `elf dyn` 命令；build.sh 单独为 `dyndemo`/`interp` 走定制链接脚本。
+
+N4.2b1 自检 `elf dyn`：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N4.2b PASS`，main entry=0x400000c0，interp base=0x40080000，interp entry=0x40080270，exit 0，faults=0 | `build/m25_verify/n4_qemu_dyn.png` |
+| VirtualBox（640×480，headless） | 同上，`N4.2b PASS` | `build/m25_verify/n4_vbox_dyn.png` |
+
+同轮 N1-N4 回归仍 PASS；`elf`/`elf fork`/`elf exec` 回归仍 PASS。
+
+ISO 备份：`build/zh_OS-1.0-n4.2b-interp.iso`，MD5 `6C4C057B4F7B21B75BB8DCC48A2AF0C7`。
+
+N4.2b1 当前限制（不装成完成品）：
+
+- `interp` 是测试程序，不是真的 `ld.so`；它不解析 `DT_NEEDED`、不加载 libc、不做 GOT/PLT 符号解析；
+- 主程序还是固定地址 `ET_EXEC`，interp 也是固定地址 `0x40080000`；
+- 只支持一个 interpreter，未按路径从 VFS 打开 `/lib/interp.elf`；
+- 用户地址窗口仍只有 2MB + 2MB 堆，装不下真实 libc/Chromium；
+- `execve` 路径仍未重建 Linux 初始栈，也未处理动态 main。
+
+### N4.2b2a 验收记录：真实静态 glibc（2026-11-22）
+
+已落地：
+
+- 新增 `user/glibcdemo.c`，用宿主机 gcc 静态链接：`-m64 -static -O2 -no-pie -Wl,-Ttext-segment=0x40000000 -Wl,-z,noexecstack`，生成 `build/glibcdemo.elf`（816888 字节，4 个 `PT_LOAD`，entry `0x400017a0`）；
+- `elf glibc` 命令接入装载器；`task_create_elf_common()` 对 `gl` 开头程序额外映射 15 页，共 64KB 栈（`0x401f0000..0x401fe000`，顶部仍 `0x401ffe00`），普通 ELF 仍只给一页；
+- `build_linux_stack()` 补 `AT_RANDOM=25` 与 16 字节非零随机区（`stack_va+0x180`）；glibc `__libc_start_main` 会直接解引用 `_dl_random`，缺这个键就 #PF `cr2=0`；
+- `syscall64.c` 补 Linux `exit_group=231`、`set_tid_address=218`、`set_robust_list=273`、`rseq=334`（返回 `-ENOSYS` 走回退）、`clock_gettime=228`（PIT 100Hz uptime），并把 `readlinkat=267`、`prlimit64=302`、`getrandom=318` 明确返回 `-ENOSYS`，不再打印 unknown。
+
+N4.2b2a 自检 `elf glibc`：
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N4.2b2a static glibc: linking libc.a, running __libc_start_main`；entry=0x400017a0，segments=4，pages=178；`N4.2b2a: static glibc reached main()`；`N4.2b2a PASS: static glibc reached main() and returned 0` | `build/m25_verify/n4_qemu_glibc.png` |
+| VirtualBox（640×480，headless） | 同上，`N4.2b2a PASS` | `build/m25_verify/n4_vbox_glibc.png` |
+
+同轮 QEMU/VBox N1-N4.2b1 回归仍 PASS，`elf`/`elf fork`/`elf exec` 未回归失败。
+
+ISO 备份：`build/zh_OS-1.0-n4.2b2a-static-glibc.iso`，MD5 `06919B36B1A70CB2773404FF1A76F29B`。
+
+N4.2b2a 当前限制：
+
+- 这是**静态** glibc，不是真 `ld.so` + 共享库；`PT_INTERP` 仍只装测试 interp；
+- 用户窗口 2MB 能塞 816KB 的静态 glibc，但真实 libc（约 2.1MB）+ ld.so 塞不下，下一步必须先扩用户 VA；
+- `AT_RANDOM` 只是固定非零字节，不是密码学随机；`clock_gettime` 是 uptime，不是 RTC 墙钟；
+- `DT_INIT_ARRAY`/构造函数仍未由内核处理，静态 glibc 自己跑通不代表共享库构造器链路完整。
+
+### N4.2b2b1 验收记录：用户 VA 扩到 4MB + 4MB 堆（2026-11-22）
+
+已落地：
+
+- `VMM_USER_SPAN` 从 2MB 扩到 4MB（1024 个 4KB 页），`VMM_USER_HEAP_BASE` 从 `0x40200000` 移到 `0x40400000`，`VMM_USER_TOTAL_SPAN` 8MB；
+- 低窗口和堆窗口各用 `phys_alloc_frames(2, 12)` 拿两张连续 PTE 页；PD[0]/PD[1] 指低窗口的两张，PD[2]/PD[3] 指堆窗口的两张；
+- `VMM_ENTRIES` 改为 1024，`desire/heap_desire` 各 1024 字节；`zero_page()` 和 PDPT 复制循环仍按 512 项走，避免把一页写成两页；
+- 新布局：低窗口 `0x40000000..0x403fffff`，堆 `0x40400000..0x407fffff`；栈顶仍是低窗口最后 4KB `0x403ff000`。
+
+验收：`elf glibc` 在 QEMU/VirtualBox 双环境仍 `N4.2b2a PASS`；同轮 N1-N4.2b1 回归无 FAIL。
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N4.2b2a PASS: static glibc reached main() and returned 0` | `build/m25_verify/n4_qemu_glibc.png` |
+| VirtualBox（640×480，headless） | 同上 | `build/m25_verify/n4_vbox_glibc.png` |
+
+ISO 备份：`build/zh_OS-1.0-n4.2b2b1-va4mb.iso`，MD5 `49A3959216697F1C6A0269E1687FD2B2`。
+
+N4.2b2b1 当前限制：
+
+- 4MB 低窗口能装下 libc（约 2.1MB）+ ld.so（约 0.2MB）+ 小测试程序，但还没真正装；
+- 真实 `ld.so` 会把共享库映射到高地址（`0x7f...`），当前页表只覆盖 `0x40000000..0x407fffff`，要么让 ld.so 接受低地址，要么扩出高地址窗口；
+- `elf_load_into()` 仍把所有 ET_DYN 的 bias 固定为 `0x40000000`，装第二个 ET_DYN（ld.so/libc）会重叠，需要改成“按指定 base 装载”；
+- 文件 `mmap` 还忽略 `addr`，不支持 `MAP_FIXED`，ld.so 的段映射会失败。
+
+---
+
+### N4.2b2b2 验收记录：真 ld.so + 真 libc 跑通动态 glibc（2026-11-22）
+
+已落地：
+
+- 用户 VA 再扩到 8MB 低窗口 + 8MB 堆窗口（总 16MB），`VMM_USER_HEAP_BASE=0x40800000`，每段窗口 4 张连续 PTE 页，PD[0..3] / PD[4..7] 分别指向；
+- `linux_mmap` 支持 `MAP_FIXED`：ld.so 可以把同一共享库的各个 LOAD 段固定在指定基址，不再被拆散；
+- 补 `pread64`、`writev`，让 ld.so 能按显式偏移读 libc 并往 fd 2 打加载日志；
+- 解析 `DT_RELR`，按 glibc 的 RELR 位图解码；真 ld.so 作为 interpreter 时，内核不再替它做 RELATIVE 重定位，避免函数指针被加两次基址；
+- 文件 mmap 后按 `PT_LOAD` 的 `p_memsz > p_filesz` 清零 BSS 尾部。此前整文件映射会把 ELF 文件末尾的调试字符串带进 libc 的 `_IO_stdfile_1_lock`，导致 `puts` 误以为 stdout 锁被占用而永久 futex 等待；
+- futex 地址校验覆盖低窗口和堆窗口；支持 `FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE` 的 private 位；补 `gettid`、`tgkill`、`rt_sigaction`、`rt_sigprocmask` 的最小实现；
+- `elf so` 输出清理为验收版：只保留文件大小、entry/base 和最终 PASS，不再打印 trace / mmap log / 节点地址。
+
+验收：`elf so` 在 QEMU 与 VirtualBox 双环境均进入 `main()`、打印动态 glibc 消息并干净退出 0；同轮 N1–N4.2b2a 全量回归无 FAIL。
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N4.2b2b dynamic glibc: main() reached via ld.so`；`N4.2b2b2 PASS: real ld.so loaded and the dynamic program exited 0`；`calling fini` 依次走 main / libc / ld.so | `build/m25_verify/n4_probe.png` |
+| VirtualBox（640×480，headless） | 同上，`N4.2b2b2 PASS` | `build/m25_verify/n4_vbox_so.png` |
+
+ISO 备份：`build/zh_OS-1.0-n4.2b2b2-dynso.iso`，MD5 `E5297D42AE49C438AFD60CA3CBAF1218`。
+
+N4.2b2b2 当前限制：
+
+- 用户地址空间固定为 16MB（8MB 低窗口 + 8MB 堆），真实 Chromium 需要按 GB 计的保留区和更高地址，下一阶段必须改成动态 VMA + 多级页表按需映射；
+- 只验证了单线程动态 glibc 的启动和退出；POSIX 线程、信号投递、完整 TLS/`clone3`、`rseq` 还没跑；
+- 文件 mmap 的权限仍统一强制可写，`PROT_EXEC` 语义和 W^X 还没做；
+- 还没有 `execve`、完整 `/proc`、`/dev`、动态链接器缓存和真实磁盘根文件系统；
+- 下一 Gate N5：动态 glibc 多线程 + 信号 + `execve` 的最小闭环，为 Chromium 的多进程模型铺路。
+
+---
+
+### N5.1 验收记录：动态 glibc `pthread_create/pthread_join`（2026-11-22）
+
+已落地：
+
+- 新增 `user/pthreaddemo.c`：动态链接 glibc、`-pthread`、固定 `-Wl,-Ttext-segment=0x40000000`；主线程 `pthread_attr_setstacksize(256KB)` 后创建一个 worker，`pthread_join` 校验线程返回值 `42` 和共享变量 `41`；
+- `task_create_elf_dyn()` 的 64KB 栈白名单从 `gl*` / `dy*` 扩到 `pt*`。pthreaddemo 之前只有 1 页 4KB 栈，在 ld.so/libc 启动阶段就会页 fault；
+- futex 支持 `FUTEX_WAIT_BITSET`（9）/ `FUTEX_WAKE_BITSET`（10），并剥离 private 位；此前 glibc 在 `pthread_create` 中发 `FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME`（op 265），被当成未知操作返回 -1，触发 “The futex facility returned an unexpected error code”；
+- 补 `clone3=435 -> -ENOSYS`（让 glibc 回退老 `clone`）、`sched_yield=24 -> 0`、`madvise=28 -> 0`；
+- 修 ramfs 读权限：普通用户此前只能读 home 子树和 `/bin`，以 `zh` 登录跑 `elf so` / `elf pthread` 时，ld.so 打开 `/lib/libc.so.6` 被拒，glibc 报 `Operation not permitted`。新增 `/lib` 为公开只读目录（等价 0755），root 和普通用户都能加载系统库；
+- 全量回归还抓到 N2.3 TLS 退化：`user_word_ok()` 只认 `VMM_USER_BASE` 和堆窗口，N1/N2 旧自检的 identity 2MB 物理窗口被拒绝，`arch_prctl(ARCH_GET_FS)` 返回 -1。补上当前任务 `user_base .. user_base + TASK_USER_WINDOW` 范围后，QEMU/VBox 的 N2.3 都恢复 PASS。
+
+验收：全量脚本以 `zh` 普通用户登录，QEMU 与 VirtualBox 双环境均跑完 N1–N4.2b2b2 回归并继续执行 `elf pthread`；N4.2b2b2 与 N5.1 都 PASS。
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N4.2b2b2 PASS`；`N5.1 pthread: main start` / `worker running` / `created` / `joined ret=42 g=41`；`N5.1 PASS: pthread_create/join OK`；`N5.1 PASS: dynamic glibc pthread_create/join reached clean exit 0` | `build/m25_verify/n5_qemu_pthread.png` |
+| VirtualBox（640×480，headless） | 同上，`N5.1 PASS` | `build/m25_verify/n5_vbox_pthread.png` |
+
+ISO 备份：`build/zh_OS-1.0-n5.1-pthread.iso`，MD5 `BFD2948A42CB51688EC97D2CDF8503FF`。
+
+N5.1 当前限制：
+
+- 线程栈固定给 256KB，默认 8MB 栈在当前 16MB 用户 VA 下没有验证；真实 Chromium 的线程栈和共享库远大于此；
+- `clone3` 仍是 `ENOSYS`，只走老 `clone` 回退；`tgkill` 返回 0 但不真正投递信号；
+- 只验证 `pthread_create/join`，没有 `pthread_mutex/cond` 的完整竞争、robust futex、线程取消和 `execve`；
+- N5.1 时用户 VA 仍是 8MB 低窗口 + 8MB 堆；N5.2a 已先扩到 64MB + 64MB，N5.2b/c 再把页表改成惰性分配、arena 扩到 1GB，N5.2d 才做真正的动态 VMA 链表。
+
+---
+
+### N5.2a 验收记录：64MB + 64MB 窗口，默认 8MB 线程栈（2026-11-22）
+
+先把“窗口太小”这块硬墙拆掉，但还没改成真正的动态 VMA：
+
+- `VMM_USER_SPAN` 从 8MB 扩到 64MB，`VMM_USER_HEAP_BASE=0x44000000`，两段合计 128MB；每段 32 张连续 PTE 页，`VMM_ENTRIES=16384`；
+- `vmm_space_create()` 用 `phys_alloc_frames(32, 12)` 一次拿 32 张连续页；PD[0..31] 指低窗口、PD[32..63] 指堆窗口；
+- `vmm_space_t` 里的 `desire[]` / `heap_desire[]` 不再内嵌数组，改成 `kmalloc` 指针。否则 task_t 会变成 32KB，`task_exec_current_argv()` 一次结构体赋值就能压爆 8KB 内核栈；
+- `vmm_cow_fault()` / `vmm_page_fault()` 改成使用 `vmm_current_space_ptr()`，不再在栈上复制整份 `vmm_space_t`；
+- `elf.c` 的 `touched[]` 从 1 byte/页 改成 1 bit/页 位图，128MB 窗口只占 4KB 栈；
+- 新增 `kernel/string.c`：补 freestanding 内核的 `memcpy` / `memset`。GCC 在结构体整体赋值和数组清零时会自己生成这两个调用，之前没有 libc 就链接失败；
+- 新增 `user/pthreadbig.c`：不调 `pthread_attr_setstacksize`，让 glibc 走 x86_64 默认 8MB 线程栈；新增 `elf pthreadbig`。
+
+验收：QEMU 与 VirtualBox 双环境均输出 `N5.2 PASS: default 8MB pthread stack OK` 和 `N5.2 PASS: default 8MB pthread stack reached clean exit 0`；同轮 N1–N4.2b2b2、N5.1 全量回归 PASS；`elf` / `elf fork` / `elf exec` 也在 QEMU/VBox 双环境回归 PASS（`build/m25_verify/regress_elf_fork.png`、`regress_elf_fork_vbox.png`、`regress_elf_exec.png`、`regress_elf_exec_vbox.png`）。
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N5.2 pthread: main start`；`creating with default stack size`；`worker running on default 8MB stack`；`joined ret=42 g=41`；`N5.2 PASS` | `build/m25_verify/n5_2_qemu_pthreadbig.png` |
+| VirtualBox（640×480，headless） | 同上，`N5.2 PASS` | `build/m25_verify/n5_2_vbox_pthreadbig.png` |
+
+ISO 备份：`build/zh_OS-1.0-n5.2-pthread8mb.iso`，MD5 `6FD1C852EFBE4FB83D0BAB764F6100DA`。
+
+N5.2a 当前限制：
+
+- 这是**固定 128MB 窗口**，不是动态 VMA；Chromium 仍需要 GB 级保留区和按需增长，N5.2b 才做 VMA 链表/按需页表；
+- 每个地址空间要 64 张 PTE 页（256KB）加 32KB 的 desire 数组，64 个 TCB 的上限会放大内存开销；
+- 8MB 只是 glibc 默认线程栈能装下，不等于支持任意大栈、线程局部存储竞争或线程取消；
+- 信号、`execve`、多进程/沙箱仍未做，不能直接拿来跑 Chromium 的多进程模型。
+
+---
+
+### N5.2b/N5.2c 验收记录：惰性 PTE + 1GB arena（2026-11-22）
+
+N5.2b 先把“页表一次性预占”拆掉，N5.2c 再把地址窗口从 128MB 扩到 1GB：
+
+- `VMM_PT_PAGES=512`，`vmm_space_create()` 不再 `phys_alloc_frames(32,12)`，PD 的 512 个 2MB 槽全部清零；`vmm_pte_page()` 首次映射/缺页时才分配一张 PTE 页并挂进 PD；
+- `vmm_space_t` 只保留一组 `pt_pages[]`（512 项，4KB）和一组 `desire` 位图（2 bit/页，64KB）；低 64MB 与 960MB 堆共用同一个 arena，不再维护两套页表；
+- `vmm_map_4k`、`vmm_probe`、`vmm_space_want`、`vmm_unmap_range`、`vmm_protect_range`、`vmm_cow_fault`、`vmm_demand_fault_here`、`vmm_space_clone`、`vmm_space_destroy`、`vmm_count_mapped` 全部改成按 2MB 槽取 PTE 页，不再假设 `pt[index]` 能跨连续页；
+- 堆区从 64MB 扩到 960MB：`VMM_USER_HEAP_BASE=0x44000000`，`VMM_USER_HEAP_SPAN=0x3C000000`；`VMM_USER_SPAN` 仍是低窗口 64MB，所以 ELF 主线程栈顶仍是 `0x43fffff0`，旧测试地址不变；
+- `elf.c` 的 `touched[]` 位图改回只覆盖低 64MB（16384 页 = 2048 字节）。1GB 版本一开始把它按 arena 全量算成 32KB，直接压爆内核栈，表现是静态 `elf` 进入 ring3 后挂死；这是 N5.2c 调试中最关键的一处栈溢出；
+- `syscall.c`、`task.c` 的用户指针校验改用 `VMM_USER_HEAP_SPAN`；`syscall64.c` 单次 mmap 上限改为 960MB。
+
+验收：QEMU 与 VirtualBox 双环境均通过 `elf`（静态 ELF64）、`elf so`（真 ld.so + libc.so.6）、`elf fork`、`elf exec`、`elf pthread`、`elf pthreadbig`；同轮 N1–N4.2b2b2、N5.1 全量回归 PASS。
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N5.2 PASS: default 8MB pthread stack OK`；`elf`/`elf so`/fork/exec 全部 PASS | `build/m25_verify/n5_2c_qemu_elf.png`、`n5_2c_qemu_so.png`、`n5_2c_qemu_fork.png`、`n5_2c_qemu_exec.png`、`n5_2c_qemu_pthreadbig.png` |
+| VirtualBox（640×480，headless） | 同上，`N5.2 PASS` | `build/m25_verify/n5_2c_vbox_elf.png`、`n5_2c_vbox_so.png`、`regress_elf_fork_vbox.png`、`regress_elf_exec_vbox.png`、`n5_2_vbox_pthreadbig.png` |
+
+ISO 备份：`build/zh_OS-1.0-n5.2c-arena1g.iso`，MD5 `E8CC791186BE13885A66CD38B9E8E0E5`。
+
+N5.2c 当前限制：
+
+- 还是**固定 1GB arena**，不是任意地址的 VMA 链表；`mmap` 仍是堆区 bump allocator，`munmap` 不回收洞，只释放页；
+- 每个地址空间仍要 4KB 的 `pt_pages[]` 加 64KB 的 desire 位图；比 N5.2a 的 288KB 预占小，但 64 个 TCB 仍要算总账；
+- 单次 mmap 上限 960MB，地址空间最大 1GB；Chromium 某些保留区可能仍不够，N5.2d 再上 VMA/更大保留；
+- 信号、`execve`、多进程/沙箱仍未做，不能直接拿来跑 Chromium 的多进程模型。
+
+---
+
+### N5.2d 验收记录：16TB 高区 + VMA 链表 + 1/2GB PROT_NONE 保留（2026-11-22）
+
+N5.2c 的 1GB arena 能跑 pthread，但接不住 Chrome/V8 在 64 位下先 `mmap` 一大片 `PROT_NONE` 的习惯。N5.2d 把地址空间拆成两段：
+
+- 低 1GB 仍是原来的 ELF/brk/小 mmap arena，保留 2bit/页的 `desire` 位图，旧测试地址不变；
+- 新增 `VMM_HIGH_BASE=0x100000000000`（16TB）到 `0x120000000000`（18TB）的 2TB 高区，覆盖 PML4[32..35]；
+- `vmm_space_create()` 为每个地址空间预占 4 张 PDPT（16KB），PD/PTE 页都按 1GB/2MB 段惰性分配；不再为高区维护整段位图；
+- `vmm_space_t` 增加 `high_top` 和 `struct vmm_vma *vmas`。VMA 只记 `start/end/prot`，`PROT_NONE` 的 1TB 保留区只花一个节点，不花物理页；
+- `vmm_high_alloc()` 是高区 bump 分配；`vmm_high_map_fixed()` 支持在已有保留区里切子段；`vmm_high_unmap()`/`vmm_high_protect()` 同步 VMA 和已存在 PTE 的 W 位；
+- `vmm_page_fault()` 在高区走 `vmm_high_fault()`：查 VMA，第一次读/写时补一帧零页；`PROT_NONE` 的页访问会失败；
+- `vmm_space_clone()` 把高区页同样按 COW 共享给子进程，并深拷贝 VMA 链；`vmm_space_destroy()` 逐级归还 PTE/PD/PDPT 和用户页；
+- `syscall64.c` 的匿名 `mmap` 在单次长度超过 960MB、地址提示落在高区或低堆用尽时自动走高区；`MAP_FIXED` 高地址也支持；`syscall.c`/`task.c` 的用户指针与 futex 校验接受高区地址；
+- 新增 `user/mmapbig.c` 和 `elf mmapbig`：申请 1GB `PROT_NONE`，只对首尾各 4KB 做 `mprotect(RW)` 并读写，再申请/释放 2GB 保留区。`task.c` 给动态 glibc 程序的启动栈从 1 页扩到 64KB（`mmapbig` 这类程序在启动阶段就会压过 4KB 栈页）。
+
+验收：QEMU 与 VirtualBox 双环境都输出：
+
+```
+N5.2d mmap 1GB PROT_NONE -> 0x100000000000
+N5.2d mmap 2GB PROT_NONE -> 0x100040000000
+N5.2d PASS: high VA reservation + lazy PT + mprotect + munmap OK
+N5.2d PASS: 16TB high VA reservations + lazy PT + mprotect + munmap OK
+```
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | `N5.2d PASS`，1GB/2GB 高区保留、首尾页 mprotect、munmap | `build/m25_verify/n5_2d_qemu_mmapbig.png` |
+| VirtualBox（640×480，headless） | 同上，`N5.2d PASS` | `build/m25_verify/n5_2d_vbox_mmapbig.png` |
+
+ISO 备份：`build/zh_OS-1.0-n5.2d-high2t.iso`，MD5 `099E5E10F7B788EBEB4EB3732531E1E4`，21,979,136 字节。
+
+N5.2d 当前限制：
+
+- 高区仍是 **bump 分配**，`munmap` 不把空洞还给分配器；Chrome 的长期运行还需要 free-list/VMA 区间树；
+- `MAP_FIXED` 子段目前靠 VMA 表头覆盖实现，复杂重叠、拆分和文件映射页缓存还没做完整；
+- `mprotect(PROT_NONE)` 只清 W 位，读仍可穿透；guard page 靠“从未映射”保证，不是严格的 PROT_NONE 语义；
+- 文件映射仍是逐页预拷贝，GB 级 `.so`/资源包会吃光内存，N6 前要换成按需文件页；
+- 信号、`execve`、多进程/沙箱仍未做。
+
+### N5.3 验收记录：Linux `execve` + 动态 glibc `main`（2026-11-27）
+
+`execve` 是 Chromium 多进程模型（browser/renderer/gpu/zygote）的地基：子进程不能只靠
+内核造出来的映像，必须能自己 `clone/fork` 之后 exec 一个真实动态 ELF。
+
+- 新增 `LX_SYS_EXECVE=59`；`linux_execve()` 从用户态逐段复制 path/argv/envp，
+  `ramfs_read_file` 取主 ELF（`g_execve_buf`，上限 `LX_EXEC_MAX_BYTES`）。
+- `task_exec_current_linux()`：`vmm_space_create` 新空间、16 页（64KB）启动栈、
+  主 ELF `elf_load_into`、`PT_INTERP` 的 ld.so 装到 `VMM_USER_BASE + 0x300000`、
+  入口改成 `ld.so` 的 entry、`img->main_entry` 留给 `AT_ENTRY`；`build_execve_stack()`
+  铺 argc/argv/envp/17 组 auxv；切 CR3、清 `fs_base`、回收旧空间。
+- 验收程序 `user/execdyn.c` 是**正常动态 glibc 程序**：父进程在 `main()` 里 `fork`，
+  子进程 `execve("/bin/execdyn.elf", {"execdyn","child"}, NULL)`，子进程在 `main()` 里
+  看到 `argv[1]=="child"` 后 `_exit(7)`，父进程 `wait4` 收到 status 1792 → code 7，
+  父进程自身 `return 0`。
+
+双环境结果（`elf execdyn`）：
+
+```
+N5.3 parent: in glibc main, fork+execve /bin/execdyn.elf
+N5.3 child: in glibc main, argc=2 argv[0]=execdyn, exit 7
+N5.3 parent: waitpid=1 status=1792 code=7
+N5.3 PASS: Linux execve dynamic ELF + wait4 OK
+N5.3: parent clean exit 0 (child exit 7 handled by the program)
+```
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless） | 5 行全中，父进程干净退出 0 | `build/m25_verify/n5_3_qemu_execdyn.png` |
+| VirtualBox（640×480，headless） | 同上 | `build/m25_verify/n5_3_vbox_execdyn.png` |
+
+ISO 备份：`build/zh_OS-1.0-n5.3-execdyn.iso`，MD5 `CE5EF2BB7481CC43DDFE7C934B8C870B`，22,005,760 字节。
+
+同轮回归：QEMU 全量 `syscall64`…`elf pthreadbig` 全 PASS；VBox 全量同样全 PASS；
+另加 `elf fork`（COW 复制、两次 fork、子进程写自己副本不动父进程、收集 11/22）、
+`elf exec`、`elf mmapbig`（含 fork）全部 PASS。
+
+N5.3 两个决定性坑（后续改这段代码必须知道）：
+
+1. **栈布局方向**：字符串池要放在 `rsp` **之上**（页尾方向），`rsp` 贴近页首（`0x40`）。
+   曾经反过来把字符串放页首、`rsp` 放 `0xCC0`，`ld.so` 启动向下压栈把 `argv[1]`
+   踩成 0，表现为 `a1str=0x0`、程序不满足 `child` 分支而反复 exec 自己。
+2. **COW 之后必须重载 CR3**：`vmm_space_clone()` 把父进程 PTE 改成只读+COW，但 TLB
+   里还是陈旧的可写项。不重载 CR3 时父进程写栈不触发 COW，父子共享同一帧；子进程
+   fork 后一写栈就踩坏父进程的栈 canary，父进程返回时 glibc 报
+   `*** stack smashing detected ***`。修复是 `task_fork_current()` 末尾
+   `vmm_load_cr3(parent->cr3)`。QEMU 上几乎必现，VBox 概率性出现。
+
+N5.3 当前限制：
+
+- `rt_sigaction`/`rt_sigprocmask`/`tgkill` 仍是返回 0 的占位，真实信号投递没做；
+- `execve` 只支持 ramfs 里的路径，没有 `PATH` 搜索、没有 shebang、没有 `CLOEXEC` 语义；
+- 文件映射仍是逐页预拷贝，没有按需文件页/页缓存，Chrome 的 `.so` 和资源包会吃内存；
+- 网络与 TLS 还没开始（N5.4），Chromium 的 `chrome-headless-shell` 也还没起步（N6）。
+
+### N5.4a 验收记录：ring3 BSD socket + 真实 TCP（2026-11-27）
+
+Chromium 的网络栈（乃至整个沙箱 IPC）都建立在 fd 语义上，所以第一步不是 TLS，
+而是让 ring3 能像 Linux 程序一样拿到 socket fd。
+
+- 新增 `LX_SYS_SOCKET(41)`、`CONNECT(42)`、`SENDTO(44)`、`RECVFROM(45)`、`SHUTDOWN(48)`、
+  `GETSOCKNAME(51)`、`GETPEERNAME(52)`、`SETSOCKOPT(54)`、`GETSOCKOPT(55)`；
+  `BIND/LISTEN/ACCEPT/SOCKETPAIR` 返回 `EOPNOTSUPP`，`SENDMSG/RECVMSG` 返回 `ENOSYS`。
+- `fs/file.h` 的 `zfile_t` 增加 `kind`（`ZH_FD_FILE/DIR/SOCKET`）。`kernel/socket.c`
+  维护 8 个 socket 槽，`node` 存 `&g_socks[i]`；`read/write/close` 在
+  `kernel/syscall64.c` 里按 fd 类型分派：socket 走 TCP，其余走 ramfs。
+- 底层直接复用 `drivers/http.c` 的同步 TCP（`net_tcp_open` + `http_net_send/recv`），
+  所以这一版是**单链路客户端 TCP**，不是完整 BSD socket 栈。
+
+验收程序 `user/nettest.c`（动态 glibc）：
+
+```
+N5.4a nettest: socket(AF_INET, SOCK_STREAM)
+N5.4a nettest: socket -> 0
+N5.4a nettest: connect 10.0.2.2:8080
+N5.4a nettest: connect -> 0
+N5.4a nettest: send 53 bytes
+N5.4a nettest: first chunk: HTTP/1.0 200 OK
+N5.4a nettest: recv total=243 bytes
+N5.4a PASS: ring3 socket + TCP send/recv over e1000
+```
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（800×600，headless，e1000 + slirp） | `connect -> 0`，`recv 243`，PASS | `build/m25_verify/n5_4a_qemu_nettest.png` |
+| VirtualBox（640×480，headless，NAT） | `connect -> 0`，`recv 244`，PASS | `build/m25_verify/n5_4a_vbox_nettest.png` |
+
+QEMU 侧用 `-object filter-dump,id=f0,netdev=n0,file=/tmp/n5_4a.pcap` 抓了完整会话：
+SYN → SYN-ACK → ACK → 73 字节 GET → 205+78 字节 200 响应 → FIN/ACK，13 个包，
+TCP 校验和全部正确（`build/pcap_tcp.py` 可复算）。
+
+N5.4a 三个坑：
+
+1. **QEMU 的测试服务必须起在 WSL 内**。QEMU 在 WSL 里跑，slirp 把 10.0.2.2 转发到
+   *WSL 自己的* 127.0.0.1；服务起在 Windows 侧时 slirp 回 RST（`connect -> -1 (ECONNREFUSED)`）。
+   VBox NAT 由 Windows 进程转发，所以同一个 Windows 侧服务在 VBox 上能通。
+2. **`sys_write` 的 256 字节上限会吞掉 printf**：glibc stdio 一次 flush 4KB，
+   旧代码 `len > USER_MSG_MAX` 直接拒绝，用户程序的整段输出全丢。改成按 256 字节切片。
+3. **动态程序要有 64KB 启动栈**：`task_create_elf_dyn` 按程序名前缀判栈大小，
+   `nettest` 不在名单里只拿 1 页，`printf` 压栈立刻 #PF 到 `0x43ffefd0`。
+
+N5.4a 当前限制（N5.4b/N5.4c 要补的）：
+
+- 单链路：同时只能有一个已连接的 socket，第二个 `connect` 返回 `EBUSY`；
+- 只有客户端 TCP，没有 `bind/listen/accept`，没有 UDP（glibc 的 `getaddrinfo` 走不了）；
+- 没有 `epoll`/`poll`，Chromium 的事件循环无法运行；
+- `recv` 没有真正的阻塞/EAGAIN 唤醒机制，靠用户态重试；
+- 没有 `sendmsg/recvmsg`（iovec 形式）。
+
+ISO 备份：`build/zh_OS-1.0-n5.4a-socket.iso`，MD5 `9BB5586E9DB17643FCF6AB08808C5D7F`，22,030,336 字节。
+
+### N5.4b 验收记录：UDP + DNS，让 glibc 的 `getaddrinfo` 真正跑起来（2026-11-27）
+
+Chromium 只要写 `https://` 就绕不开域名解析，而 glibc 的 `getaddrinfo` 走的是
+`uname` → `nsswitch` → `resolv.conf` → UDP:53 这一整条链路，缺一环都只回 `EAI_AGAIN`。
+
+- 新增 `drivers/udp.c`：`net_udp_send`（自己查 ARP 拿下一跳、DF 置位、算 UDP 校验和、
+  IP ID 从 1 起）+ `net_udp_recv`（按本地端口匹配、带超时）。
+- `kernel/socket.c` 重写为 STREAM/DGRAM 双类型：`zh_sock_t` 增加 `type`、`local_port`、
+  `rx_len`、`rx_sport`（必须是 `uint16_t`，写成 `int` 会读出 0）、`rx_src`、1KB 接收缓存；
+  DGRAM 本地端口固定 `40000 + 槽号`；新增 `socket_bind/ready/send_dgram/recv_dgram`。
+- `kernel/syscall64.c` 补齐 `socket/bind/sendto/recvfrom/poll/select/uname/getuid/getgid`，
+  DGRAM 的 `recvfrom` 回填源地址、`alen_ptr = 16`。
+- `fs/initrd.c` 生成 `/etc/resolv.conf`（`nameserver 10.0.2.2` + 路由器地址备用）、
+  `/etc/hosts`、`/etc/nsswitch.conf`（`hosts: files dns`）。
+- 验收程序 `user/dnstest.c`（动态 glibc）两次 `getaddrinfo`：
+
+```
+N5.4b dnstest: glibc getaddrinfo over UDP
+N5.4b dnstest: resolving example.com ...
+N5.4b dnstest: A record 93.184.216.34
+N5.4b dnstest: resolving www.example.com ...
+N5.4b dnstest: A record 93.184.216.34
+N5.4b PASS: glibc getaddrinfo resolved 2 names over UDP
+N5.4b PASS: glibc getaddrinfo over ring3 UDP + DNS
+```
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（headless，e1000 + slirp，`-object filter-dump` 抓 pcap） | 两条 A 记录，PASS | `build/m25_verify/n5_4b_qemu_dnstest.png` |
+| VirtualBox（headless，NAT） | 两条 A 记录，PASS | `build/m25_verify/n5_4b_vbox_dnstest.png` |
+
+QEMU 的 `build/n5_4b.pcap` 里能看到 `10.0.2.15:40000 -> 127.0.0.1:53` 的查询
+（37 字节 / 41 字节两种 QNAME）和对应的响应，UDP 校验和正确。
+
+N5.4b 四个坑：
+
+1. **`SOCK_CLOEXEC` 会毁掉 `socket()`**：glibc 2.34+ 传的 `type` 是
+   `SOCK_DGRAM | SOCK_CLOEXEC(0x80000)`，只判 `type == 2` 会直接回 `EPROTONOSUPPORT`，
+   连一个 socket 都建不出来。改成只取低 4 位。
+2. **`uname(63)` 不能缺**：新版 glibc 的 `getaddrinfo` 先调 `uname` 判断平台，
+   没有这个 syscall 就是 `EAI_NONAME`，跟网络一点关系都没有。
+3. **`SYSCALL` 的 FMASK 清了 IF**：`FMASK = 0x44700` 清 IF/DF/TF/AC，进内核默认关中断，
+   `pit_get_ticks()` 不再前进，任何"等包/等超时"的忙等都变成死循环
+   （表现为 `poll` 打一行 `iter=1 ticks=...` 就永远停住）。在
+   `CONNECT/SENDTO/RECVFROM/POLL/SELECT` 和 socket 的 `READ/WRITE` 前后 `sti`/`cli` 解决。
+4. **DNS 服务的位置两个环境不一样**：QEMU 的 `10.0.2.2` 是 *WSL 的* 127.0.0.1，
+   服务必须以 root 起在 WSL 内（绑 53 要权限）；VBox 的 `10.0.2.2` 是 *Windows 宿主* 的
+   127.0.0.1，而宿主的 `0.0.0.0:53` 被 `SharedAccess`(ICS) 的 svchost 占着不响应 ——
+   但 `127.0.0.1:53` 是空的，把 `dns_server.py` 绑到 `127.0.0.1:53` 后 VBox 立刻通。
+   另外 VBox 测试脚本必须存成纯 ASCII：PS 5.1 按 ANSI 读 UTF-8 文件，中文注释会把后面的
+   变量赋值解析坏掉（报 `Start-Process -FilePath` 为空）。
+
+N5.4b 当前限制：
+
+- DGRAM 只缓存**一个**报文，没有队列；连续两个响应会丢一个；
+- `poll/select` 是自旋忙等，不睡眠也不让出 CPU，只满足"能等到"最低要求；
+- `sendmsg/recvmsg` 仍是 `ENOSYS`，没有 `epoll`，没有 `bind` 服务端多端口监听；
+- 没有 IPv6、没有 TCP 服务端、没有 `SO_REUSEADDR` 之类的选项语义。
+
+ISO 备份：`build/zh_OS-1.0-n5.4b-dns.iso`，MD5 `AD6E31DFAF2E9C38916071F39860218B`，22,054,912 字节。
+
+### N5.4c 验收记录：epoll + eventfd，给 Chromium 的 message loop 打地基（2026-11-27）
+
+Chromium 的网络与 UI 全是"一个 `epoll_wait` 常驻 + `eventfd` 互相唤醒"，
+所以这一步比 TLS 更卡脖子：网络栈通不通都能靠外部代理绕过，但没有 epoll，
+浏览器在 `MessageLoop::Run()` 第一次等待时就停住了。
+
+**TLS 的路线在这里改了**：Chromium 自带 BoringSSL，`https://` 的握手、证书校验
+全在浏览器自己的进程里完成，zh_OS 只需要把 socket 面做对。因此不再自研 TLS 1.3
+（那要手写 X25519、AES-GCM、证书链解析，成本极高且与目标无关），自研 TLS 降为可选项。
+
+实现：
+
+- `epoll_create1(291)`、`epoll_ctl(233)`、`epoll_wait(232)`、`epoll_pwait(281)`；
+- `eventfd2(290)`：读清计数、写累加计数，`poll` 只在 `count != 0` 时可读；
+- epoll fd / eventfd fd 用高位编号（`0x5e000000` / `0x5f000000`）与真实 fd 区分，
+  `close` 时回收槽，避免去抢 ramfs 的 fd 表；
+- 把"某个 fd 现在是不是可读/可写"抽成 `lx_fd_revents()`，`poll` / `select` / `epoll_wait`
+  三处共用同一套判定；
+- 等待从纯自旋改成 `sti; hlt`（`lx_idle_tick()`），一次睡到一个 tick：
+  `epoll_wait` 是常驻调用，不自旋才敢开浏览器。
+
+验收程序 `user/eventtest.c`（动态 glibc）：`epoll_create1` → `eventfd` → `write`
+→ `epoll_ctl(ADD)` → `epoll_wait` 拿到 `data=0x1234` → `read` 清零 → 无事件 300ms
+超时返回 0 → 再把一个 UDP socket 挂进同一个 epoll，等 DNS 回包的可读。
+
+```
+N5.4c eventtest: epoll_create1 + eventfd
+N5.4c eventtest: epoll fd = 1577058304
+N5.4c eventtest: eventfd = 1593835520
+N5.4c eventtest: epoll_wait -> 1 ready, data=0x1234
+N5.4c eventtest: eventfd read -> 1, counter cleared
+N5.4c eventtest: epoll_wait timeout -> 0
+N5.4c eventtest: epoll_wait socket ready, dns reply 45 bytes
+N5.4c eventtest: PASS epoll + eventfd (ready, timeout, socket wakeup)
+N5.4c PASS: epoll + eventfd for Chromium message loop
+```
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（headless，e1000 + slirp） | 全部检查点 PASS，DNS 回 45 字节 | `build/m25_verify/n5_4c_qemu_eventtest.png` |
+| VirtualBox（headless，NAT） | 全部检查点 PASS，DNS 回 61 字节 | `build/m25_verify/n5_4c_vbox_eventtest.png` |
+
+N5.4c 四个坑：
+
+1. **`struct epoll_event` 是 packed 的 12 字节**（4 字节 events + 8 字节 data），
+   按 16 字节写会把下一个元素的 `data` 冲掉，`epoll_wait` 的返回值看着对、`data` 全错。
+2. **`hlt` 必须和 `sti` 一起用**：`SYSCALL` 的 FMASK 清了 IF，单独 `hlt` 会等不到中断，
+   直接把机器挂到复位。`asm("sti; hlt")` 才是"允许被 IRQ0 叫醒地睡一觉"。
+3. **fd 编号不能借 fd 表**：epoll/eventfd 如果占 ramfs 的 fd 槽，会和 `open` 抢位置，
+   而且 `close` 语义会串。用高位基址 + 自己的静态表最省事。
+4. **毫秒要向上取整到 tick**：pit 是 100Hz（10ms/tick），`timeout=1ms` 若直接
+   `ticks + 0` 就永远不超时。所有等待都用 `(ms + 9) / 10 + 1`。
+
+N5.4c 当前限制：
+
+- 只有水平触发（LT），没有 `EPOLLET` / `EPOLLONESHOT` / `EPOLLEXCLUSIVE`；
+- `eventfd2` 忽略 `EFD_SEMAPHORE` / `EFD_NONBLOCK`，永远返回 8 字节；
+- 仍是单核、无真调度：`hlt` 只睡到下一个 tick，别的 runnable 线程最多晚 10ms；
+- 没有 `timerfd`、`signalfd`、`inotify`（Chromium 的部分计时器会用 timerfd，N6 再补）。
+
+ISO 备份：`build/zh_OS-1.0-n5.4c-epoll.iso`，MD5 `E87E4C4A4E15D05133049A1F6EBB9B63`，22,077,440 字节。
+
+---
+
+| 项目 | 估算 |
+|---|---|
+| Chromium 源码（不含历史） | 10-30 GB |
+| 完整构建目录 | 80-150 GB |
+| 构建内存 | 16 GB 以上更稳 |
+| Chromium 运行内存 | headless 数百 MB，多进程 1-2 GB |
+| 当前 zh_OS ISO | 约 18.5 MB |
+| 当前 QEMU 默认内存 | 256 MB，需要提升到 2-4 GB 做 Chromium 测试 |
+
+这也意味着开发机需要先留出磁盘和内存预算；WSL 当前 7.5 GB 内存可以构建小模块，但不适合完整 Chromium 构建。
+
+---
+
+## 7. 风险与处理
+
+- **ABI 风险**：glibc 的 TLS、IFUNC、`clone3`、`rseq`、`statx` 细节多，先用 musl 静态程序验证骨架，再上 glibc。
+- **图形风险**：Chromium 的 Ozone/Wayland 依赖共享内存、dmabuf、vsync；先 headless，后软件 Wayland。
+- **字体风险**：没有 CJK 字体，中文网页会缺字；N7 前必须接入 FreeType/HarfBuzz/ICU 和可授权字体。
+- **网络风险**：TLS 1.3、证书链、HTTP/2 是硬依赖；不要用现有窄套件 TLS 冒充。
+- **安全风险**：Chromium 多进程和沙箱需要进程隔离；headless 阶段可以 `--no-sandbox`，但不能把无沙箱状态当最终交付。
+- **性能风险**：QEMU TCG 下 Chromium 启动会很慢；用 KVM（若可用）或 VirtualBox 做反馈，真机作为最终验收。
+- **品牌风险**：可以移植 Chromium；Edge 名称、图标、微软账号、同步、Copilot 不能打包。
+
+---
+
+## 8. 版本与发布
+
+- 每个 Gate 通过后打一个独立版本/ISO 备份，旧版本一律保留，不删除历史 release。
+- 远程 Edge 的 `m52e` 系列 ISO 保留为历史分支，不再作为主线发布。
+- GitHub 只在你明确说“上传”时推送；不自动上传 Chromium 源码或大体积构建产物。
+- 每个功能仍按既有规则做 QEMU + VirtualBox 双环境测试后再交付；测试期间不抢前台焦点。
+
+---
+
+## 9. 当前不做的事
+
+- 不再继续调 RFB 帧率、远程键鼠、远程 Edge 窗口；
+- 不把“Edge 风格外壳 + 文本 HTML”包装成 Chromium；
+- 不在 N1-N4 通过前拉取完整 Chromium 源码；
+- 不承诺近期能日用，只按 Gate 交付可验证的阶段结果。
+
+---
+
+## 10. 一句话结论
+
+**原生 Chromium 路线从“Linux x86_64 系统调用门 + 任务/线程 + 动态 ELF + mmap”开始，不从 Chromium 源码开始。**
+第一个可交付物是 N1.1 的 `syscall` 指令自检；第一个能看到 Chromium 的节点是 N6 的 headless `--dump-dom`。

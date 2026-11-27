@@ -55,9 +55,8 @@ int cmd_mm(int argc, char **argv)
 
     /*
      * 先把任务子系统初始化好再开始量账。
-     * task_init() 第一次被调用时会一次性分配 TASK_MAX × 2MB = 8MB 的用户窗口池
-     * （2048 帧）， 那是"开机固定成本"，不是 exec 的泄漏。此前第一次跑 mm 时
-     * 恰好替别的命令把它触发出来了，于是差值里混进 2056 帧的假警报。
+     * task_init() 现在只清 64 个 TCB；2MB 用户窗口和 8KB 内核栈都改为按需分配。
+     * 这样 mm 的帧差值只反映 exec 自己的地址空间，不再混进固定窗口池的假警报。
      */
     if (task_init() != 0) {
         err("mm: task subsystem failed to init");

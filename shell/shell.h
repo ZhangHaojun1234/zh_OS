@@ -45,6 +45,11 @@ typedef struct {
 extern const shell_command_t shell_command_table[];
 extern const uint32_t shell_command_table_size;
 
+/* [ADD] M52.1：给 GUI Terminal 用的最小接口。line 会被就地切分，
+ * argv 指向 line 内部，调用方必须保证 line 在命令执行期间有效。 */
+int shell_parse_line(char *line, char **argv, int argv_max);
+const shell_command_t *shell_lookup_command(const char *name);
+
 /* 分段上色的彩色提示符：[user@zh_OS ~]$ 或 [user@zh_OS ~]# */
 void shell_print_prompt(void);
 

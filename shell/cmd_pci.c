@@ -6,6 +6,7 @@
 #include "../drivers/nvme.h"
 #include "../drivers/xhci.h"
 #include "../drivers/pci.h"
+#include "../kernel/paging.h"
 #include "shell.h"
 
 static void put_hex(uint32_t v, uint32_t digits, enum sh_level lv)
@@ -26,6 +27,15 @@ static void put_hex(uint32_t v, uint32_t digits, enum sh_level lv)
     sh_print(lv, b);
 }
 
+/* [ADD] M38：打印 64 位地址（高位:低位），用于 BAR 可能落在 4GB 以上的情况 */
+static void put_hex64(uint64_t v)
+{
+    put_hex((uint32_t)(v >> 32), 8u, SH_PLAIN);
+    sh_print(SH_PLAIN, ":");
+    put_hex((uint32_t)v, 8u, SH_PLAIN);
+}
+
+
 int cmd_pci(int argc, char **argv)
 {
     pci_dev_t list[24];
@@ -36,7 +46,14 @@ int cmd_pci(int argc, char **argv)
     n = pci_scan(list, 24u);
     sh_print(SH_OK, "pci: ");
     sh_print_u32(SH_OK, n);
-    sh_print(SH_OK, " device(s)");
+    sh_print(SH_OK, " device(s) via ");
+    if (pci_config_backend()) {
+        sh_print(SH_OK, "ECAM");
+        sh_print(SH_OK, " @ 0x");
+        put_hex((uint32_t)pci_ecam_base(), 8u, SH_OK);
+    } else {
+        sh_print(SH_WARN, "legacy 0xCF8/0xCFC");
+    }
     sh_newline();
 
     for (i = 0u; i < n; ++i) {
@@ -132,14 +149,17 @@ int cmd_nvme(int argc, char **argv)
 
     if (!nvme_ready()) {
         err("nvme: no usable NVMe namespace");
+        sh_print(SH_WARN, "  reason: ");
+        sh_print(SH_WARN, nvme_last_error());
+        sh_newline();
         sh_print(SH_PLAIN, "  BAR0 ");
-        put_hex(nvme_bar_low(), 8u, SH_PLAIN);
+        put_hex64(nvme_bar_addr());
         sh_newline();
         return 0;
     }
 
     sh_print(SH_OK, "nvme: BAR0 ");
-    put_hex(nvme_bar_low(), 8u, SH_OK);
+    put_hex64(nvme_bar_addr());
     sh_print(SH_OK, "  VS ");
     put_hex(nvme_version(), 8u, SH_OK);
     sh_newline();

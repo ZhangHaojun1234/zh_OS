@@ -23,6 +23,14 @@ static int      g_active = 0;
 static uint32_t g_phys = 0u;      /* 硬件给的线性地址 */
 static uint8_t *g_base = 0;       /* 映射后可写的指针 */
 static uint32_t g_w = 0u, g_h = 0u, g_pitch = 0u, g_bpp = 0u;
+
+/* [ADD] M52：桌面合成器的后台缓冲。只在 32bpp 且不超过 1920x1080 时启用；
+ * 8.3MB 放在 .bss，不进 ISO 镜像，也不会占 2MB 内核堆。 */
+#define FB_BACK_MAX_W 1920u
+#define FB_BACK_MAX_H 1080u
+static uint32_t g_back[FB_BACK_MAX_W * FB_BACK_MAX_H];
+static int g_back_on;
+static uint32_t get_pixel(uint32_t x, uint32_t y);
 static uint32_t g_cols = 0u, g_rows = 0u;
 static uint32_t g_cx = 0u, g_cy = 0u;
 static uint32_t g_fg = 0xC8C8C8u, g_bg = 0x000000u;
@@ -58,6 +66,35 @@ static uint8_t g_fg_idx = 7u, g_bg_idx = 0u;
  * 结果历史被顶到屏幕最上面、光标在屏幕最底下，中间留一大条空白。 */
 static uint32_t g_used_rows = 0u;
 
+/* [ADD] M35：滚回历史（想当鼠标滚轮用）。
+ * 屏幕只有 g_rows 行，help 一打就溢出了。这里把"滚出屏幕的每一行"存进一个环形缓冲，
+ * PgUp/PgDn 只是换一个起点重画，不改任何命令行为 —— 相当于终端里的 scrollback。
+ * 512 行 x 480 列 x 4 字节 ≈ 0.98MB，.bss 里静态占着，不进镜像。 */
+#define FB_HIST_ROWS 512u
+static struct fb_cell g_hist[FB_HIST_ROWS][FB_BUF_COLS];
+static uint32_t g_hist_head = 0u;    /* 下一个写入位置 */
+static uint32_t g_hist_count = 0u;   /* 已存的行数（<= FB_HIST_ROWS） */
+static uint32_t g_view_off = 0u;     /* 往回翻了多少行，0 = 跟随最新输出 */
+
+static void hist_push_row(const struct fb_cell *row)
+{
+    uint32_t x;
+    for (x = 0u; x < FB_BUF_COLS; ++x) {
+        g_hist[g_hist_head][x] = row[x];
+    }
+    g_hist_head = (g_hist_head + 1u) % FB_HIST_ROWS;
+    if (g_hist_count < FB_HIST_ROWS) {
+        ++g_hist_count;
+    }
+}
+
+/* idx 从最旧一行算起 */
+static const struct fb_cell *hist_row(uint32_t idx)
+{
+    uint32_t start = (g_hist_head + FB_HIST_ROWS - g_hist_count) % FB_HIST_ROWS;
+    return g_hist[(start + idx) % FB_HIST_ROWS];
+}
+
 /* VGA 16 色调色板 -> RGB888（和文本模式的观感尽量接近） */
 static const uint32_t g_palette[16] = {
     0x000000u, 0x0000AAu, 0x00AA00u, 0x00AAAAu,
@@ -89,6 +126,12 @@ static uint64_t rd_u64(const uint8_t *p)
 /* 把 (x,y) 这一个像素写成 fg 色 */
 static void put_pixel(uint32_t x, uint32_t y, uint32_t rgb)
 {
+    if (g_back_on) {
+        if (x < g_w && y < g_h) {
+            g_back[(uint64_t)y * g_w + x] = rgb & 0xFFFFFFu;
+        }
+        return;
+    }
     uint8_t *p = g_base + (uint64_t)y * g_pitch + (uint64_t)x * (g_bpp / 8u);
 
     if (g_bpp == 32u) {
@@ -140,11 +183,384 @@ static void fill_cell(uint32_t cx, uint32_t cy, uint32_t rgb)
 static void fill_all(uint32_t rgb)
 {
     uint32_t x, y;
+
+    if (g_bpp == 32u) {
+        /* [ADD] M34：整屏填充也走 32 位连续写。逐像素 put_pixel 在 2880x1800 上
+         * 是 518 万次函数调用，光清一次屏就能感觉到顿一下。 */
+        for (y = 0u; y < g_h; ++y) {
+            volatile uint32_t *row =
+                (volatile uint32_t *)(g_base + (uint64_t)y * g_pitch);
+            for (x = 0u; x < g_w; ++x) {
+                row[x] = rgb;
+            }
+        }
+        return;
+    }
     for (y = 0u; y < g_h; ++y) {
         for (x = 0u; x < g_w; ++x) {
             put_pixel(x, y, rgb);
         }
     }
+}
+
+/* ================== [ADD] M37：图形原语 + 软件鼠标指针 ================== */
+
+void fb_draw_pixel(uint32_t x, uint32_t y, uint32_t rgb)
+{
+    if (!g_active || x >= g_w || y >= g_h) {
+        return;
+    }
+    put_pixel(x, y, rgb);
+}
+
+int fb_back_begin(void)
+{
+    if (!g_active || g_bpp != 32u || g_w == 0u || g_h == 0u ||
+        g_w > FB_BACK_MAX_W || g_h > FB_BACK_MAX_H) {
+        g_back_on = 0;
+        return 0;
+    }
+    g_back_on = 1;
+    return 1;
+}
+
+void fb_back_end(void)
+{
+    g_back_on = 0;
+}
+
+void fb_back_present_all(void)
+{
+    uint32_t x, y;
+    if (g_back_on || !g_active || g_bpp != 32u) {
+        return;
+    }
+    for (y = 0u; y < g_h; ++y) {
+        volatile uint32_t *dst = (volatile uint32_t *)(g_base + (uint64_t)y * g_pitch);
+        const uint32_t *src = &g_back[(uint64_t)y * g_w];
+        for (x = 0u; x < g_w; ++x) {
+            dst[x] = src[x];
+        }
+    }
+}
+
+uint32_t fb_get_pixel(uint32_t x, uint32_t y)
+{
+    if (!g_active || x >= g_w || y >= g_h) {
+        return 0u;
+    }
+    return get_pixel(x, y);
+}
+
+void fb_fill_rect(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t rgb)
+{
+    int32_t x0, y0, x1, y1;
+
+    if (!g_active) {
+        return;
+    }
+    x0 = x < 0 ? 0 : x;
+    y0 = y < 0 ? 0 : y;
+    x1 = (int32_t)((uint32_t)x + w);
+    y1 = (int32_t)((uint32_t)y + h);
+    if (x1 > (int32_t)g_w) {
+        x1 = (int32_t)g_w;
+    }
+    if (y1 > (int32_t)g_h) {
+        y1 = (int32_t)g_h;
+    }
+    for (int32_t yy = y0; yy < y1; ++yy) {
+        for (int32_t xx = x0; xx < x1; ++xx) {
+            put_pixel((uint32_t)xx, (uint32_t)yy, rgb);
+        }
+    }
+}
+
+void fb_draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t rgb)
+{
+    int32_t dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int32_t dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    int32_t sx = x0 < x1 ? 1 : -1;
+    int32_t sy = y0 < y1 ? 1 : -1;
+    int32_t err = dx - dy;
+
+    if (!g_active) {
+        return;
+    }
+    for (;;) {
+        fb_draw_pixel((uint32_t)x0, (uint32_t)y0, rgb);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        if ((err * 2) > -dy) {
+            err -= dy;
+            x0 += sx;
+        }
+        if ((err * 2) < dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+void fb_draw_rect(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t rgb)
+{
+    if (!g_active || w == 0u || h == 0u) {
+        return;
+    }
+    fb_draw_line(x, y, (int32_t)((uint32_t)x + w - 1u), y, rgb);
+    fb_draw_line(x, (int32_t)((uint32_t)y + h - 1u),
+                 (int32_t)((uint32_t)x + w - 1u), (int32_t)((uint32_t)y + h - 1u), rgb);
+    fb_draw_line(x, y, x, (int32_t)((uint32_t)y + h - 1u), rgb);
+    fb_draw_line((int32_t)((uint32_t)x + w - 1u), y,
+                 (int32_t)((uint32_t)x + w - 1u), (int32_t)((uint32_t)y + h - 1u), rgb);
+}
+
+void fb_draw_circle(int32_t cx, int32_t cy, int32_t r, uint32_t rgb)
+{
+    int32_t x = r;
+    int32_t y = 0;
+    int32_t err = 1 - r;
+
+    if (!g_active || r <= 0) {
+        return;
+    }
+    while (x >= y) {
+        fb_draw_pixel((uint32_t)(cx + x), (uint32_t)(cy + y), rgb);
+        fb_draw_pixel((uint32_t)(cx + y), (uint32_t)(cy + x), rgb);
+        fb_draw_pixel((uint32_t)(cx - y), (uint32_t)(cy + x), rgb);
+        fb_draw_pixel((uint32_t)(cx - x), (uint32_t)(cy + y), rgb);
+        fb_draw_pixel((uint32_t)(cx - x), (uint32_t)(cy - y), rgb);
+        fb_draw_pixel((uint32_t)(cx - y), (uint32_t)(cy - x), rgb);
+        fb_draw_pixel((uint32_t)(cx + y), (uint32_t)(cy - x), rgb);
+        fb_draw_pixel((uint32_t)(cx + x), (uint32_t)(cy - y), rgb);
+        ++y;
+        if (err < 0) {
+            err += 2 * y + 1;
+        } else {
+            --x;
+            err += 2 * (y - x) + 1;
+        }
+    }
+}
+
+/* ---- 软件鼠标指针：十字准星 + 黑白双色，先存背景再画 ---- */
+
+#define PTR_MAX_R 24
+static uint32_t g_ptr_save[(PTR_MAX_R * 2 + 5) * (PTR_MAX_R * 2 + 5)];
+static int      g_ptr_enabled;
+static volatile int g_ptr_on;
+static volatile int g_ptr_busy;
+static int g_ptr_gui;   /* [ADD] M51 */
+static int32_t  g_ptr_x;
+static int32_t  g_ptr_y;
+static uint32_t g_ptr_n;
+static int32_t  g_ptr_x0;
+static int32_t  g_ptr_y0;
+
+static void ptr_erase(void);
+static void ptr_paint(void);
+static void draw_cell_from(uint32_t cx, uint32_t cy, const struct fb_cell *cell);
+
+static uint32_t get_pixel(uint32_t x, uint32_t y)
+{
+    if (g_back_on) {
+        if (x < g_w && y < g_h) {
+            return g_back[(uint64_t)y * g_w + x] & 0xFFFFFFu;
+        }
+        return 0u;
+    }
+    uint8_t *p = g_base + (uint64_t)y * g_pitch + (uint64_t)x * (g_bpp / 8u);
+
+    if (g_bpp == 32u) {
+        return *(volatile uint32_t *)p & 0xFFFFFFu;
+    }
+    if (g_bpp == 24u) {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+    }
+    if (g_bpp == 16u) {
+        uint16_t v = *(volatile uint16_t *)p;
+        uint32_t r = (uint32_t)((v >> 11) & 0x1Fu);
+        uint32_t g = (uint32_t)((v >> 5) & 0x3Fu);
+        uint32_t b = (uint32_t)(v & 0x1Fu);
+        r = (r << 3) | (r >> 2);
+        g = (g << 2) | (g >> 4);
+        b = (b << 3) | (b >> 2);
+        return (r << 16) | (g << 8) | b;
+    }
+    return 0u;
+}
+
+static int ptr_covers_cell(uint32_t cx, uint32_t cy)
+{
+    int32_t x0, y0, x1, y1;
+
+    if (!g_ptr_on) {
+        return 0;
+    }
+    x0 = (int32_t)(cx * cell_w());
+    y0 = (int32_t)(cy * cell_h());
+    x1 = (int32_t)(x0 + (int32_t)cell_w());
+    y1 = (int32_t)(y0 + (int32_t)cell_h());
+    return !(x1 <= g_ptr_x0 || x0 >= g_ptr_x0 + (int32_t)g_ptr_n ||
+             y1 <= g_ptr_y0 || y0 >= g_ptr_y0 + (int32_t)g_ptr_n);
+}
+
+static void ptr_erase(void)
+{
+    uint32_t cw, ch, cx, cy, cx0, cx1, cy0, cy1;
+
+    if (!g_ptr_on || g_ptr_busy) {
+        return;
+    }
+    g_ptr_busy = 1;
+    for (uint32_t j = 0u; j < g_ptr_n; ++j) {
+        for (uint32_t i = 0u; i < g_ptr_n; ++i) {
+            put_pixel((uint32_t)(g_ptr_x0 + (int32_t)i),
+                      (uint32_t)(g_ptr_y0 + (int32_t)j),
+                      g_ptr_save[j * g_ptr_n + i]);
+        }
+    }
+    g_ptr_on = 0;
+    /* [ADD] M37：改完像素再把指针压到的字符格按缓冲重画一遍。
+     * 只靠"存背景再还原"是不够的：一旦存背景的那一刻屏幕内容和字符缓冲不一致
+     * （开机日志、刚滚过屏、刚换过字体倍率），还原就会把旧内容留在屏上，
+     * 变成洗不掉的字形残影（就是左上角那对 `[i`）。 */
+    if (!g_ptr_gui && g_ptr_n > 0u && g_rows > 0u && g_cols > 0u) {
+        cw = cell_w();
+        ch = cell_h();
+        cx0 = (uint32_t)g_ptr_x0 / cw;
+        cy0 = (uint32_t)g_ptr_y0 / ch;
+        cx1 = ((uint32_t)g_ptr_x0 + g_ptr_n) / cw;
+        cy1 = ((uint32_t)g_ptr_y0 + g_ptr_n) / ch;
+        if (cx1 >= g_cols) {
+            cx1 = g_cols - 1u;
+        }
+        if (cy1 >= g_rows) {
+            cy1 = g_rows - 1u;
+        }
+        for (cy = cy0; cy <= cy1 && cy < FB_BUF_ROWS; ++cy) {
+            for (cx = cx0; cx <= cx1 && cx < FB_BUF_COLS; ++cx) {
+                draw_cell_from(cx, cy, &g_buf[cy][cx]);
+            }
+        }
+    }
+    g_ptr_busy = 0;
+}
+
+static void ptr_paint(void)
+{
+    uint32_t r, n;
+    int32_t x, y;
+    int32_t x0, y0;
+
+    if (!g_active || !g_ptr_enabled || g_ptr_busy) {
+        return;
+    }
+    if (g_ptr_on) {
+        return;                        /* 已经画在屏上了：别再存一次背景，否则存的是自己 */
+    }
+    r = 6u * g_scale;
+    if (r == 0u) {
+        r = 1u;
+    }
+    if (r > PTR_MAX_R) {
+        r = PTR_MAX_R;
+    }
+    x = g_ptr_x;
+    y = g_ptr_y;
+    if (x < (int32_t)r + 1) {
+        x = (int32_t)r + 1;
+    }
+    if (y < (int32_t)r + 1) {
+        y = (int32_t)r + 1;
+    }
+    if (x > (int32_t)g_w - (int32_t)r - 2) {
+        x = (int32_t)g_w - (int32_t)r - 2;
+    }
+    if (y > (int32_t)g_h - (int32_t)r - 2) {
+        y = (int32_t)g_h - (int32_t)r - 2;
+    }
+    if (x < 0 || y < 0) {
+        return;                        /* 屏幕太小，画不下 */
+    }
+
+    n = 2u * r + 3u;
+    g_ptr_n = n;
+    g_ptr_x0 = x - (int32_t)r - 1;
+    g_ptr_y0 = y - (int32_t)r - 1;
+
+    g_ptr_busy = 1;
+    for (uint32_t j = 0u; j < n; ++j) {
+        for (uint32_t i = 0u; i < n; ++i) {
+            g_ptr_save[j * n + i] =
+                get_pixel((uint32_t)(g_ptr_x0 + (int32_t)i),
+                          (uint32_t)(g_ptr_y0 + (int32_t)j));
+        }
+    }
+
+    /* 黑色描边十字，再压一条白色细十字，任何底色上都看得见 */
+    for (int32_t i = -(int32_t)r; i <= (int32_t)r; ++i) {
+        put_pixel((uint32_t)(x + i), (uint32_t)(y - 1), 0x000000u);
+        put_pixel((uint32_t)(x + i), (uint32_t)(y + 1), 0x000000u);
+        put_pixel((uint32_t)(x + i), (uint32_t)y, 0xFFFFFFu);
+        put_pixel((uint32_t)(x - 1), (uint32_t)(y + i), 0x000000u);
+        put_pixel((uint32_t)(x + 1), (uint32_t)(y + i), 0x000000u);
+        put_pixel((uint32_t)x, (uint32_t)(y + i), 0xFFFFFFu);
+    }
+    for (int32_t dy = -1; dy <= 1; ++dy) {
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            put_pixel((uint32_t)(x + dx), (uint32_t)(y + dy), 0xFFFFFFu);
+        }
+    }
+    g_ptr_on = 1;
+    g_ptr_busy = 0;
+}
+
+void fb_pointer_set_gui(int on)
+{
+    g_ptr_gui = on ? 1 : 0;
+}
+
+void fb_pointer_move_to(int32_t x, int32_t y)
+{
+    if (!g_active) {
+        return;
+    }
+    ptr_erase();
+    g_ptr_x = x;
+    g_ptr_y = y;
+    ptr_paint();
+}
+
+void fb_pointer_set_enabled(int on)
+{
+    if (!g_active) {
+        return;
+    }
+    if (on) {
+        g_ptr_enabled = 1;
+        ptr_paint();
+    } else {
+        ptr_erase();
+        g_ptr_enabled = 0;
+    }
+}
+
+int fb_pointer_enabled(void)
+{
+    return g_ptr_enabled;
+}
+
+int fb_pointer_pos(int32_t *x, int32_t *y)
+{
+    if (x != 0) {
+        *x = g_ptr_x;
+    }
+    if (y != 0) {
+        *y = g_ptr_y;
+    }
+    return g_ptr_on;
 }
 
 /* [ADD] M26：字符缓冲的四个基本动作 */
@@ -173,22 +589,29 @@ static void buf_put(uint32_t cx, uint32_t cy, char ch)
     g_buf[cy][cx].bg = g_bg_idx;
 }
 
-/* 按缓冲内容重画一个格子（这是唯一真正落像素的地方） */
-static void draw_cell(uint32_t cx, uint32_t cy)
+/* 按给定格子内容重画一个格子（这是唯一真正落像素的地方）。
+ * cell 可以来自实时缓冲 g_buf，也可以来自历史环形缓冲 —— 翻页重画共用这一条路径。 */
+static void draw_cell_from(uint32_t cx, uint32_t cy, const struct fb_cell *cell)
 {
-    const struct fb_cell *cell;
     uint32_t fg, bg, x, y;
     uint8_t bits;
+    int ptr_hit;
 
     if (cx >= FB_BUF_COLS || cy >= FB_BUF_ROWS) {
         return;
     }
-    cell = &g_buf[cy][cx];
+    ptr_hit = ptr_covers_cell(cx, cy);
+    if (ptr_hit) {
+        ptr_erase();                   /* [ADD] M37：画字前把指针背景还回去 */
+    }
     fg = g_palette[cell->fg > 15u ? 15u : cell->fg];
     bg = g_palette[cell->bg > 15u ? 15u : cell->bg];
 
     if (cell->ch < FONT_FIRST || cell->ch > FONT_LAST) {
         fill_cell(cx, cy, bg);
+        if (ptr_hit) {
+            ptr_paint();
+        }
         return;
     }
     /* [ADD] M34：32bpp 快路径 ， 每行只算一次行指针，行内连续写；
@@ -218,6 +641,9 @@ static void draw_cell(uint32_t cx, uint32_t cy)
                 }
             }
         }
+        if (ptr_hit) {
+            ptr_paint();
+        }
         return;
     }
     for (y = 0u; y < FONT_H; ++y) {
@@ -230,21 +656,56 @@ static void draw_cell(uint32_t cx, uint32_t cy)
                       (bits & (0x80u >> x)) ? fg : bg);
         }
     }
+    if (ptr_hit) {
+        ptr_paint();
+    }
+}
+
+static void draw_cell(uint32_t cx, uint32_t cy)
+{
+    if (cx >= FB_BUF_COLS || cy >= FB_BUF_ROWS) {
+        return;
+    }
+    draw_cell_from(cx, cy, &g_buf[cy][cx]);
 }
 
 /* 整屏按缓冲重画（换模式后靠这个把内容接回来） */
 void fb_redraw(void)
 {
-    uint32_t x, y;
+    fb_cursor_hide();
+    ptr_erase();        /* [ADD] M37 */   /* [ADD] M36：重画/滚屏前先把软件光标还原，免得留下色块 */
+    uint32_t x, y, idx;
 
     if (!g_active) {
         return;
     }
+    if (g_view_off == 0u) {
+        for (y = 0u; y < g_rows; ++y) {
+            for (x = 0u; x < g_cols; ++x) {
+                draw_cell(x, y);
+            }
+        }
+        return;
+    }
+    /* 翻回历史时：屏幕第 0 行对应"总行数 - 往回翻的行数"。
+     * 总行数 = 历史行数 + 当前实时屏的行数。 */
     for (y = 0u; y < g_rows; ++y) {
-        for (x = 0u; x < g_cols; ++x) {
-            draw_cell(x, y);
+        idx = g_hist_count - g_view_off + y;
+        if (idx < g_hist_count) {
+            const struct fb_cell *row = hist_row(idx);
+            for (x = 0u; x < g_cols; ++x) {
+                draw_cell_from(x, y, &row[x]);
+            }
+        } else {
+            uint32_t live = idx - g_hist_count;
+            if (live < g_rows) {
+                for (x = 0u; x < g_cols; ++x) {
+                    draw_cell(x, y);
+                }
+            }
         }
     }
+    ptr_paint();        /* [ADD] M37 */
 }
 
 /* 解析 Multiboot2 标签链 */
@@ -297,15 +758,26 @@ int fb_init(uint32_t mb2_info)
         g_active = 0;
         return 0;
     }
-    /* 帧缓冲常在 0xFD000000（PCI 空洞里，超过恒等映射的 1GB），必须显式映射 */
-    if (!paging_map_2mb_range_type((uint64_t)g_phys, (uint64_t)g_pitch * g_h, 1)) {
+    /* 帧缓冲常在 0xFD000000（PCI 空洞里，超过恒等映射的 1GB），必须显式映射。
+     *
+     * 启动一律走普通映射（不动 PAT、不动 MTRR）：真机上"改内存类型"是唯一能把
+     * 整台机器搞黑屏的动作，不能放在还没打印任何信息的引导早期做。
+     * 想加速，进系统后用 wc on 显式打开 —— 万一黑屏，重启就回到安全状态。 */
+    if (!paging_map_2mb_range_type((uint64_t)g_phys, (uint64_t)g_pitch * g_h, 0)) {
         g_active = 0;
         return 0;
     }
     g_base = (uint8_t *)(uintptr_t)g_phys;
-    /* [ADD] M34：页表的 PAT 只在一半 ， MTRR 里若有 UC 项压着，WC 就失效。
-     * 这里再拿一条 MTRR 把整段显式标成 WC，真机宽度 2880 时差别是几十倍。 */
-    g_wc_bytes = mtrr_wc_range((uint64_t)g_phys, (uint64_t)g_pitch * g_h);
+    g_wc_bytes = 0ull;
+    /* [ADD] M34：高分屏自动放大字体。8x16 字模在 2560/2880 宽的屏上只有屏宽的
+     * 1/300，实机根本看不清，所以按宽度直接给一个默认倍率，用户仍可用 fontscale 改。 */
+    if (g_w >= 2400u) {
+        g_scale = 3u;
+    } else if (g_w >= 1500u) {
+        g_scale = 2u;
+    } else {
+        g_scale = 1u;
+    }
     g_cols = g_w / cell_w();
     g_rows = g_h / cell_h();
     if (g_cols == 0u || g_rows == 0u) {
@@ -314,6 +786,12 @@ int fb_init(uint32_t mb2_info)
     }
     g_cx = 0u;
     g_cy = 0u;
+    /* [ADD] M37：指针默认位置放屏幕正中。以前这里是 0，ptr_paint() 会把准星夹到
+     * 左上角 (r+1, r+1) 上，正好压在第 0 行的文字上：存下来的"背景"是开机日志，
+     * 之后滚屏/重画时又把它写回去，屏幕左上角就留下两个洗不掉的字形。 */
+    g_ptr_x = (int32_t)(g_w / 2u);
+    g_ptr_y = (int32_t)(g_h / 2u);
+    g_ptr_on = 0;
     g_active = 1;
     g_fg_idx = 7u;
     g_bg_idx = 0u;
@@ -339,26 +817,30 @@ void fb_clear(enum vga_color fg, enum vga_color bg)
     g_cx = 0u;
     g_cy = 0u;
     g_used_rows = 0u;
+    g_hist_head = 0u;
+    g_hist_count = 0u;
+    g_view_off = 0u;
     buf_clear();
     fill_all(g_bg);
 }
 
 void fb_scroll(void)
 {
-    uint8_t *dst = g_base;
-    uint8_t *src = g_base + (uint64_t)cell_h() * g_pitch;
-    uint64_t bytes = (uint64_t)g_pitch * (g_h - cell_h());
+    fb_cursor_hide();   /* [ADD] M36：重画/滚屏前先把软件光标还原，免得留下色块 */
     uint32_t x, y;
-    uint64_t i;
 
-    for (i = 0u; i + 8u <= bytes; i += 8u) {
-        /* [ADD] M34：8 字节一次拷贝 ， 大分辨率下一屏 20MB，按字节搬太慢 */
-        *(uint64_t *)(void *)(dst + i) = *(uint64_t *)(void *)(src + i);
-    }
-    for (; i < bytes; ++i) {
-        dst[i] = src[i];
-    }
-    /* [ADD] M26：缓冲也要跟着上滚一行，否则重绘时会错一行 */
+    /* [ADD] M35：先把"要滚出去的那一行"存进历史环形缓冲，再上滚屏幕。 */
+    hist_push_row(g_buf[0]);
+
+    /* [ADD] M34：滚屏不再"读显存 -> 搬 -> 写显存"。
+     *
+     * 原来每换一行都要把整屏（2880x1800x32 约 20MB）从显存读出来再写回去，
+     * 而显存的读在任何内存类型下都不走缓存（WC 只合并写，不加速读），
+     * UC 下更是一次 8 字节一笔总线事务，20MB 读 + 20MB 写，于是 help 一行一行蹦。
+     *
+     * 屏幕上显示的内容我们手里本来就有一份（g_buf 字符缓冲），所以直接把它上滚一行、
+     * 再按缓冲整屏重画：变成纯写、零显存读，流量直接砍掉一半以上，
+     * 而且不管 WC 有没有装上都快。 */
     for (y = 0u; y + 1u < g_rows; ++y) {
         for (x = 0u; x < g_cols; ++x) {
             g_buf[y][x] = g_buf[y + 1u][x];
@@ -368,14 +850,21 @@ void fb_scroll(void)
         g_buf[g_rows - 1u][x].ch = ' ';
         g_buf[g_rows - 1u][x].fg = g_fg_idx;
         g_buf[g_rows - 1u][x].bg = g_bg_idx;
-        fill_cell(x, g_rows - 1u, g_bg);
     }
+    fb_redraw();
     g_cy = g_rows - 1u;
     g_used_rows = g_rows;
 }
 
 void fb_putchar(char c, enum vga_color fg, enum vga_color bg)
 {
+    fb_cursor_hide();   /* [ADD] M36：写字符前先把软件光标还原 */
+
+    /* 正在往回翻历史时又来了新输出：回到最新（不然用户以为命令没反应） */
+    if (g_view_off != 0u) {
+        g_view_off = 0u;
+        fb_redraw();
+    }
     g_fg = color_of(fg);
     g_bg = color_of(bg);
     g_fg_idx = (uint8_t)fg;
@@ -413,6 +902,77 @@ void fb_putchar(char c, enum vga_color fg, enum vga_color bg)
     if (g_cy < g_rows && g_cy + 1u > g_used_rows) {
         g_used_rows = g_cy + 1u;
     }
+    fb_cursor_show();   /* [ADD] M36 */
+}
+
+/* [ADD] M36：行内编辑用。只移动字符光标，不擦任何格子（'\b' 会擦，不能拿来当移动用）。
+ * 只在当前行内左右移动；dx 为负往左、为正往右，越界就夹住。 */
+void fb_move_cursor(int32_t dx)
+{
+    int32_t x;
+
+    if (!g_active) {
+        return;
+    }
+    fb_cursor_hide();   /* [CHG] 移动前先擦掉旧光标，不然会留下一条旧下划线 */
+    x = (int32_t)g_cx + dx;
+    if (x < 0) {
+        x = 0;
+    }
+    if (x >= (int32_t)g_cols) {
+        x = (int32_t)g_cols - 1;
+    }
+    g_cx = (uint32_t)x;
+}
+
+/* [ADD] M36：软件光标。帧缓冲没有硬件文字光标，行内编辑时看不见插入点，
+ * 这里把"光标所在的那一格"用前后景对调的方式画成一个实心块，移动前先还原。 */
+static int g_cur_drawn;
+static uint32_t g_cur_cx;
+static uint32_t g_cur_cy;
+
+void fb_cursor_hide(void)
+{
+    if (!g_active || !g_cur_drawn) {
+        return;
+    }
+    g_cur_drawn = 0;
+    if (g_cur_cx < FB_BUF_COLS && g_cur_cy < FB_BUF_ROWS) {
+        draw_cell_from(g_cur_cx, g_cur_cy, &g_buf[g_cur_cy][g_cur_cx]);
+    }
+}
+
+void fb_cursor_show(void)
+{
+    struct fb_cell cell;
+    uint32_t bar_h;
+    uint32_t x0;
+    uint32_t y0;
+    uint8_t color;
+
+    if (!g_active || g_cx >= FB_BUF_COLS || g_cy >= FB_BUF_ROWS) {
+        return;
+    }
+    fb_cursor_hide();
+    cell = g_buf[g_cy][g_cx];
+    /* [CHG] 光标改成"格子底部一条下划线"，不再整格反色。
+     * 整格反色会把光标所在的那个字符整个盖住，图形模式（尤其真机 2880x1800
+     * fontscale 3）下按 <- -> 或 Del 时看不出光标在哪、也看不出字符动没动，
+     * 很容易被当成"键没反应"。 */
+    bar_h = 2u * (g_scale != 0u ? (uint32_t)g_scale : 1u);
+    if (bar_h > cell_h()) {
+        bar_h = cell_h();
+    }
+    color = cell.fg;
+    if (color == cell.bg) {
+        color = (uint8_t)VGA_LIGHT_GREY;
+    }
+    x0 = g_cx * cell_w();
+    y0 = (g_cy + 1u) * cell_h();
+    fill_rect(x0, y0 - bar_h, cell_w(), bar_h, g_palette[color > 15u ? 15u : color]);
+    g_cur_cx = g_cx;
+    g_cur_cy = g_cy;
+    g_cur_drawn = 1;
 }
 
 /* Shell 命令 videomode：把当前几何报出来（也是"调分辨率生效了没有"的判据） */
@@ -450,6 +1010,17 @@ int cmd_videomode(int argc, char **argv)
     vga_print("\ntext grid ", VGA_LIGHT_CYAN, VGA_BLACK); put_u32(fb_cols());
     vga_putchar('x', VGA_LIGHT_CYAN, VGA_BLACK);          put_u32(fb_rows());
     vga_print(" cells (8x16 font)\n", VGA_LIGHT_CYAN, VGA_BLACK);
+    /* [ADD] M34：一行就能看出这块帧缓冲是不是走 write-combining。
+     * 0 说明固件那条 UC 的 MTRR 压着，滚屏就会很慢。 */
+    vga_print("mem ", VGA_LIGHT_CYAN, VGA_BLACK);
+    put_u32((uint32_t)(g_wc_bytes >> 10));
+    vga_print(" of ", VGA_LIGHT_CYAN, VGA_BLACK);
+    put_u32((uint32_t)(((uint64_t)g_pitch * g_h) >> 10));
+    vga_print(" KB write-combining", VGA_LIGHT_CYAN, VGA_BLACK);
+    if (g_wc_bytes == 0ull) {
+        vga_print("  (uncached -> scrolling will be slow)", VGA_LIGHT_RED, VGA_BLACK);
+    }
+    vga_putchar('\n', VGA_LIGHT_CYAN, VGA_BLACK);
     return 0;
 }
 
@@ -670,6 +1241,7 @@ int fb_set_scale(uint32_t s)
     g_cx = 0u;
     g_cy = 0u;
     g_used_rows = 0u;
+    g_view_off = 0u;
     buf_clear();
     fill_all(g_bg);
     return 1;
@@ -783,4 +1355,92 @@ int cmd_memtype(int argc, char **argv)
                   VGA_YELLOW, VGA_BLACK);
     }
     return 0;
+}
+
+/* [ADD] M34：`wc on|off` —— 把"改内存类型"从引导早期挪到用户显式触发。
+ *
+ * 真机上连续两次因为这段黑屏：PAT 改成 WC、MTRR 再罩一层，任何一步踩到
+ * 固件/显卡的其它 MMIO 区域都会让显示管线直接不扫屏，而那时内核连一行日志
+ * 都没打出来，根本没法定位。所以默认永远不开，用户进来之后自己开：
+ * 万一黑了，断电重来就回到安全状态，不用重烧 U 盘。
+ */
+int cmd_wc(int argc, char **argv)
+{
+    uint64_t bytes;
+
+    if (!fb_active()) {
+        vga_print("wc: no framebuffer (text mode)\n", VGA_LIGHT_RED, VGA_BLACK);
+        return 0;
+    }
+    bytes = (uint64_t)g_pitch * (uint64_t)g_h;
+    if (argc < 2) {
+        vga_print("usage: wc on | wc off    (write-combining for the framebuffer)\n",
+                  VGA_LIGHT_CYAN, VGA_BLACK);
+        cmd_videomode(0, 0);
+        return 0;
+    }
+    if (argv[1][0] == 'o' && argv[1][1] == 'n' && argv[1][2] == 0) {
+        (void)paging_map_2mb_range_type((uint64_t)g_phys, bytes, 1);
+        g_wc_bytes = mtrr_wc_range((uint64_t)g_phys, bytes);
+        vga_print("wc on: PAT entry 4 = WC, page PAT bit set\n",
+                  VGA_LIGHT_GREEN, VGA_BLACK);
+        if (g_wc_bytes == 0ull) {
+            vga_print("  note: a firmware MTRR already covers this range; "
+                      "left untouched,\n  so the effective type may still be UC. "
+                      "Run bench to see.\n", VGA_YELLOW, VGA_BLACK);
+        }
+        cmd_videomode(0, 0);
+        return 0;
+    }
+    if (argv[1][0] == 'o' && argv[1][1] == 'f' && argv[1][2] == 'f' &&
+        argv[1][3] == 0) {
+        (void)paging_map_2mb_range_type((uint64_t)g_phys, bytes, 0);
+        g_wc_bytes = 0ull;
+        vga_print("wc off: framebuffer is back to the default memory type\n",
+                  VGA_LIGHT_GREEN, VGA_BLACK);
+        return 0;
+    }
+    vga_print("usage: wc on | wc off\n", VGA_LIGHT_RED, VGA_BLACK);
+    return 0;
+}
+
+/* [ADD] M35：往回 / 往前翻 rows 行（PgUp / PgDn）。返回新的偏移。 */
+int32_t fb_view_scroll(int32_t rows)
+{
+    int32_t want;
+
+    if (!g_active) {
+        return 0;
+    }
+    want = (int32_t)g_view_off + rows;
+    if (want < 0) {
+        want = 0;
+    }
+    if ((uint32_t)want > g_hist_count) {
+        want = (int32_t)g_hist_count;
+    }
+    if ((uint32_t)want != g_view_off) {
+        g_view_off = (uint32_t)want;
+        fb_redraw();
+    }
+    return want;
+}
+
+void fb_view_live(void)
+{
+    fb_cursor_hide();   /* [ADD] M36：重画/滚屏前先把软件光标还原，免得留下色块 */
+    if (g_active && g_view_off != 0u) {
+        g_view_off = 0u;
+        fb_redraw();
+    }
+}
+
+uint32_t fb_view_offset(void)
+{
+    return g_view_off;
+}
+
+uint32_t fb_history_lines(void)
+{
+    return g_hist_count;
 }

@@ -41,6 +41,7 @@ int ata_read_sector(uint32_t lba, uint8_t *buf);
 
 /* LBA28 写一个扇区（512 字节）到 buf；失败返回负错误码（只读介质返回 ATA_EROFS）。 */
 int ata_write_sector(uint32_t lba, const uint8_t *buf);
+int ata_write_run(uint32_t lba, const uint8_t *buf, uint32_t nsec);   /* [ADD] M49 */
 
 /* 读取 ata_init 缓存的"磁盘是否存在"标记：1=有磁盘，0=无。 */
 int ata_disk_present(void);

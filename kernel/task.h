@@ -30,7 +30,7 @@ struct regs;   /* 中断帧，定义在 kernel/isr.h */
  * M5 换成 4KB 页表加独立 CR3 之后，第二条才会补上。
  */
 
-#define TASK_MAX            4
+#define TASK_MAX            64
 #define TASK_KSTACK_BYTES   8192ull      /* 每任务内核栈：8192 字节，16 字节对齐 */
 #define TASK_QUANTUM_TICKS  2ull         /* 时间片：100Hz 下 2 tick = 20ms */
 #define TASK_USER_WINDOW    0x200000ull  /* 每任务 2MB 用户窗口（= 一个 2MB 大页） */
@@ -56,6 +56,7 @@ enum task_state {
     TASK_DEAD    = 3,   /* 已退出或因异常被杀 */
     TASK_WAIT    = 4,   /* [M7] 阻塞在 wait()：等子进程退出，调度器先跳过它 */
     TASK_STOP    = 5,   /* [ADD] M18：被 SIGSTOP 停住；pick_next 跳过，直到 SIGCONT */
+    TASK_FUTEX   = 6,   /* [ADD] N2.2：阻塞在 futex(FUTEX_WAIT)，等同一个字上的 wake */
 };
 
 typedef struct {
@@ -87,12 +88,31 @@ typedef struct {
     uint64_t stack_pa;          /* 用户栈页的物理地址 */
     uint32_t space_ready;       /* 地址空间已经建好（重复 taskrun 时复用，不泄漏帧） */
 
+    /* [ADD] N1.2：syscall 指令入口的用户现场，切换任务时随 TCB 保存/恢复 */
+    uint64_t syscall_rsp;
+    uint64_t syscall_rip;
+    uint64_t syscall_rflags;
+
+    /* [ADD] N2.1：clone 出来的线程。tgid 是线程组首进程的 pid；线程共享父进程的
+     * 地址空间（space_ready=0，cr3 指向父进程那套页表），退出时不能销毁它。 */
+    uint32_t tgid;
+    uint32_t is_thread;
+    uint64_t fs_base;           /* [N2.3] 每线程 TLS 的 FS 基址 */
+    uint64_t clear_child_tid;   /* [N2.2] CLONE_CHILD_CLEARTID 的用户地址 */
+    uint64_t futex_addr;        /* [N2.2] 正在等哪个用户地址 */
+    uint32_t futex_waiting;     /* [N2.2] 1 = 阻塞在 futex */
+
     /* [M7] fork / wait */
     uint32_t parent_pid;        /* fork 出来的子进程记父进程；0xFFFFFFFF = 无父进程 */
     uint32_t has_wait_code;     /* 已经退出、退出码还没被父进程 wait 取走（僵尸位） */
+    uint64_t linux_wait_status; /* [N5.3] Linux wait4 的 status 用户地址；0 = 老 wait 语义 */
+    uint32_t linux_wait_pid;    /* [N5.3] wait4 指定 pid；0 = 任意 */
+    uint32_t linux_wait_active; /* [N5.3] 父进程正阻塞在 Linux wait4 */
 
-    /* [M9] 每进程文件描述符表 */
-    zfile_t  fds[ZH_MAX_FDS];   /* fd 下标 -> (ramfs 节点, 读偏移)；fork 时拷贝一份 */
+    /* [M9] 每进程文件描述符表。N2.4 起 TCB 里存的是一块 per-task 后备区，
+     * fds 指针在 CLONE_FILES 时直接指向父线程的表，做到真正共享。 */
+    zfile_t  fd_storage[ZH_MAX_FDS];
+    zfile_t *fds;
 
     /* [ADD] M17：信号 */
     uint32_t sig_pending;       /* 待处理信号位图（bit n = 信号 n） */
@@ -100,8 +120,10 @@ typedef struct {
     uint32_t sig_mask;          /* 屏蔽字：这些位上的信号先不送（M17 只做保存/恢复） */
     uint32_t foreground;        /* 1 = 它是前台进程（Ctrl-C 的接收者） */
 
-    /* [ADD] M18：信号捕获（handler + sigreturn） */
-    uint64_t sig_handler[ZH_SIG_MAX];      /* 用户 handler 地址；0 = 默认动作 */
+    /* [ADD] M18：信号捕获（handler + sigreturn）。N2.4 起 sig_handler 也是指针，
+     * CLONE_SIGHAND 的线程共享同一张 handler 表。 */
+    uint64_t sig_handler_storage[ZH_SIG_MAX];
+    uint64_t *sig_handler;      /* 用户 handler 地址；0 = 默认动作 */
     uint64_t sig_frame[TASK_FRAME_QWORDS]; /* 进 handler 之前那一整帧（22 个 qword） */
     uint32_t sig_in_handler;    /* 1 = 正在 handler 里（防嵌套覆盖 sig_frame） */
     uint32_t sig_handling;      /* 正在处理的信号号（sigreturn 时用它解屏蔽） */
@@ -110,7 +132,7 @@ typedef struct {
 
 /* 内核侧接口                                                         */
 
-/* 幂等初始化：向页帧分配器要 TASK_MAX 个连续的 2MB 用户窗口。0 成功，-1 失败。 */
+/* 幂等初始化：只清空 64 个 TCB；2MB 用户窗口改为按需分配（N1.2）。0 成功，-1 失败。 */
 int task_init(void);
 
 /* 把所有槽位复位成 FREE（保留已分配的用户窗口与内核栈，重复运行不泄漏）。 */
@@ -134,6 +156,11 @@ int task_create_va(const char *name);
 int task_create_elf(const char *name, const uint8_t *blob, uint64_t size,
                     elf_image_t *img);
 
+/* [N4.2b] 带 interpreter 的 ELF：先装 main，再装 interp，boot 到 interp。 */
+int task_create_elf_dyn(const char *name, const uint8_t *blob, uint64_t size,
+                        const uint8_t *interp_blob, uint64_t interp_size,
+                        elf_image_t *img);
+
 /*
  * [M7] fork：把当前任务和它此刻的现场复制成第二个任务。地址空间由 vmm_space_clone()
  * 整页复制（这时还没做 COW）；子进程的引导帧是父进程中断帧的副本，只把 rax 改成 0；
@@ -141,6 +168,25 @@ int task_create_elf(const char *name, const uint8_t *blob, uint64_t size,
  * 语义就是这么来的：一份寄存器映像复制两份。返回子进程 pid，失败 -1。
  */
 int task_fork_current(struct regs *r);
+
+/*
+ * [N2.1] clone(CLONE_VM|...)：造一个和当前任务共享地址空间的线程 TCB。
+ * 子线程从 clone 的下一条用户指令继续，rax=0；父线程拿到子线程 pid。
+ * 目前只接受共享地址空间（CLONE_VM），独立地址空间仍走 fork。
+ */
+int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
+                       uint64_t tls, uint64_t clear_child_tid);
+
+/* [N2.1] 已经创建过多少个线程 TCB（自检用）。 */
+uint32_t task_thread_count(void);
+
+/* [N2.2] futex(FUTEX_WAIT/WAKE)：等/唤醒同一个用户地址上的线程。 */
+int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val);
+uint32_t task_futex_wake(uint64_t uaddr, uint32_t count);
+
+/* [N2.3] arch_prctl(ARCH_SET_FS/ARCH_GET_FS)：每线程 FS 基址。 */
+int task_arch_prctl_current(struct regs *r, uint64_t code, uint64_t addr);
+uint64_t task_fs_base_current(void);
 
 /*
  * [M7] wait：取一个已退出子进程的退出码。有僵尸子进程就直接返回它的退出码并释放槽位；
@@ -168,6 +214,12 @@ int task_exec_current(struct regs *r, const uint8_t *blob, uint64_t size,
  */
 int task_exec_current_argv(struct regs *r, const uint8_t *blob, uint64_t size,
                            elf_image_t *img, char *const *argv, uint32_t argc);
+
+/* [N5.3] Linux execve 的内核侧实现：真正的初始栈 + PT_INTERP 装载。
+ * 成功时不返回，r 已被改成新程序入口；失败返回 -1，旧映像保持不动。 */
+int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
+                            elf_image_t *img, char *const *argv, uint32_t argc,
+                            char *const *envp, uint32_t envc);
 
 /* [M7] 当前正在跑的任务 pid；没有任务在跑时返回 0xFFFFFFFF。 */
 uint32_t task_current_pid(void);
@@ -210,6 +262,9 @@ void task_terminate_by_signal(uint32_t sig) __attribute__((noreturn));
 /* [M7] 指定 pid 的 waitpid：等某个子进程（pid < 0 表示任意一个）。 */
 int task_waitpid_current(struct regs *r, int32_t pid, uint32_t flags);
 
+/* [N5.3] 最近一次 waitpid 收尸的子进程 pid；给 Linux wait4 的返回值用。 */
+uint32_t task_last_wait_pid(void);
+
 /* [ADD] M18：waitpid 的 flags（与 Linux 同名，只做本版用得到的那两位） */
 #define ZH_WNOHANG   0x00000001  /* 不阻塞：没有已结束的子进程就返回 0 */
 #define ZH_WUNTRACED 0x00000002  /* 被 SIGSTOP 停住的子进程也算"有状态变化" */
@@ -247,6 +302,7 @@ uint32_t task_exec_count(void);
 
 /* [ADD] M12：exec 日志开关（0 = 只留结论，给 mm 命令用） */
 void task_set_exec_verbose(int on);
+int task_exec_verbose_enabled(void);
 
 /* [ADD] M12：地址空间回收统计（回收了几套 mm / 几个用户页） */
 uint32_t task_reclaim_space_count(void);

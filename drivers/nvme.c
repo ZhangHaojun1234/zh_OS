@@ -3,6 +3,7 @@
  * NVMe 靠环形队列，64 字节命令写进 SQ，控制器把 16 字节完成项写回 CQ，两边各一个门铃，
  * 看 CQ 项的 phase 位判断有没有新完成。省了 FIS 和 128 字节对齐，代价是自己维护队列和相位。 */
 
+#include "../kernel/paging.h"
 #include "nvme.h"
 
 #include <stdint.h>
@@ -59,11 +60,16 @@ static uint8_t g_dma[512]  __attribute__((aligned(16)));
 
 static volatile uint8_t *g_reg = (volatile uint8_t *)0;
 static int g_ready = 0;
+static const char *g_err = "";
+static int g_map_err = -1;       /* 映射失败时的 g_map_last_error 快照 */
+static uint64_t g_map_bar = 0ull; /* 映射失败时用的 BAR */
+static uint32_t g_boot10 = 0u, g_boot14 = 0u;  /* 启动时读到的 BAR 原始双字 */   /* M38：初始化失败在哪一步（诊断用） */
 static uint32_t g_ns = 1u;              /* 命名空间 ID */
 static uint32_t g_block = 512u;         /* 逻辑块大小 */
 static uint32_t g_sectors = 0u;         /* 总扇区数（按 512 计） */
 static char g_model[41];
 static uint32_t g_bar_low = 0u;
+static uint64_t g_bar64 = 0ull;    /* [ADD] M38：完整的 64 位 BAR */
 static uint32_t g_sq1_tail = 0u;        /* 两个队列的门铃游标 */
 static uint32_t g_cq1_head = 0u;
 static uint32_t g_sq0_tail = 0u;
@@ -210,19 +216,26 @@ int nvme_init(void)
 
     g_ready = 0;
     g_reg = (volatile uint8_t *)0;
+    g_err = "not started";
 
     if (!pci_find_class(PCI_CLASS_STORAGE, PCI_SUBCLASS_NVME, &dev)) {
+        g_err = "no NVMe controller";
         return -1;                      /* 没有 NVMe 控制器 */
     }
     bar = pci_bar_mmio64(&dev, 0u);     /* NVMe 的寄存器组固定在 BAR0 */
     if (bar == 0ull) {
+        g_err = "BAR0 is zero";
         return -1;
     }
     g_bar_low = (uint32_t)(bar & 0xFFFFFFFFull);
+    g_bar64 = bar;
 
     /* BAR0 通常也在 3GB 以上，低 1GB 的恒等映射盖不到，先按 2MB 大页映进来。
      * 注意 paging_map_2mb_range 成功返回 1、失败返回 0。 */
     if (paging_map_2mb_range(bar & ~0xFFFull, 0x200000u) == 0) {
+        g_map_err = g_map_last_error;
+        g_map_bar = bar;
+        g_err = "cannot map BAR0";
         return -1;
     }
     g_reg = (volatile uint8_t *)(uintptr_t)bar;
@@ -236,6 +249,7 @@ int nvme_init(void)
         }
     }
     if ((reg_read(NV_REG_CSTS) & CSTS_RDY) != 0u) {
+        g_err = "controller will not stop";
         return -1;                      /* 停不下来：控制器有问题 */
     }
 
@@ -252,6 +266,7 @@ int nvme_init(void)
     for (guard = 0u; guard < 2000000u; ++guard) {
         csts = reg_read(NV_REG_CSTS);
         if ((csts & CSTS_CFS) != 0u) {
+            g_err = "controller fatal status";
             return -1;                  /* 致命状态：固件报错 */
         }
         if ((csts & CSTS_RDY) != 0u) {
@@ -259,6 +274,7 @@ int nvme_init(void)
         }
     }
     if ((reg_read(NV_REG_CSTS) & CSTS_RDY) == 0u) {
+        g_err = "controller never became ready";
         return -1;
     }
 
@@ -315,6 +331,7 @@ int nvme_init(void)
 
     /* 7) 建一对 I/O 队列 */
     if (nvme_create_io_queues() != 0) {
+        g_err = "identify/namespace failed";
         return -1;
     }
 
@@ -379,8 +396,12 @@ int nvme_write_sector(uint32_t lba, const uint8_t *buf)
 }
 
 uint32_t nvme_bar_low(void)      { return g_bar_low; }
+uint64_t nvme_bar_addr(void)     { return g_bar64; }
 uint32_t nvme_version(void)      { return g_reg ? reg_read(NV_REG_VS) : 0u; }
 uint32_t nvme_namespace(void)    { return g_ns; }
 uint32_t nvme_block_size(void)   { return g_block; }
 uint32_t nvme_sector_count(void) { return g_sectors; }
 const char *nvme_model(void)     { return g_model; }
+const char *nvme_last_error(void) { return g_err; }
+int nvme_last_map_err(void) { return g_map_err; }
+uint64_t nvme_last_map_bar(void) { return g_map_bar; }   /* [ADD] M38 */

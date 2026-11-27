@@ -170,12 +170,82 @@ static const shell_command_t *find_command(const char *name)
     return 0;
 }
 
+/* [ADD] M52.1：暴露给 GUI Terminal 的解析/查表入口。 */
+int shell_parse_line(char *line, char **argv, int argv_max)
+{
+    return split_arguments(line, argv, argv_max);
+}
+
+const shell_command_t *shell_lookup_command(const char *name)
+{
+    return find_command(name);
+}
+
+/* [ADD] M36：Tab 补全。只补第一个词（命令名）；多命中时把候选列出来，
+ * 唯一命中就补全并跟一个空格，方便接着打参数。 */
+static int shell_complete(const char *line, uint32_t len, char *out,
+                          uint32_t out_sz, int *ambiguous)
+{
+    uint32_t i, k, matches = 0u, last = 0u;
+
+    *ambiguous = 0;
+    if (len == 0u || line[0] == ' ') {
+        return 0;
+    }
+    for (i = 0u; i < len; ++i) {
+        if (line[i] == ' ') {
+            return 0;                      /* 已经是参数了，不再补 */
+        }
+    }
+    for (i = 0u; i < shell_command_table_size; ++i) {
+        const char *name = shell_command_table[i].name;
+        k = 0u;
+        while (k < len && name[k] != '\0' && name[k] == line[k]) {
+            ++k;
+        }
+        if (k == len) {
+            ++matches;
+            last = i;
+        }
+    }
+    if (matches == 0u) {
+        return 0;
+    }
+    if (matches > 1u) {
+        *ambiguous = 1;
+        sh_print(SH_PLAIN, "\n");
+        for (i = 0u; i < shell_command_table_size; ++i) {
+            const char *name = shell_command_table[i].name;
+            k = 0u;
+            while (k < len && name[k] != '\0' && name[k] == line[k]) {
+                ++k;
+            }
+            if (k == len) {
+                sh_print(SH_INFO, name);
+                sh_print(SH_PLAIN, "  ");
+            }
+        }
+        sh_print(SH_PLAIN, "\n");
+        return 0;
+    }
+
+    /* 唯一命中：整行 = 完整命令名 + 一个空格 */
+    for (k = 0u; k + 2u < out_sz && shell_command_table[last].name[k] != '\0'; ++k) {
+        out[k] = shell_command_table[last].name[k];
+    }
+    out[k++] = ' ';
+    out[k] = '\0';
+    return 1;
+}
+
 /* Shell 主循环                                                       */
 
 void shell_run(void)
 {
     char line[SHELL_LINE_MAX];
     char *argv[SHELL_ARGV_MAX];
+
+    console_hist_set_completer(shell_complete);   /* [ADD] M36 */
 
     for (;;) {
         shell_print_prompt();

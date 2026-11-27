@@ -41,14 +41,21 @@ int cmd_vmspace(int argc, char **argv)
     show_hex(VMM_USER_BASE);
     sh_print(SH_PLAIN, ", ");
     show_hex(VMM_USER_BASE + VMM_USER_SPAN);
-    sh_println(SH_PLAIN, ") private window, 4 KB pages, U=1)");
-    plain("  walk:   PML4[0] -> own PDPT -> [0]=kernel 2MB PD (U=0)");
-    plain("                         -> [1]=own PD -> PD[0]=own PT -> 512 x 4 KB");
+    sh_println(SH_PLAIN, ") low 64MB: ELF/stack; +960MB heap, 4 KB pages, U=1)");
+    sh_print(SH_PLAIN, "          [");
+    show_hex(VMM_HIGH_BASE);
+    sh_print(SH_PLAIN, ", ");
+    show_hex(VMM_HIGH_END);
+    sh_println(SH_PLAIN, ") high 2TB: VMA list + lazy PML4/PD/PTE, U=1)");
+    plain("  walk:   PML4[0] -> own PDPT -> [1]=own PD -> PD[slot]=PTE page (lazy, low)");
+    plain("          PML4[32..35] -> own PDPT -> PD -> PTE page (lazy, high 2TB)");
 
     for (pid = 0u; pid < TASK_MAX; ++pid) {
         const task_t *t = task_lookup(pid);
         uint32_t index;
         uint32_t mapped;
+        uint32_t pt_pages = 0u;
+        uint32_t slot;
 
         if (t == (const task_t *)0 || !t->space_ready) {
             continue;
@@ -74,10 +81,28 @@ int cmd_vmspace(int argc, char **argv)
         show_hex(t->space.pt_pa);
         sh_newline();
 
+        for (slot = 0u; slot < (uint32_t)VMM_PT_PAGES; ++slot) {
+            if (t->space.pt_pages != (uint64_t *)0 && t->space.pt_pages[slot] != 0u) {
+                ++pt_pages;
+            }
+        }
+        sh_print(SH_PLAIN, "    lazy PTE pages: ");
+        sh_print_u32(SH_PLAIN, pt_pages);
+        sh_print(SH_PLAIN, " / ");
+        sh_print_u32(SH_PLAIN, (uint32_t)VMM_PT_PAGES);
+        sh_println(SH_PLAIN, " (2MB each, allocated on first touch)");
+
         mapped = vmm_count_mapped(&t->space);
         sh_print(SH_PLAIN, "    mapped pages: ");
         sh_print_u32(SH_PLAIN, mapped);
-        sh_println(SH_PLAIN, " of 512");
+        sh_print(SH_PLAIN, " of ");
+        sh_print_u32(SH_PLAIN, (uint32_t)VMM_ENTRIES);
+        sh_newline();
+        sh_print(SH_PLAIN, "    high VMA nodes: ");
+        sh_print_u32(SH_PLAIN, vmm_count_vmas(&t->space));
+        sh_print(SH_PLAIN, "   high cursor: ");
+        show_hex(VMM_HIGH_BASE + t->space.high_top);
+        sh_newline();
         for (index = 0u; index < VMM_ENTRIES; ++index) {
             const uint64_t va = t->space.va_base + (uint64_t)index * VMM_PAGE_SIZE;
             const uint64_t pa = vmm_probe(&t->space, va);

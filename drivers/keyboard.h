@@ -33,14 +33,36 @@ int keyboard_take_ctrl_z(void);
 /* [ADD] 扩展键（方向键）特殊事件：扫描码集 1 中 0xE0 前缀后的按下码 */
 enum keyboard_special_key {
     KEY_NONE  = 0,
+    KEY_ESC   = 0x01,   /* [ADD] M51：桌面用 Esc 退出 / 关总览 */
     KEY_UP    = 0x48,
     KEY_DOWN  = 0x50,
     KEY_LEFT  = 0x4B,
-    KEY_RIGHT = 0x4D
+    KEY_RIGHT = 0x4D,
+    KEY_PGUP  = 0x49,   /* [ADD] M35：控制台往回翻历史 */
+    KEY_PGDN  = 0x51,   /* [ADD] M35：往前翻回最新 */
+    KEY_HOME  = 0x47,
+    KEY_END   = 0x4F,
+    KEY_DEL   = 0x53,   /* [ADD] M36：行内删除 */
+    /* [ADD] M36：Ctrl 组合键不是扫描码，用不会撞车的私有值 */
+    KEY_CTRL_A = 0xA1,
+    KEY_CTRL_E = 0xA2
 };
 
 /* [ADD] 独立特殊键环形缓冲（容量 8）的探测与读取；无事件返回 KEY_NONE */
 int keyboard_has_special(void); // [ADD]
 uint8_t keyboard_get_special(void); // [ADD]
+
+/* [ADD] M35：修饰键状态查询（Ctrl/Shift + 方向键也用来翻页，PgUp 在某些笔记本上要按 Fn） */
+int keyboard_ctrl_down(void);
+int keyboard_shift_down(void);
+uint32_t keyboard_aux_skipped(void);   /* [ADD] M37 */
+
+/* [ADD] 按键统计（keys 命令用）：PS/2 扫描码总数 / 最后一个扫描码 /
+ * 特殊键事件数 / Del 次数 / 普通字符数。 */
+uint32_t keyboard_stat_ps2_codes(void);
+uint8_t  keyboard_stat_last_code(void);
+uint32_t keyboard_stat_special(void);
+uint32_t keyboard_stat_del(void);
+uint32_t keyboard_stat_chars(void);
 
 #endif /* ZH_OS_KEYBOARD_H */

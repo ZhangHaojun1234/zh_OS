@@ -83,6 +83,15 @@ void syscall_dispatch(struct regs *r);
  * 默认开；一次要打十几行的演示程序（forkdemo）先关掉，免得刷屏。 */
 void syscall_set_write_log(int on);
 
+/* [ADD] N1.1：让 syscall64 自检把当前用户窗口告诉 copy_from_user 的旧路径。 */
+void syscall_set_user_window(uint8_t *win);
+
+/* [N3] 给 Linux 号分发复用用户指针校验与拷贝：堆窗口也要算合法。 */
+int syscall_user_ptr_ok(uint64_t ptr, uint64_t len);
+int syscall_copy_path_from_user(uint64_t ptr, char *dst, uint32_t cap);
+int syscall_copy_from_user(uint64_t ptr, uint8_t *dst, uint64_t len);
+int syscall_copy_to_user(uint64_t ptr, const uint8_t *src, uint64_t len);
+
 /* `syscall` 命令的实现主体：拼一段用户程序 -> 进 ring3 -> 由 sys_exit 回来。 */
 void syscall_self_test(void);
 

@@ -727,11 +727,8 @@ int ext2_write_block(uint32_t blk, const uint8_t *buf)
     if (spb == 0u || blk >= g_blocks_count) {
         return EXT2_ERR_CORRUPT;
     }
-    for (i = 0u; i < spb; ++i) {
-        if (ata_write_sector(blk * spb + i,
-                             (uint8_t *)(buf + i * SECTOR_512)) != ATA_OK) {
-            return EXT2_ERR_IO;
-        }
+    if (ata_write_run(blk * spb, buf, spb) != ATA_OK) {   /* [ADD] M49：一条多扇区命令 */
+        return EXT2_ERR_IO;
     }
     return EXT2_OK;
 }
@@ -1696,6 +1693,266 @@ static void map_rollback(uint8_t *raw, uint32_t ino)
 
 /* 流式建大文件：数据不再一次性塞进内存，而是每块回调一次 gen() 现填。
  * 这样 16MB 的测试盘上可以直接写 4MB 的文件，而不用先攒一个 4MB 的数组。 */
+
+/* ================= [ADD] M49：批量块分配 + 指针块缓存 + 多块连写 ================= */
+
+#define EXT2_RUN_MAX 32u
+
+static uint8_t g_runbuf[EXT2_RUN_MAX * 4096u];
+
+static void zblk(uint8_t *p)
+{
+    uint32_t i;
+    for (i = 0u; i < 4096u; ++i) {
+        p[i] = 0u;
+    }
+}
+
+/* 在 goal_group 里找一段连续的 0 位，一次标记 n 个块，只写一次位图/GDT/超级块 */
+static int alloc_run(uint32_t goal_group, uint32_t want,
+                     uint32_t *out_blk, uint32_t *out_n)
+{
+    uint32_t groups = group_count();
+    uint32_t pass;
+
+    if (want == 0u) {
+        return EXT2_ERR_NOSPC;
+    }
+    for (pass = 0u; pass < groups; ++pass) {
+        uint32_t g = (goal_group + pass) % groups;
+        uint8_t gd[32];
+        uint32_t bm_blk, bit, limit, taken, run, i;
+        static uint8_t bm_store[4096];
+        uint8_t *bm = bm_store;
+
+        if (gdt_read(g, gd) != EXT2_OK) {
+            return EXT2_ERR_IO;
+        }
+        bm_blk = rd32(gd + GD_BLOCK_BITMAP);
+        if (bm_blk == 0u) {
+            continue;
+        }
+        taken = g * g_blocks_per_group;
+        limit = g_blocks_per_group;
+        if (taken + limit > g_blocks_count - g_first_data_block) {
+            limit = g_blocks_count - g_first_data_block - taken;
+        }
+        if (read_block_to(bm_blk, bm) != EXT2_OK) {
+            return EXT2_ERR_IO;
+        }
+        bit = 0u;
+        while (bit < limit && (bm[bit / 8u] & (uint8_t)(1u << (bit % 8u))) != 0u) {
+            ++bit;
+        }
+        if (bit >= limit) {
+            continue;
+        }
+        run = 1u;
+        while (run < want && bit + run < limit &&
+               (bm[(bit + run) / 8u] & (uint8_t)(1u << ((bit + run) % 8u))) == 0u) {
+            ++run;
+        }
+        for (i = 0u; i < run; ++i) {
+            uint32_t bi = bit + i;
+            bm[bi / 8u] |= (uint8_t)(1u << (bi % 8u));
+        }
+        if (ext2_write_block(bm_blk, bm) != EXT2_OK) {
+            return EXT2_ERR_IO;
+        }
+        wr16(gd + GD_FREE_BLOCKS, (uint16_t)(rd16(gd + GD_FREE_BLOCKS) - run));
+        if (gdt_write(g, gd) != EXT2_OK) {
+            return EXT2_ERR_IO;
+        }
+        if (sb_bump(-((int32_t)run), 0) != EXT2_OK) {
+            return EXT2_ERR_IO;
+        }
+        *out_blk = g_first_data_block + taken + bit;
+        *out_n = run;
+        return EXT2_OK;
+    }
+    return EXT2_ERR_NOSPC;
+}
+
+/* 顺序写场景下的指针树缓存：叶子指针块只在切换父块时落盘一次 */
+typedef struct {
+    uint32_t n;
+    uint8_t *raw;
+    uint32_t b1, b2, b3;
+    uint32_t dchild, di1;
+    uint32_t tc1, ti1, tc2, ti2;
+    uint32_t ptrs;
+    int b1d, b2d, b3d, dd, c1d, c2d;
+} ext2_mapst_t;
+
+static uint8_t g_mb1[4096];
+static uint8_t g_mb2[4096];
+static uint8_t g_mb3[4096];
+static uint8_t g_md[4096];
+static uint8_t g_mc1[4096];
+static uint8_t g_mc2[4096];
+
+static int mflush(uint32_t blk, uint8_t *buf)
+{
+    if (blk == 0u) {
+        return EXT2_OK;
+    }
+    return ext2_write_block(blk, buf);
+}
+
+static int map_flush_all(ext2_mapst_t *m)
+{
+    int rc = EXT2_OK;
+
+    if (m->dd != 0) {
+        rc = mflush(m->dchild, g_md);
+        m->dd = 0;
+        if (rc != EXT2_OK) { return rc; }
+    }
+    if (m->b2d != 0) {
+        rc = mflush(m->b2, g_mb2);
+        m->b2d = 0;
+        if (rc != EXT2_OK) { return rc; }
+    }
+    if (m->c2d != 0) {
+        rc = mflush(m->tc2, g_mc2);
+        m->c2d = 0;
+        if (rc != EXT2_OK) { return rc; }
+    }
+    if (m->c1d != 0) {
+        rc = mflush(m->tc1, g_mc1);
+        m->c1d = 0;
+        if (rc != EXT2_OK) { return rc; }
+    }
+    if (m->b3d != 0) {
+        rc = mflush(m->b3, g_mb3);
+        m->b3d = 0;
+        if (rc != EXT2_OK) { return rc; }
+    }
+    if (m->b1d != 0) {
+        rc = mflush(m->b1, g_mb1);
+        m->b1d = 0;
+    }
+    return rc;
+}
+
+static int map_put(ext2_mapst_t *m, uint32_t lb, uint32_t phys)
+{
+    uint32_t n = m->n;
+
+    if (lb < 12u) {
+        wr32(m->raw + IN_BLOCKS + lb * 4u, phys);
+        return EXT2_OK;
+    }
+    lb -= 12u;
+    if (lb < n) {
+        if (m->b1 == 0u) {
+            uint32_t blk = 0u;
+            if (alloc_block(0u, &blk) != EXT2_OK) { return EXT2_ERR_NOSPC; }
+            m->b1 = blk;
+            wr32(m->raw + IN_BLOCKS + 12u * 4u, blk);
+            zblk(g_mb1);
+            m->b1d = 1;
+            ++m->ptrs;
+        }
+        wr32(g_mb1 + lb * 4u, phys);
+        m->b1d = 1;
+        return EXT2_OK;
+    }
+    lb -= n;
+
+    if (lb < n * n) {
+        uint32_t i1 = lb / n;
+        uint32_t i2 = lb % n;
+        if (m->b2 == 0u) {
+            uint32_t blk = 0u;
+            if (alloc_block(0u, &blk) != EXT2_OK) { return EXT2_ERR_NOSPC; }
+            m->b2 = blk;
+            wr32(m->raw + IN_BLOCKS + 13u * 4u, blk);
+            zblk(g_mb2);
+            m->b2d = 1;
+            ++m->ptrs;
+        }
+        if (m->dchild == 0u || m->di1 != i1) {
+            uint32_t child = 0u;
+            int frc;
+            if (m->dd != 0) {
+                frc = mflush(m->dchild, g_md);
+                m->dd = 0;
+                if (frc != EXT2_OK) { return frc; }
+            }
+            if (alloc_block(0u, &child) != EXT2_OK) { return EXT2_ERR_NOSPC; }
+            m->dchild = child;
+            m->di1 = i1;
+            zblk(g_md);
+            wr32(g_mb2 + i1 * 4u, child);
+            m->b2d = 1;
+            ++m->ptrs;
+        }
+        wr32(g_md + i2 * 4u, phys);
+        m->dd = 1;
+        return EXT2_OK;
+    }
+    lb -= n * n;
+
+    {
+        uint32_t i1 = lb / (n * n);
+        uint32_t i2 = (lb / n) % n;
+        uint32_t i3 = lb % n;
+        uint32_t blk = 0u;
+
+        if (m->b3 == 0u) {
+            if (alloc_block(0u, &blk) != EXT2_OK) { return EXT2_ERR_NOSPC; }
+            m->b3 = blk;
+            wr32(m->raw + IN_BLOCKS + 14u * 4u, blk);
+            zblk(g_mb3);
+            m->b3d = 1;
+            ++m->ptrs;
+        }
+        if (m->tc1 == 0u || m->ti1 != i1) {
+            uint32_t c1 = 0u;
+            int frc;
+            if (m->c2d != 0) {
+                frc = mflush(m->tc2, g_mc2);
+                m->c2d = 0;
+                if (frc != EXT2_OK) { return frc; }
+            }
+            if (m->c1d != 0) {
+                frc = mflush(m->tc1, g_mc1);
+                m->c1d = 0;
+                if (frc != EXT2_OK) { return frc; }
+            }
+            if (alloc_block(0u, &c1) != EXT2_OK) { return EXT2_ERR_NOSPC; }
+            m->tc1 = c1;
+            m->ti1 = i1;
+            zblk(g_mc1);
+            wr32(g_mb3 + i1 * 4u, c1);
+            m->b3d = 1;
+            ++m->ptrs;
+            m->tc2 = 0u;
+            m->ti2 = 0u;
+        }
+        if (m->tc2 == 0u || m->ti2 != i2) {
+            uint32_t c2 = 0u;
+            int frc;
+            if (m->c2d != 0) {
+                frc = mflush(m->tc2, g_mc2);
+                m->c2d = 0;
+                if (frc != EXT2_OK) { return frc; }
+            }
+            if (alloc_block(0u, &c2) != EXT2_OK) { return EXT2_ERR_NOSPC; }
+            m->tc2 = c2;
+            m->ti2 = i2;
+            zblk(g_mc2);
+            wr32(g_mc1 + i2 * 4u, c2);
+            m->c1d = 1;
+            ++m->ptrs;
+        }
+        wr32(g_mc2 + i3 * 4u, phys);
+        m->c2d = 1;
+        return EXT2_OK;
+    }
+}
+
 int ext2_create_stream(const char *path, uint64_t len, ext2_fill_fn gen, void *ctx,
                        uint32_t *out_ino, uint32_t *out_blocks,
                        uint32_t *out_ptrs, uint32_t *out_i1,
@@ -1779,26 +2036,71 @@ int ext2_create_stream(const char *path, uint64_t len, ext2_fill_fn gen, void *c
     wr32(raw + IN_MTIME, 1700000000u);
 
     nblk = (len + g_block_size - 1u) / g_block_size;
-    for (b = 0u; (uint64_t)b < nblk; ++b) {
-        uint64_t off = (uint64_t)b * g_block_size;
-        uint32_t take = (uint32_t)((len - off > g_block_size)
-                                   ? g_block_size : (len - off));
-        uint32_t phys = 0u;
+    {
+        ext2_mapst_t mp;
+        uint32_t run_blk = 0u, run_cnt = 0u, run_pos = 0u;
+        uint32_t spb = g_block_size / SECTOR_512;
 
-        rc = ext2_map_add(raw, b, &phys, &ptrs, &i1, &i2, &i3);
+        for (j = 0u; j < (uint32_t)sizeof(mp); ++j) {
+            ((uint8_t *)&mp)[j] = 0u;
+        }
+        mp.n = g_block_size / 4u;
+        mp.raw = raw;
+
+        for (b = 0u; (uint64_t)b < nblk; ++b) {
+            uint64_t off;
+            uint32_t take;
+            uint32_t phys;
+
+            if (run_pos == run_cnt) {
+                uint32_t want = (uint32_t)(nblk - b);
+                if (want > EXT2_RUN_MAX) {
+                    want = EXT2_RUN_MAX;
+                }
+                rc = alloc_run(0u, want, &run_blk, &run_cnt);
+                if (rc != EXT2_OK) {
+                    (void)map_flush_all(&mp);
+                    map_rollback(raw, ino);
+                    return rc;
+                }
+                run_pos = 0u;
+            }
+            phys = run_blk + run_pos;
+            rc = map_put(&mp, b, phys);
+            if (rc != EXT2_OK) {
+                (void)map_flush_all(&mp);
+                map_rollback(raw, ino);
+                return rc;
+            }
+            off = (uint64_t)b * g_block_size;
+            take = (uint32_t)((len - off > g_block_size) ? g_block_size : (len - off));
+            {
+                uint8_t *dst = g_runbuf + (uint64_t)run_pos * g_block_size;
+                uint32_t k;
+                for (k = 0u; k < g_block_size; ++k) {
+                    dst[k] = 0u;
+                }
+                gen(off, dst, take, ctx);
+            }
+            ++run_pos;
+            ++nblocks;
+            if (run_pos == run_cnt) {
+                if (ata_write_run(run_blk * spb, g_runbuf, run_cnt * spb) != ATA_OK) {
+                    (void)map_flush_all(&mp);
+                    map_rollback(raw, ino);
+                    return EXT2_ERR_IO;
+                }
+            }
+        }
+        ptrs = mp.ptrs;
+        i1 = mp.b1;
+        i2 = mp.b2;
+        i3 = mp.b3;
+        rc = map_flush_all(&mp);
         if (rc != EXT2_OK) {
-            map_rollback(raw, ino);
-            return rc;
-        }
-        for (j = 0u; j < g_block_size; ++j) {
-            g_wdata[j] = 0u;
-        }
-        gen(off, g_wdata, take, ctx);
-        if (ext2_write_block(phys, g_wdata) != EXT2_OK) {
             map_rollback(raw, ino);
             return EXT2_ERR_IO;
         }
-        ++nblocks;
     }
 
     /* i_blocks 按 512 字节扇区计数，指针块也算（Linux 的 ext2 同样这么算） */

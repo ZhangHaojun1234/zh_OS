@@ -132,6 +132,26 @@ int ata_disk_present(void)
     return g_ata_present;
 }
 
+
+/* [ADD] M49b: 字符串端口 I/O。逐字 outw/inw 每写 2 字节就触发一次 VM 陷入，
+ * VirtualBox 下实测每扇区 ~18ms；改用 rep outsw/rep insw 一条指令搬完整扇区，
+ * 大幅减少陷入次数。 */
+static inline void ata_outsw(uint16_t port, const void *buf, uint32_t words)
+{
+    uint16_t p = port;
+    const void *src = buf;
+    uint32_t cnt = words;
+    __asm__ volatile("rep outsw" : "+S"(src), "+d"(p), "+c"(cnt) : : "memory");
+}
+
+static inline void ata_insw(uint16_t port, void *buf, uint32_t words)
+{
+    uint16_t p = port;
+    void *dst = buf;
+    uint32_t cnt = words;
+    __asm__ volatile("rep insw" : "+D"(dst), "+d"(p), "+c"(cnt) : : "memory");
+}
+
 int ata_read_sector(uint32_t lba, uint8_t *buf)
 {
     if (buf == 0) {
@@ -169,12 +189,8 @@ int ata_read_sector(uint32_t lba, uint8_t *buf)
         return ATA_EIO;
     }
 
-    /* DRQ 已置：连续读 256 个 16 位字 = 512 字节。 */
-    for (uint32_t i = 0; i < 256u; ++i) {
-        const uint16_t w = ata_inw(ATA_PRIMARY_DATA);
-        buf[i * 2u] = (uint8_t)(w & 0xFFu);
-        buf[i * 2u + 1u] = (uint8_t)((w >> 8u) & 0xFFu);
-    }
+    /* DRQ 已置：rep insw 一次搬 256 个 16 位字 = 512 字节。 */
+    ata_insw(ATA_PRIMARY_DATA, buf, 256u);
 
     /* 等待命令完成（BSY 清），并确认未出错。 */
     for (uint32_t i = 0; i < 1000000u; ++i) {
@@ -220,11 +236,7 @@ int ata_write_sector(uint32_t lba, const uint8_t *buf)
         return ATA_EROFS;
     }
 
-    for (uint32_t i = 0; i < 256u; ++i) {
-        const uint16_t w =
-            (uint16_t)((uint16_t)buf[i * 2u] | ((uint16_t)buf[i * 2u + 1u] << 8u));
-        __asm__ volatile("outw %0, %w1" : : "a"(w), "d"(ATA_PRIMARY_DATA));
-    }
+    ata_outsw(ATA_PRIMARY_DATA, buf, 256u);
 
     /* 等待命令完成（BSY 清）；写失败（如介质只读）一律按 ATA_EROFS 报。 */
     for (uint32_t i = 0; i < 1000000u; ++i) {
@@ -281,11 +293,8 @@ int ata_read_sector_slave(uint32_t lba, uint8_t *buf)
         return ATA_EIO;
     }
 
-    for (uint32_t i = 0; i < 256u; ++i) {
-        const uint16_t w = ata_inw(ATA_PRIMARY_DATA);
-        buf[i * 2u] = (uint8_t)(w & 0xFFu);
-        buf[i * 2u + 1u] = (uint8_t)((w >> 8u) & 0xFFu);
-    }
+    /* DRQ 已置：rep insw 一次搬 256 个 16 位字 = 512 字节。 */
+    ata_insw(ATA_PRIMARY_DATA, buf, 256u);
 
     for (uint32_t i = 0; i < 1000000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
@@ -294,4 +303,78 @@ int ata_read_sector_slave(uint32_t lba, uint8_t *buf)
         }
     }
     return ATA_EIO;
+}
+
+/* [ADD] M49：多扇区 PIO 写。一条 WRITE SECTORS 命令最多 255 个扇区，
+ * 每扇区之间等 DRQ，最后等 BSY 清。NVMe/AHCI 路径退化为逐扇区循环。 */
+int ata_write_run(uint32_t lba, const uint8_t *buf, uint32_t nsec)
+{
+    uint32_t done = 0u;
+
+    if (buf == (const uint8_t *)0 || nsec == 0u) {
+        return ATA_EIO;
+    }
+    if (nvme_ready()) {
+        for (uint32_t i = 0u; i < nsec; ++i) {
+            if (nvme_write_sector(lba + i, buf + (uint64_t)i * 512u) != 0) {
+                return ATA_EIO;
+            }
+        }
+        return ATA_OK;
+    }
+    if (ahci_ready()) {
+        for (uint32_t i = 0u; i < nsec; ++i) {
+            if (ahci_write_sector(lba + i, buf + (uint64_t)i * 512u) != 0) {
+                return ATA_EIO;
+            }
+        }
+        return ATA_OK;
+    }
+    if (!g_ata_present) {
+        return ATA_ENODEV;
+    }
+
+    while (done < nsec) {
+        uint32_t chunk = nsec - done;
+        uint32_t l = lba + done;
+        int err = 0;
+        uint32_t s, i;
+
+        if (chunk > 255u) {
+            chunk = 255u;
+        }
+        ata_outb(ATA_PRIMARY_DRIVE, 0xE0u | (uint8_t)((l >> 24u) & 0x0Fu));
+        if (ata_wait_ready() != ATA_OK) {
+            return ATA_EIO;
+        }
+        ata_outb(ATA_PRIMARY_SECTORS, (uint8_t)chunk);
+        ata_outb(ATA_PRIMARY_LBALO, (uint8_t)(l & 0xFFu));
+        ata_outb(ATA_PRIMARY_LBAMID, (uint8_t)((l >> 8u) & 0xFFu));
+        ata_outb(ATA_PRIMARY_LBAHI, (uint8_t)((l >> 16u) & 0xFFu));
+        ata_outb(ATA_PRIMARY_CMD, ATA_CMD_WRITE);
+
+        if (ata_wait_drq(&err) != ATA_OK) {
+            return ATA_EROFS;
+        }
+        for (s = 0u; s < chunk; ++s) {
+            const uint8_t *p = buf + ((uint64_t)(done + s) * 512u);
+            ata_outsw(ATA_PRIMARY_DATA, p, 256u);
+            if (s + 1u < chunk) {
+                if (ata_wait_drq(&err) != ATA_OK) {
+                    return ATA_EIO;
+                }
+            }
+        }
+        for (i = 0u; i < 1000000u; ++i) {
+            const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
+            if ((st & ATA_SR_BSY) == 0u) {
+                if (st & ATA_SR_ERR) {
+                    return ATA_EROFS;
+                }
+                break;
+            }
+        }
+        done += chunk;
+    }
+    return ATA_OK;
 }

@@ -1,0 +1,3571 @@
+/* syscall64.c - x86_64 syscall 入口初始化与 N1.1 自检 */
+
+#include "syscall64.h"
+
+#include "isr.h"
+#include "ring3.h"
+#include "syscall.h"
+#include "pit.h"
+#include "task.h"
+#include "tss.h"
+#include "usermode.h"
+#include "vmm.h"
+#include "../mm/phys.h"
+#include "../fs/file.h"
+#include "../fs/ramfs.h"
+#include "../shell/shell.h"
+#include "socket.h"
+
+#define USER_MSG_OFF   0x200u
+#define USER_MSG_MAX   256u
+#define USER_RES_OFF   0x300u
+#define USER_RES_COUNT 16u
+#define USER_CODE_CAP  4096u
+#define USER_WINDOW_BYTES (2u * 1024u * 1024u)
+#define USER_MMAP_OFF  0x100000u   /* N1.3 的匿名 mmap 暂放在窗口 1MB 处 */
+
+/* Linux x86_64 调用号（只取 N1.3 要用的五个） */
+#define LX_SYS_WRITE  1u
+#define LX_SYS_READ   0u
+#define LX_SYS_CLOSE  3u
+#define LX_SYS_LSEEK  8u
+#define LX_SYS_MMAP   9u
+#define LX_SYS_MPROTECT 10u
+#define LX_SYS_MUNMAP 11u
+#define LX_SYS_BRK    12u
+#define LX_SYS_GETPID 39u
+#define LX_SYS_CLONE  56u
+#define LX_SYS_EXECVE 59u
+#define LX_SYS_WAIT4  61u
+#define LX_SYS_EXIT   60u
+#define LX_SYS_OPENAT 257u
+#define LX_SYS_STATX  332u
+#define LX_SYS_GETDENTS64 217u
+#define LX_SYS_MEMFD_CREATE 319u
+#define LX_SYS_ARCH_PRCTL 158u
+#define LX_SYS_FUTEX  202u
+#define LX_SYS_SET_TID_ADDRESS 218u
+#define LX_SYS_CLOCK_GETTIME 228u
+#define LX_SYS_FSTAT 5u
+#define LX_SYS_PREAD64 17u
+#define LX_SYS_WRITEV 20u
+#define LX_SYS_NEWFSTATAT 262u
+#define LX_SYS_READLINKAT 267u
+#define LX_SYS_PRLIMIT64 302u
+#define LX_SYS_GETRANDOM 318u
+#define LX_SYS_EXIT_GROUP 231u
+#define LX_SYS_SET_ROBUST_LIST 273u
+#define LX_SYS_RSEQ 334u
+#define LX_SYS_RT_SIGACTION 13u
+#define LX_SYS_RT_SIGPROCMASK 14u
+#define LX_SYS_GETTID 186u
+/* [N5.4a] BSD socket 调用号（Linux x86_64） */
+#define LX_SYS_SOCKET     41u
+#define LX_SYS_CONNECT    42u
+#define LX_SYS_ACCEPT     43u
+#define LX_SYS_SENDTO     44u
+#define LX_SYS_RECVFROM   45u
+#define LX_SYS_SENDMSG    46u
+#define LX_SYS_RECVMSG    47u
+#define LX_SYS_SHUTDOWN   48u
+#define LX_SYS_BIND       49u
+#define LX_SYS_LISTEN     50u
+#define LX_SYS_GETSOCKNAME 51u
+#define LX_SYS_GETPEERNAME 52u
+#define LX_SYS_SOCKETPAIR 53u
+#define LX_SYS_SETSOCKOPT 54u
+#define LX_SYS_GETSOCKOPT 55u
+#define LX_SYS_TGKILL 234u
+#define LX_SYS_CLONE3 435u
+#define LX_SYS_SCHED_YIELD 24u
+#define LX_SYS_MADVISE 28u
+#define LX_SYS_POLL   7u
+#define LX_SYS_SELECT 23u
+#define LX_SYS_UNAME  63u
+#define LX_SYS_GETUID 102u
+#define LX_SYS_GETEUID 107u
+#define LX_SYS_GETGID 104u
+#define LX_SYS_GETEGID 108u
+/* [N5.4c] epoll / eventfd：Chromium 的事件循环只认 epoll_wait，
+ * 它的跨线程唤醒（base::WaitableEvent）走 eventfd，两个必须一起有。 */
+#define LX_SYS_EPOLL_WAIT 232u
+#define LX_SYS_EPOLL_CTL  233u
+#define LX_SYS_EPOLL_PWAIT 281u
+#define LX_SYS_EPOLL_CREATE1 291u
+#define LX_SYS_EVENTFD2   290u
+
+extern uint64_t syscall64_kstack;
+
+static uint8_t *g_win;
+
+/* [N4.2b2b2 调试] 记录最近 8 次 file mmap，崩溃后由 cmd_elf 打出来。 */
+typedef struct {
+    uint64_t addr;
+    uint64_t len;
+    uint64_t prot;
+    uint64_t flags;
+    uint64_t fd;
+    uint64_t off;
+    uint64_t ret;
+    uint64_t htop;
+} lx_mmap_log_t;
+static lx_mmap_log_t g_mmap_log[8];
+static uint32_t g_mmap_log_pos;
+static uint32_t g_pos;
+static int g_linux_abi;
+
+/* [N4.2b2b2] 动态链接调试环形缓冲。 */
+#define LX_TRACE_MAX 64u
+typedef struct {
+    uint64_t nr;
+    uint64_t rip;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+    uint64_t ret;
+} lx_trace_ent_t;
+static lx_trace_ent_t g_lx_trace[LX_TRACE_MAX];
+static uint32_t g_lx_trace_pos;
+static uint32_t g_lx_trace_count;
+static int g_lx_trace_on;
+
+void syscall64_set_trace(int on)
+{
+    g_lx_trace_on = on;
+    if (on != 0) {
+        g_lx_trace_pos = 0u;
+        g_lx_trace_count = 0u;
+    }
+}
+
+void syscall64_trace_dump(void)
+{
+    uint32_t start;
+    uint32_t n;
+    uint32_t i;
+    sh_println(SH_PLAIN, "  [lx trace] nr/rip/a/b/c (low 32 bits):");
+    n = (g_lx_trace_count > 20u) ? 20u : g_lx_trace_count;
+    start = (g_lx_trace_pos + LX_TRACE_MAX - n) % LX_TRACE_MAX;
+    for (i = 0u; i < n; ++i) {
+        const lx_trace_ent_t *e = &g_lx_trace[(start + i) % LX_TRACE_MAX];
+        sh_print(SH_PLAIN, "   ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->nr);
+        sh_print(SH_PLAIN, "  ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->rip);
+        sh_print(SH_PLAIN, "  ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->a);
+        sh_print(SH_PLAIN, "  ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->b);
+        sh_print(SH_PLAIN, "  ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->c);
+        sh_print(SH_PLAIN, " -> ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->ret);
+        sh_newline();
+    }
+}
+
+
+static void out8(uint8_t b)
+{
+    if (g_pos < USER_CODE_CAP) {
+        g_win[g_pos++] = b;
+    }
+}
+
+static void out32(uint32_t v)
+{
+    out8((uint8_t)(v & 0xFFu));
+    out8((uint8_t)((v >> 8) & 0xFFu));
+    out8((uint8_t)((v >> 16) & 0xFFu));
+    out8((uint8_t)((v >> 24) & 0xFFu));
+}
+
+static void emit_mov_eax(uint32_t nr)
+{
+    out8(0xB8u);
+    out32(nr);
+}
+
+/* mov edi, imm32 -> BF id（零扩展，适合用户地址） */
+static void emit_mov_edi(uint32_t v)
+{
+    out8(0xBFu);
+    out32(v);
+}
+
+/* mov rdi, imm32 -> 48 C7 C7 id（符号扩展，适合 AT_FDCWD=-100） */
+static void emit_mov_rdi_signed(uint32_t v)
+{
+    out8(0x48u);
+    out8(0xC7u);
+    out8(0xC7u);
+    out32(v);
+}
+
+static void emit_mov_esi(uint32_t v)
+{
+    out8(0xBEu);
+    out32(v);
+}
+
+static void emit_mov_edx(uint32_t v)
+{
+    out8(0xBAu);
+    out32(v);
+}
+
+/* mov r10d, imm32 -> 41 BA id（Linux 的第四个参数） */
+static void emit_mov_r10d(uint32_t v)
+{
+    out8(0x41u);
+    out8(0xBAu);
+    out32(v);
+}
+
+/* mov r8d, imm32 -> 41 B8 id */
+static void emit_mov_r8d(uint32_t v)
+{
+    out8(0x41u);
+    out8(0xB8u);
+    out32(v);
+}
+
+/* mov r8d, eax -> 41 89 C0 */
+static void emit_mov_r8d_eax(void)
+{
+    out8(0x41u);
+    out8(0x89u);
+    out8(0xC0u);
+}
+
+/* mov r9d, imm32 -> 41 B9 id */
+static void emit_mov_r9d(uint32_t v)
+{
+    out8(0x41u);
+    out8(0xB9u);
+    out32(v);
+}
+
+static void emit_xor_edi(void)
+{
+    out8(0x31u);
+    out8(0xFFu);
+}
+
+static void emit_xor_edx(void)
+{
+    out8(0x31u);
+    out8(0xD2u);
+}
+
+static void emit_xor_esi(void)
+{
+    out8(0x31u);
+    out8(0xF6u);
+}
+
+static void emit_test_eax(void)
+{
+    out8(0x85u);
+    out8(0xC0u);
+}
+
+/* 0F 84 rel32：目标地址在 patch 时填。返回 disp 在代码区里的偏移。 */
+static uint32_t emit_jz32_placeholder(void)
+{
+    uint32_t disp_pos = g_pos + 2u;
+    out8(0x0Fu);
+    out8(0x84u);
+    out32(0u);
+    return disp_pos;
+}
+
+/* E9 rel32 */
+static uint32_t emit_jmp32_placeholder(void)
+{
+    uint32_t disp_pos = g_pos + 1u;
+    out8(0xE9u);
+    out32(0u);
+    return disp_pos;
+}
+
+static void patch_rel32(uint32_t disp_pos, uint32_t target)
+{
+    uint32_t rel = target - (disp_pos + 4u);
+    uint32_t i;
+    for (i = 0u; i < 4u; ++i) {
+        g_win[disp_pos + i] = (uint8_t)((rel >> (8u * i)) & 0xFFu);
+    }
+}
+
+/* mov ecx, [eax+disp8] -> 8B 48 dd */
+static void emit_load_ecx_at_eax_disp(uint8_t disp)
+{
+    out8(0x8Bu);
+    out8(0x48u);
+    out8(disp);
+}
+
+/* mov edx, [eax] -> 8B 10 */
+static void emit_load_edx_at_eax(void)
+{
+    out8(0x8Bu);
+    out8(0x10u);
+}
+
+/* mov eax, dword ptr fs:[0] -> 64 8B 04 25 00 00 00 00（TLS 自检） */
+static void emit_load_eax_fs0(void)
+{
+    out8(0x64u);
+    out8(0x8Bu);
+    out8(0x04u);
+    out8(0x25u);
+    out32(0u);
+}
+
+/* mov dword [rax], imm32 -> C7 00 id */
+static void emit_store_at_eax(uint32_t v)
+{
+    out8(0xC7u);
+    out8(0x00u);
+    out32(v);
+}
+
+/* mov ecx, [rax] -> 8B 08；mov [edi+disp8], ecx -> 89 4F dd */
+static void emit_load_ecx_at_eax(void)
+{
+    out8(0x8Bu);
+    out8(0x08u);
+}
+
+/* mov eax, [edi+disp8] -> 8B 47 dd */
+static void emit_load_eax_at_edi(uint8_t disp)
+{
+    out8(0x8Bu);
+    out8(0x47u);
+    out8(disp);
+}
+
+/* mov edi, eax -> 89 C7 */
+static void emit_mov_edi_eax(void)
+{
+    out8(0x89u);
+    out8(0xC7u);
+}
+
+/* add eax, imm32 -> 05 id */
+static void emit_add_eax(uint32_t v)
+{
+    out8(0x05u);
+    out32(v);
+}
+
+static void emit_store_ecx(uint8_t disp)
+{
+    out8(0x89u);
+    out8(0x4Fu);
+    out8(disp);
+}
+
+static void emit_syscall(void)
+{
+    out8(0x0Fu);
+    out8(0x05u);
+}
+
+static void emit_store_eax(uint8_t disp)
+{
+    out8(0x89u);
+    out8(0x47u);
+    out8(disp);
+}
+
+static void build_program(uint32_t msg_addr, uint32_t msg_len, uint32_t res_addr)
+{
+    g_pos = 0u;
+
+    /* write(msg, len) */
+    emit_mov_eax(ZH_SYS_WRITE);
+    emit_mov_edi(msg_addr);
+    emit_mov_esi(msg_len);
+    emit_syscall();
+
+    /* res[0] = write 返回值 */
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+
+    /* ticks() */
+    emit_mov_eax(ZH_SYS_TICKS);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(4u);
+
+    /* cpl()：必须返回 3，证明 syscall 真从 ring3 进来 */
+    emit_mov_eax(ZH_SYS_CPL);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(8u);
+
+    /* exit(0) */
+    emit_mov_eax(ZH_SYS_EXIT);
+    out8(0x31u);   /* xor edi, edi */
+    out8(0xFFu);
+    emit_syscall();
+}
+
+void syscall64_init(void)
+{
+    uint32_t lo;
+    uint32_t hi;
+    uint64_t efer;
+    uint64_t star;
+    uint64_t fmask = 0x44700u;  /* IF | DF | TF | AC | NT */
+
+    /* EFER.SCE = 1：允许 syscall/sysret */
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+    efer = ((uint64_t)hi << 32) | (uint64_t)lo;
+    efer |= 1ull;
+    __asm__ volatile("wrmsr" : : "c"(0xC0000080u), "a"((uint32_t)(efer & 0xFFFFFFFFu)),
+                     "d"((uint32_t)(efer >> 32)));
+
+    /* STAR：kernel CS = 0x08, user CS = 0x1B */
+    star = ((uint64_t)0x08u << 32) | ((uint64_t)0x1Bu << 48);
+    __asm__ volatile("wrmsr" : : "c"(0xC0000081u), "a"((uint32_t)(star & 0xFFFFFFFFu)),
+                     "d"((uint32_t)(star >> 32)));
+
+    /* LSTAR = syscall64_entry */
+    __asm__ volatile("wrmsr" : : "c"(0xC0000082u),
+                     "a"((uint32_t)((uint64_t)(uintptr_t)syscall64_entry & 0xFFFFFFFFu)),
+                     "d"((uint32_t)((uint64_t)(uintptr_t)syscall64_entry >> 32)));
+
+    /* FMASK：syscall 进入时自动清 IF/DF/TF/AC/NT */
+    __asm__ volatile("wrmsr" : : "c"(0xC0000084u), "a"((uint32_t)(fmask & 0xFFFFFFFFu)),
+                     "d"((uint32_t)(fmask >> 32)));
+
+    syscall64_kstack = tss_kernel_stack_top();
+}
+
+void syscall64_set_kstack(uint64_t top)
+{
+    syscall64_kstack = top;
+}
+
+/* [N3] Linux mmap：匿名映射只登记按需页；文件映射在调用时把内容拷进
+ * 新分配的物理页并直接建 PTE。两条都落第二个 2MB 堆窗口。 */
+/* [N4.2b2b2] ELF 的 .bss 在文件里没有内容，但文件后面还可能跟着别的段；
+ * 整文件 mmap 会把那些字节带进 BSS。按 PT_LOAD 的 p_memsz > p_filesz
+ * 把 BSS 尾巴清零，否则 libc 的 _IO_stdfile_1_lock 会读到调试字符串。 */
+static void zero_elf_bss(ramfs_node_t *node, uint64_t va, uint64_t off, uint64_t len)
+{
+    uint8_t eh[64];
+    uint8_t ph[64];
+    uint64_t got = 0u;
+    uint64_t phoff;
+    uint16_t phentsize;
+    uint16_t phnum;
+    uint32_t i;
+
+    if (off != 0u || len < 64u) {
+        return;
+    }
+    if (ramfs_node_read_at(node, 0u, eh, 64u, &got) != 0 || got < 64u) {
+        return;
+    }
+    if (eh[0] != 0x7Fu || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F' ||
+        eh[4] != 2u) {
+        return;
+    }
+    phoff = *(uint64_t *)(uintptr_t)(eh + 0x20);
+    phentsize = *(uint16_t *)(uintptr_t)(eh + 0x36);
+    phnum = *(uint16_t *)(uintptr_t)(eh + 0x38);
+    if (phentsize < 56u || phnum == 0u) {
+        return;
+    }
+    for (i = 0u; i < phnum; ++i) {
+        uint64_t vaddr;
+        uint64_t filesz;
+        uint64_t memsz;
+        uint64_t bss_start;
+        uint64_t bss_end;
+        uint64_t j;
+
+        if (ramfs_node_read_at(node, phoff + (uint64_t)i * phentsize,
+                               ph, 56u, &got) != 0 || got < 56u) {
+            return;
+        }
+        if (*(uint32_t *)(uintptr_t)(ph + 0) != 1u) {  /* PT_LOAD */
+            continue;
+        }
+        vaddr = *(uint64_t *)(uintptr_t)(ph + 16);
+        filesz = *(uint64_t *)(uintptr_t)(ph + 32);
+        memsz = *(uint64_t *)(uintptr_t)(ph + 40);
+        if (memsz <= filesz) {
+            continue;
+        }
+        bss_start = va + vaddr + filesz;
+        bss_end = va + vaddr + memsz;
+        if (bss_start < va) {
+            bss_start = va;
+        }
+        if (bss_end > va + len) {
+            bss_end = va + len;
+        }
+        for (j = bss_start; j < bss_end; ++j) {
+            *((uint8_t *)(uintptr_t)j) = 0u;
+        }
+    }
+}
+
+static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
+                           uint64_t flags, uint64_t fd, uint64_t off)
+{
+    uint64_t base;
+    uint64_t va;
+    uint64_t i;
+    uint64_t pages;
+    vmm_space_t *sp;
+    (void)addr;
+
+    if (g_lx_trace_on != 0) {
+        sh_print(SH_PLAIN, "  [lx mmap] addr=");
+        sh_print_u32(SH_PLAIN, (uint32_t)addr);
+        sh_print(SH_PLAIN, " len=");
+        sh_print_u32(SH_PLAIN, (uint32_t)len);
+        sh_print(SH_PLAIN, " prot=");
+        sh_print_u32(SH_PLAIN, (uint32_t)prot);
+        sh_print(SH_PLAIN, " flags=");
+        sh_print_u32(SH_PLAIN, (uint32_t)flags);
+        sh_print(SH_PLAIN, " fd=");
+        sh_print_u32(SH_PLAIN, (uint32_t)fd);
+        sh_print(SH_PLAIN, " off=");
+        sh_print_u32(SH_PLAIN, (uint32_t)off);
+        sh_newline();
+    }
+
+    if (len == 0u || len > VMM_HIGH_SPAN) {
+        return (uint64_t)-1;
+    }
+
+    sp = vmm_current_space_ptr();
+    if (sp == (vmm_space_t *)0) {
+        if ((flags & 0x20u) == 0u) {
+            return (uint64_t)-1;       /* 老路径没有按文件建页的能力 */
+        }
+        /* 老路径：没有独立地址空间，窗口 1MB 处整块可写。 */
+        base = task_user_window_current();
+        if (base == 0u) {
+            base = (uint64_t)(uintptr_t)g_win;
+        }
+        if (base == 0u || len > VMM_USER_SPAN - USER_MMAP_OFF) {
+            return (uint64_t)-1;
+        }
+        va = base + USER_MMAP_OFF;
+        for (i = 0u; i < len; ++i) {
+            ((uint8_t *)(uintptr_t)(va + i))[0] = 0u;
+        }
+        return va;
+    }
+
+    if ((flags & 0x20u) != 0u) {       /* MAP_ANONYMOUS */
+        uint64_t want = 0u;
+        uint32_t hprot = (uint32_t)(prot & 0x7u);   /* READ/WRITE/EXEC */
+        if ((prot & 0x2u) != 0u) {     /* PROT_WRITE */
+            want |= VMM_WANT_WRITE;
+        }
+        if ((flags & 0x10u) != 0u && addr != 0u) {
+            if (addr >= VMM_HIGH_BASE) {
+                /* [N5.2d] 高区 MAP_FIXED：Chrome/V8 在 1TB 保留区里切子段。 */
+                return vmm_high_map_fixed(sp, addr, len, hprot);
+            }
+            if ((addr & (VMM_PAGE_SIZE - 1u)) != 0u ||
+                addr < VMM_USER_BASE ||
+                addr + len > VMM_USER_BASE + VMM_USER_TOTAL_SPAN) {
+                return (uint64_t)-1;
+            }
+            if (vmm_space_want(sp, addr, len, want) != 0) {
+                return (uint64_t)-1;
+            }
+            return addr;
+        }
+        /* 大块或高地址提示走 2TB 懒映射区；小 mmap 仍留在低 1GB，保持旧行为。 */
+        if (addr >= VMM_HIGH_BASE || len > VMM_USER_HEAP_SPAN) {
+            va = vmm_high_alloc(sp, len, hprot);
+            return va;
+        }
+        va = vmm_heap_alloc(sp, len, want);
+        if (va == 0u) {
+            va = vmm_high_alloc(sp, len, hprot);   /* 低堆用尽后自动上高区 */
+        }
+        return (va == 0u) ? (uint64_t)-1 : va;
+    }
+
+    /* 文件映射：fd 必须有效，长度按页切，每页从文件 off+i*4K 拷内容。 */
+    {
+        zfile_t *tab = task_current_fds();
+        ramfs_node_t *node;
+        uint64_t size;
+        uint64_t got;
+        uint64_t copy;
+        uint64_t pa;
+        lx_mmap_log_t *ml = &g_mmap_log[g_mmap_log_pos % 8u];
+        int writable = 1;   /* ld.so 会对文件映射做重定位写入；本版先全部可写 */
+
+        ++g_mmap_log_pos;
+        ml->addr = addr; ml->len = len; ml->prot = prot; ml->flags = flags;
+        ml->fd = fd; ml->off = off; ml->ret = (uint64_t)-1;
+        ml->htop = (sp != (vmm_space_t *)0) ? sp->heap_top : 0u;
+
+        if (tab == (zfile_t *)0 || fd >= ZH_MAX_FDS || tab[fd].used == 0u ||
+            tab[fd].node == (void *)0) {
+            return (uint64_t)-1;
+        }
+        node = (ramfs_node_t *)tab[fd].node;
+        if (node->type != RAMFS_FILE) {
+            return (uint64_t)-1;
+        }
+        size = node->size;
+        if (g_lx_trace_on != 0) {
+            sh_print(SH_PLAIN, "  [lx mmap file] size=");
+            sh_print_u32(SH_PLAIN, (uint32_t)size);
+            sh_print(SH_PLAIN, " heap_top=");
+            sh_print_u32(SH_PLAIN, (uint32_t)sp->heap_top);
+        }
+        if ((flags & 0x10u) != 0u && addr != 0u) {
+            /* MAP_FIXED：ld.so 用这个把同一张 .so 的各个段拼在同一个基址上。
+             * 以前忽略 addr 会把段拆散，重定位后跳进数据段，表现为 GP。 */
+            if (addr >= VMM_HIGH_BASE) {
+                if (vmm_high_map_fixed(sp, addr, len, 0x3u) == 0u) {
+                    return (uint64_t)-1;
+                }
+                va = addr;
+            } else {
+                if ((addr & (VMM_PAGE_SIZE - 1u)) != 0u ||
+                    addr < VMM_USER_BASE ||
+                    addr + len > VMM_USER_BASE + VMM_USER_TOTAL_SPAN) {
+                    return (uint64_t)-1;
+                }
+                va = addr;
+            }
+        } else {
+            va = vmm_heap_alloc(sp, len, writable ? VMM_WANT_WRITE : 0u);
+            if (va == 0u) {
+                va = vmm_high_alloc(sp, len, 0x3u);  /* 大文件映射上高区 */
+            }
+        }
+        if (g_lx_trace_on != 0) {
+            sh_print(SH_PLAIN, " va=");
+            sh_print_u32(SH_PLAIN, (uint32_t)va);
+            sh_newline();
+        }
+        if (va == 0u) {
+            return (uint64_t)-1;
+        }
+        if (va == 0u) {
+            return (uint64_t)-1;
+        }
+        pages = (len + VMM_PAGE_SIZE - 1u) / VMM_PAGE_SIZE;
+        for (i = 0u; i < pages; ++i) {
+            pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+            if (pa == 0u) {
+                return (uint64_t)-1;
+            }
+            for (got = 0u; got < VMM_PAGE_SIZE; ++got) {
+                ((uint8_t *)(uintptr_t)pa)[got] = 0u;
+            }
+            copy = 0u;
+            if (off + i * VMM_PAGE_SIZE < size) {
+                copy = size - (off + i * VMM_PAGE_SIZE);
+                if (copy > VMM_PAGE_SIZE) {
+                    copy = VMM_PAGE_SIZE;
+                }
+                (void)ramfs_node_read_at(node, off + i * VMM_PAGE_SIZE,
+                                         (uint8_t *)(uintptr_t)pa, copy, &got);
+            }
+            if (vmm_map_4k(sp, va + i * VMM_PAGE_SIZE, pa, writable) != 0) {
+                return (uint64_t)-1;
+            }
+        }
+        zero_elf_bss(node, va, off, len);
+        ml->ret = va;
+        return va;
+    }
+}
+
+static uint64_t linux_munmap(uint64_t va, uint64_t len)
+{
+    vmm_space_t *sp = vmm_current_space_ptr();
+    if (g_lx_trace_on != 0) {
+        sh_print(SH_PLAIN, "  [lx munmap] va=");
+        sh_print_u32(SH_PLAIN, (uint32_t)va);
+        sh_print(SH_PLAIN, " len=");
+        sh_print_u32(SH_PLAIN, (uint32_t)len);
+        sh_newline();
+    }
+    if (sp == (vmm_space_t *)0) {
+        return 0u;
+    }
+    return (vmm_unmap_range(sp, va, len) == 0) ? 0u : (uint64_t)-1;
+}
+
+/* [N3] Linux 文件号：openat/lseek/getdents64/statx 都落在现有 ramfs + fd 表上。 */
+#define LX_AT_FDCWD   ((uint64_t)-100)
+/* C 的 int 参数在 x86-64 上只写 edi，零扩展成 0x00000000FFFFFF9C；
+ * 不能拿 64 位 -100 直接比，否则 AT_FDCWD 永远被当成非法 dirfd。 */
+#define LX_AT_FDCWD32 0xFFFFFF9Cu
+#define LX_O_CREAT    0x40u
+#define LX_O_TRUNC    0x200u
+#define LX_O_DIRECTORY 0x10000u
+
+static int lx_str_eq(const char *a, const char *b)
+{
+    uint32_t i = 0u;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+        ++i;
+    }
+    return (a[i] == '\0' && b[i] == '\0') ? 1 : 0;
+}
+
+/* [N3] /proc/self/maps：先给一个够 glibc/Chromium 探针解析的最小合成文件。
+ * 真实值等进程页表统计接进来后再动态生成；这里至少格式与权限位是对的。 */
+static uint64_t linux_proc_maps_fd(zfile_t *tab)
+{
+    static const char maps[] =
+        "0040000000-0040001000 r-xp 00000000 00:00 0 [code]\n"
+        "00401ff000-0040200000 rw-p 00000000 00:00 0 [stack]\n"
+        "0040200000-0040201000 rw-p 00000000 00:00 0 [heap]\n";
+    int fd;
+    ramfs_node_t *node;
+
+    fd = file_create_anon(tab, ZH_MAX_FDS);
+    if (fd < 0) {
+        return (uint64_t)-1;
+    }
+    node = (ramfs_node_t *)tab[fd].node;
+    if (ramfs_node_append(node, (const uint8_t *)maps, sizeof(maps) - 1u)
+        != RAMFS_OK) {
+        (void)file_close(tab, ZH_MAX_FDS, fd);
+        return (uint64_t)-1;
+    }
+    tab[fd].off = 0u;
+    return (uint64_t)fd;
+}
+
+static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
+                             uint64_t mode)
+{
+    char path[128];
+    zfile_t *tab = task_current_fds();
+    int fd;
+    (void)mode;
+
+    if (tab == (zfile_t *)0 ||
+        ((uint32_t)dirfd != LX_AT_FDCWD32 && dirfd != 0u)) {
+        return (uint64_t)-1;
+    }
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-1;
+    }
+    if (g_lx_trace_on != 0) {
+        sh_print(SH_PLAIN, "  [lx open] ");
+        sh_println(SH_PLAIN, path);
+    }
+    if (lx_str_eq(path, "/proc/self/maps")) {
+        return linux_proc_maps_fd(tab);
+    }
+    if ((flags & LX_O_DIRECTORY) != 0u) {
+        return (uint64_t)file_open_dir(tab, ZH_MAX_FDS, path);
+    }
+    fd = file_open(tab, ZH_MAX_FDS, path);
+    if (fd >= 0) {
+        if ((flags & LX_O_TRUNC) != 0u) {
+            (void)file_close(tab, ZH_MAX_FDS, fd);
+            return (uint64_t)file_creat(tab, ZH_MAX_FDS, path);
+        }
+        return (uint64_t)fd;
+    }
+    if ((flags & LX_O_CREAT) != 0u) {
+        return (uint64_t)file_creat(tab, ZH_MAX_FDS, path);
+    }
+    return (uint64_t)-1;
+}
+
+static uint64_t linux_write(uint64_t fd, uint64_t buf_ptr, uint64_t len)
+{
+    zfile_t *tab = task_current_fds();
+    uint8_t buf[4096];
+    uint64_t want = len;
+
+    if (want == 0u) {
+        return 0u;
+    }
+    if (want > sizeof(buf)) {
+        want = sizeof(buf);
+    }
+    if (tab == (zfile_t *)0 || syscall_copy_from_user(buf_ptr, buf, want) != 0) {
+        return (uint64_t)-1;
+    }
+    return (uint64_t)file_append(tab, ZH_MAX_FDS, (int)fd, buf, want);
+}
+
+static uint64_t linux_lseek(uint64_t fd, uint64_t off, uint64_t whence)
+{
+    zfile_t *tab = task_current_fds();
+    int64_t base;
+    int64_t pos;
+
+    if (tab == (zfile_t *)0 || fd >= ZH_MAX_FDS || tab[fd].used == 0u ||
+        tab[fd].node == (void *)0) {
+        return (uint64_t)-1;
+    }
+    if (whence == 0u) {
+        base = 0;
+    } else if (whence == 1u) {
+        base = (int64_t)tab[fd].off;
+    } else if (whence == 2u) {
+        base = (int64_t)file_size(tab, ZH_MAX_FDS, (int)fd);
+    } else {
+        return (uint64_t)-1;
+    }
+    pos = base + (int64_t)off;
+    if (pos < 0) {
+        return (uint64_t)-1;
+    }
+    tab[fd].off = (uint64_t)pos;
+    return (uint64_t)pos;
+}
+
+static uint64_t linux_clock_gettime(uint64_t clock_id, uint64_t tp_ptr)
+{
+    int64_t ts[2];
+    uint64_t ticks = pit_get_ticks();
+
+    /* CLOCK_REALTIME=0, MONOTONIC=1, MONOTONIC_RAW=4；本版没有 RTC 校准，
+     * 统一用 PIT 100Hz 的 uptime，先让 glibc 的时钟调用返回成功。 */
+    if (clock_id > 4u || tp_ptr == 0u) {
+        return (uint64_t)-1;
+    }
+    ts[0] = (int64_t)(ticks / 100u);
+    ts[1] = (int64_t)((ticks % 100u) * 10000000u);
+    if (syscall_copy_to_user(tp_ptr, (const uint8_t *)ts, sizeof(ts)) != 0) {
+        return (uint64_t)-1;
+    }
+    return 0u;
+}
+
+struct lx_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_nlink;
+    uint32_t st_mode;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint32_t pad0;
+    uint64_t st_rdev;
+    uint64_t st_size;
+    uint64_t st_blksize;
+    uint64_t st_blocks;
+    uint64_t st_atime;
+    uint64_t st_atime_nsec;
+    uint64_t st_mtime;
+    uint64_t st_mtime_nsec;
+    uint64_t st_ctime;
+    uint64_t st_ctime_nsec;
+    uint64_t reserved[3];
+};
+
+/* [N4.2b2b2] pread64：按显式 offset 读，不能动 fd 的 read 偏移。
+ * ld.so 用它先读 ELF 头，再决定 mmap 哪些段。 */
+static uint8_t g_pread_buf[4096];
+
+void syscall64_mmap_log_reset(void)
+{
+    g_mmap_log_pos = 0u;
+}
+
+void syscall64_mmap_dump(void)
+{
+    uint32_t i;
+    uint32_t n = (g_mmap_log_pos > 8u) ? 8u : g_mmap_log_pos;
+    sh_println(SH_PLAIN, "  [mmap log] addr/len/prot/flags/fd/off -> ret (htop)");
+    for (i = 0u; i < n; ++i) {
+        const lx_mmap_log_t *e = &g_mmap_log[i];
+        sh_print(SH_PLAIN, "   ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->addr);
+        sh_print(SH_PLAIN, " ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->len);
+        sh_print(SH_PLAIN, " ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->prot);
+        sh_print(SH_PLAIN, " ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->flags);
+        sh_print(SH_PLAIN, " ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->fd);
+        sh_print(SH_PLAIN, " ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->off);
+        sh_print(SH_PLAIN, " -> ");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->ret);
+        sh_print(SH_PLAIN, " (");
+        sh_print_u32(SH_PLAIN, (uint32_t)e->htop);
+        sh_print(SH_PLAIN, ")");
+        sh_newline();
+    }
+}
+
+static uint64_t linux_pread64(uint64_t fd_arg, uint64_t buf_ptr, uint64_t len,
+                              uint64_t off)
+{
+    zfile_t *tab = task_current_fds();
+    uint64_t got;
+    uint64_t want = len;
+    uint64_t i;
+
+    if (tab == (zfile_t *)0 || buf_ptr == 0u) {
+        return (uint64_t)-1;
+    }
+    if (want > 4096u) {
+        want = 4096u;
+    }
+    got = (uint64_t)file_read_at(tab, ZH_MAX_FDS, (int)fd_arg, g_pread_buf, want, off);
+    if ((int64_t)got < 0) {
+        return (uint64_t)-1;
+    }
+    for (i = 0u; i < got; ++i) {
+        if (!syscall_user_ptr_ok(buf_ptr + i, 1u)) {
+            return (uint64_t)-1;
+        }
+        *((char *)(uintptr_t)(buf_ptr + i)) = (char)g_pread_buf[i];
+    }
+    return got;
+}
+
+/* [N4.2b2b2] ld.so 会先 newfstatat 检查 libc/ld.so 路径，再 openat+mmap。
+ * 这一版按 Linux x86_64 的 struct stat 偏移填最小字段。 */
+static uint64_t linux_newfstatat(uint64_t dirfd, uint64_t path_ptr,
+                                 uint64_t st_ptr, uint64_t flags)
+{
+    char path[128];
+    ramfs_node_t *node;
+    struct lx_stat st;
+    uint64_t i;
+    (void)flags;
+
+    if ((uint32_t)dirfd != LX_AT_FDCWD32 || path_ptr == 0u || st_ptr == 0u) {
+        return (uint64_t)-1;
+    }
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-1;
+    }
+    if (g_lx_trace_on != 0) {
+        sh_print(SH_PLAIN, "  [lx stat] ");
+        sh_println(SH_PLAIN, path);
+    }
+    node = ramfs_lookup(path);
+    if (node == (ramfs_node_t *)0) {
+        return (uint64_t)-1;
+    }
+    for (i = 0u; i < sizeof(st); ++i) {
+        ((uint8_t *)(void *)&st)[i] = 0u;
+    }
+    st.st_dev = 1u;
+    st.st_ino = (uint64_t)(uintptr_t)node;
+    st.st_nlink = (node->type == RAMFS_DIR) ? 2u : 1u;
+    st.st_mode = (node->type == RAMFS_FILE) ? 0100644u : 0040755u;
+    st.st_size = (node->type == RAMFS_FILE) ? node->size : 0u;
+    st.st_blksize = 4096u;
+    st.st_blocks = (st.st_size + 511u) / 512u;
+    if (syscall_copy_to_user(st_ptr, (const uint8_t *)(const void *)&st,
+                             sizeof(st)) != 0) {
+        return (uint64_t)-1;
+    }
+    return 0u;
+}
+
+static uint64_t linux_statx(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
+                            uint64_t mask, uint64_t buf_ptr)
+{
+    char path[128];
+    ramfs_node_t *node;
+    uint8_t st[256];
+    uint64_t i;
+    uint64_t size;
+    uint32_t mode;
+    int rc;
+    (void)flags;
+    (void)mask;
+
+    if ((uint32_t)dirfd != LX_AT_FDCWD32 || buf_ptr == 0u) {
+        return (uint64_t)-1;
+    }
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-1;
+    }
+    node = ramfs_lookup(path);
+    if (node == (ramfs_node_t *)0) {
+        return (uint64_t)-1;
+    }
+    size = (node->type == RAMFS_FILE) ? node->size : 0u;
+    mode = (node->type == RAMFS_FILE) ? 0100644u : 0040755u;   /* 八进制字面量 */
+    for (i = 0u; i < sizeof(st); ++i) {
+        st[i] = 0u;
+    }
+    /* 按 Linux struct statx 的字段偏移直接填；这是 ABI，不能用内核结构体想当然。 */
+    *(uint32_t *)(uintptr_t)(st + 0u) = 0x7FFu;       /* stx_mask */
+    *(uint32_t *)(uintptr_t)(st + 4u) = 4096u;        /* stx_blksize */
+    *(uint32_t *)(uintptr_t)(st + 16u) = 1u;          /* stx_nlink */
+    *(uint32_t *)(uintptr_t)(st + 20u) = 0u;          /* stx_uid */
+    *(uint32_t *)(uintptr_t)(st + 24u) = 0u;          /* stx_gid */
+    *(uint16_t *)(uintptr_t)(st + 28u) = (uint16_t)mode;
+    *(uint64_t *)(uintptr_t)(st + 32u) = (uint64_t)(uintptr_t)node;
+    *(uint64_t *)(uintptr_t)(st + 40u) = size;
+    *(uint64_t *)(uintptr_t)(st + 48u) = (size + 511u) / 512u;
+    *(uint64_t *)(uintptr_t)(st + 56u) = 0u;
+    if (syscall_copy_to_user(buf_ptr, st, sizeof(st)) != 0) {
+        return (uint64_t)-1;
+    }
+    rc = 0;
+    return (uint64_t)rc;
+}
+
+struct lx_dirent64 {
+    uint64_t ino;
+    int64_t off;
+    uint16_t reclen;
+    uint8_t type;
+    char name[64];
+} __attribute__((packed));
+
+static uint64_t linux_getdents64(uint64_t fd, uint64_t buf_ptr, uint64_t count)
+{    zfile_t *tab = task_current_fds();
+    ramfs_node_t *dir;
+    ramfs_node_t *child;
+    uint64_t index;
+    uint64_t written = 0u;
+    struct lx_dirent64 ent;
+    uint32_t reclen;
+    uint32_t name_len;
+    uint64_t i;
+
+    if (tab == (zfile_t *)0 || fd >= ZH_MAX_FDS || tab[fd].used == 0u ||
+        tab[fd].node == (void *)0 || count == 0u) {
+        return (uint64_t)-1;
+    }
+    dir = (ramfs_node_t *)tab[fd].node;
+    if (dir->type != RAMFS_DIR) {
+        return (uint64_t)-1;
+    }
+    index = tab[fd].off;
+    for (child = dir->children; child != (ramfs_node_t *)0 && index > 0u;
+         child = child->next) {
+        --index;
+    }
+    while (child != (ramfs_node_t *)0) {
+        name_len = 0u;
+        while (child->name[name_len] != '\0' && name_len < 63u) {
+            ++name_len;
+        }
+        reclen = (uint32_t)((19u + name_len + 7u) & ~7u);
+        if (written + reclen > count) {
+            break;
+        }
+        for (i = 0u; i < sizeof(ent); ++i) {
+            ((uint8_t *)&ent)[i] = 0u;
+        }
+        ent.ino = tab[fd].off + 1u;
+        ent.off = (int64_t)(tab[fd].off + 1u);
+        ent.reclen = (uint16_t)reclen;
+        ent.type = (child->type == RAMFS_DIR) ? 4u : 8u;
+        for (i = 0u; i < name_len; ++i) {
+            ent.name[i] = child->name[i];
+        }
+        if (syscall_copy_to_user(buf_ptr + written, (const uint8_t *)&ent,
+                                 reclen) != 0) {
+            return (uint64_t)-1;
+        }
+        written += reclen;
+        tab[fd].off += 1u;
+        child = child->next;
+    }
+    return written;
+}
+
+static uint64_t linux_memfd_create(uint64_t name_ptr, uint64_t flags)
+{
+    zfile_t *tab = task_current_fds();
+    (void)name_ptr;
+    (void)flags;
+    if (tab == (zfile_t *)0) {
+        return (uint64_t)-1;
+    }
+    return (uint64_t)file_create_anon(tab, ZH_MAX_FDS);
+}
+
+/* [N5.3] execve(path, argv, envp)：Linux 59。
+ * 与老 sys_exec 的差别：走真正的 Linux 初始栈（argc/argv/envp/auxv），
+ * 动态 ELF 的 PT_INTERP 会被装进新地址空间，然后从 ld.so 入口起跑。 */
+#define LX_EXEC_MAX_ARGS 32u
+#define LX_EXEC_ARG_MAX  255u
+#define LX_EXEC_MAX_BYTES (64u * 1024u)
+
+static uint8_t g_execve_buf[LX_EXEC_MAX_BYTES];
+static char g_execve_argv_buf[LX_EXEC_MAX_ARGS][LX_EXEC_ARG_MAX + 1u];
+static char g_execve_envp_buf[LX_EXEC_MAX_ARGS][LX_EXEC_ARG_MAX + 1u];
+static char *g_execve_argv[LX_EXEC_MAX_ARGS];
+static char *g_execve_envp[LX_EXEC_MAX_ARGS];
+
+static int copy_user_path(uint64_t ptr, char *dst, uint32_t cap)
+{
+    uint32_t i;
+
+    if (!syscall_user_ptr_ok(ptr, 1u)) {
+        return -1;
+    }
+    for (i = 0u; i < cap - 1u; ++i) {
+        if (!syscall_user_ptr_ok(ptr + i, 1u)) {
+            return -1;
+        }
+        dst[i] = *((const char *)(uintptr_t)(ptr + i));
+        if (dst[i] == '\0') {
+            return (i == 0u) ? -1 : 0;
+        }
+    }
+    dst[cap - 1u] = '\0';
+    return 0;
+}
+
+static int copy_user_vec(uint64_t vec_ptr, char (*buf)[LX_EXEC_ARG_MAX + 1u],
+                         char **out, uint32_t max)
+{
+    uint32_t n = 0u;
+
+    if (vec_ptr == 0u) {
+        return 0;
+    }
+    while (n < max) {
+        uint64_t s;
+        uint32_t j;
+
+        if (!syscall_user_ptr_ok(vec_ptr + (uint64_t)n * 8u, 8u)) {
+            return -1;
+        }
+        s = *(const uint64_t *)(uintptr_t)(vec_ptr + (uint64_t)n * 8u);
+        if (s == 0u) {
+            break;
+        }
+        if (!syscall_user_ptr_ok(s, 1u)) {
+            return -1;
+        }
+        for (j = 0u; j < LX_EXEC_ARG_MAX; ++j) {
+            if (!syscall_user_ptr_ok(s + j, 1u)) {
+                return -1;
+            }
+            buf[n][j] = *((const char *)(uintptr_t)(s + j));
+            if (buf[n][j] == '\0') {
+                break;
+            }
+        }
+        buf[n][LX_EXEC_ARG_MAX] = '\0';
+        out[n] = buf[n];
+        ++n;
+    }
+    return (int)n;
+}
+
+static uint64_t linux_execve(struct regs *r, uint64_t path_ptr,
+                             uint64_t argv_ptr, uint64_t envp_ptr)
+{
+    char path[128];
+    uint64_t len = 0u;
+    elf_image_t img;
+    int argn;
+    int envn;
+
+    if (copy_user_path(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-1;
+    }
+    if (argn = copy_user_vec(argv_ptr, g_execve_argv_buf,
+                             g_execve_argv, LX_EXEC_MAX_ARGS),
+        argn < 0) {
+        return (uint64_t)-1;
+    }
+    if (envn = copy_user_vec(envp_ptr, g_execve_envp_buf,
+                             g_execve_envp, LX_EXEC_MAX_ARGS),
+        envn < 0) {
+        return (uint64_t)-1;
+    }
+    if (ramfs_read_file(path, g_execve_buf, LX_EXEC_MAX_BYTES, &len) != RAMFS_OK) {
+        return (uint64_t)-1;
+    }
+    if (task_exec_verbose_enabled()) {
+        sh_print(SH_PLAIN, "[kernel] execve path=");
+        sh_print(SH_PLAIN, path);
+        sh_print(SH_PLAIN, " argc=");
+        sh_print_u32(SH_PLAIN, (uint32_t)argn);
+        sh_print(SH_PLAIN, " argv0=");
+        sh_print(SH_PLAIN, (argn > 0) ? g_execve_argv[0] : "(none)");
+        sh_newline();
+    }
+    if (task_exec_current_linux(r, g_execve_buf, len, &img,
+                                g_execve_argv, (uint32_t)argn,
+                                g_execve_envp, (uint32_t)envn) != 0) {
+        return (uint64_t)-1;
+    }
+    return 0u;
+}
+
+/* [N5.4a] BSD socket 一组。底层是 drivers/http.c 的同步 TCP，单链路，
+ * 语义取舍见 kernel/socket.c 顶部注释。 */
+static int lx_sock_id_from_fd(uint64_t fd)
+{
+    zfile_t *tab = task_current_fds();
+    void *node = (void *)0;
+    int id;
+
+    if (file_fd_kind(tab, ZH_MAX_FDS, (int)fd, &node) != ZH_FD_SOCKET) {
+        return -1;
+    }
+    id = socket_id_of(node);
+    return id;
+}
+
+static uint64_t linux_socket(uint64_t domain, uint64_t type, uint64_t protocol)
+{
+    zfile_t *tab = task_current_fds();
+    int sid;
+    int fd;
+    int base = (int)(type & 0xFu);     /* 低 4 位是真正的 type，其余是 SOCK_CLOEXEC 等标志 */
+
+    (void)protocol;
+    if (domain != 2u) {
+        return (uint64_t)-97;          /* EAFNOSUPPORT：只支持 AF_INET */
+    }
+    /* glibc 的 DNS 解析器实际传的是 SOCK_DGRAM|SOCK_CLOEXEC(0x80000)，
+     * 早期版本只认 type==2，socket() 直接 EPROTONOSUPPORT，
+     * 表现是 getaddrinfo 返回 -2 且内核侧连一个 socket 都没建。 */
+    if (base != 1 && base != 2) {
+        return (uint64_t)-94;          /* EPROTONOSUPPORT：只支持 STREAM/DGRAM */
+    }
+    sid = socket_alloc((base == 1) ? ZH_SOCK_STREAM : ZH_SOCK_DGRAM);
+    if (sid < 0) {
+        return (uint64_t)-24;          /* EMFILE */
+    }
+    fd = file_alloc_socket(tab, ZH_MAX_FDS, socket_at(sid));
+    if (fd < 0) {
+        socket_close(sid);
+        return (uint64_t)-24;
+    }
+    return (uint64_t)(uint32_t)fd;
+}
+
+/* [N5.4b] 从用户态 sockaddr_in 里取 IPv4 + 端口。 */
+static int lx_sockaddr_in(uint64_t addr, uint64_t len, uint8_t ip[4],
+                          uint16_t *port)
+{
+    uint16_t be;
+
+    if (addr == 0u || len < 16u || !syscall_user_ptr_ok(addr, 16u)) {
+        return -1;
+    }
+    be = (uint16_t)((uint16_t)(*(uint8_t *)(uintptr_t)(addr + 2u)) |
+                    ((uint16_t)(*(uint8_t *)(uintptr_t)(addr + 3u)) << 8));
+    *port = (uint16_t)((be >> 8) | (be << 8));   /* 网络序 -> 主机序 */
+    ip[0] = *(uint8_t *)(uintptr_t)(addr + 4u);
+    ip[1] = *(uint8_t *)(uintptr_t)(addr + 5u);
+    ip[2] = *(uint8_t *)(uintptr_t)(addr + 6u);
+    ip[3] = *(uint8_t *)(uintptr_t)(addr + 7u);
+    return 0;
+}
+
+static uint64_t linux_connect(uint64_t fd, uint64_t addr, uint64_t len)
+{
+    int id = lx_sock_id_from_fd(fd);
+    uint8_t ip[4];
+    uint16_t port;
+
+    if (id < 0) {
+        return (uint64_t)-9;           /* EBADF */
+    }
+    if (lx_sockaddr_in(addr, len, ip, &port) != 0) {
+        return (uint64_t)-22;          /* EINVAL */
+    }
+    return (uint64_t)(int64_t)socket_connect(id, ip, port);
+}
+
+static uint64_t linux_bind(uint64_t fd, uint64_t addr, uint64_t len)
+{
+    int id = lx_sock_id_from_fd(fd);
+    uint8_t ip[4];
+    uint16_t port;
+
+    if (id < 0) {
+        return (uint64_t)-9;
+    }
+    if (lx_sockaddr_in(addr, len, ip, &port) != 0) {
+        return (uint64_t)-22;
+    }
+    return (uint64_t)(int64_t)socket_bind(id, ip, port);
+}
+
+static uint64_t linux_sendto(uint64_t fd, uint64_t buf, uint64_t len,
+                             uint64_t flags, uint64_t addr, uint64_t alen)
+{
+    int id = lx_sock_id_from_fd(fd);
+    zh_sock_t *s;
+
+    (void)flags;
+    if (id < 0) {
+        return (uint64_t)-9;
+    }
+    if (buf == 0u || len == 0u || !syscall_user_ptr_ok(buf, len)) {
+        return (uint64_t)-14;          /* EFAULT */
+    }
+    s = socket_at(id);
+    if (s == (zh_sock_t *)0) {
+        return (uint64_t)-9;
+    }
+    if (s->type == ZH_SOCK_DGRAM) {
+        uint8_t ip[4];
+        uint16_t port;
+        if (lx_sockaddr_in(addr, alen, ip, &port) == 0) {
+            return (uint64_t)(int64_t)socket_send_dgram(
+                id, ip, port, (const uint8_t *)(uintptr_t)buf, (uint32_t)len);
+        }
+        if (addr != 0u) {
+            return (uint64_t)-22;
+        }
+        return (uint64_t)(int64_t)socket_send(id, (const uint8_t *)(uintptr_t)buf,
+                                              (uint32_t)len);
+    }
+    return (uint64_t)(int64_t)socket_send(id, (const uint8_t *)(uintptr_t)buf,
+                                          (uint32_t)len);
+}
+
+static uint64_t linux_recvfrom(uint64_t fd, uint64_t buf, uint64_t len,
+                               uint64_t flags, uint64_t addr, uint64_t alen_ptr)
+{
+    int id = lx_sock_id_from_fd(fd);
+    zh_sock_t *s;
+    int n;
+    uint8_t src[4];
+    uint16_t sport = 0u;
+
+    (void)flags;
+    if (id < 0) {
+        return (uint64_t)-9;
+    }
+    if (buf == 0u || len == 0u || !syscall_user_ptr_ok(buf, len)) {
+        return (uint64_t)-14;
+    }
+    s = socket_at(id);
+    if (s == (zh_sock_t *)0) {
+        return (uint64_t)-9;
+    }
+    if (s->type == ZH_SOCK_DGRAM) {
+        uint16_t be;
+        n = socket_recv_dgram(id, (uint8_t *)(uintptr_t)buf, (uint32_t)len, 1500u,
+                              src, &sport);
+        if (n < 0) {
+            return (uint64_t)-11;      /* EAGAIN：这次没收到 */
+        }
+        if (addr != 0u && syscall_user_ptr_ok(addr, 16u)) {
+            *(uint16_t *)(uintptr_t)addr = 2u;                 /* AF_INET */
+            be = (uint16_t)((sport >> 8) | (sport << 8));
+            *(uint16_t *)(uintptr_t)(addr + 2u) = be;
+            *(uint8_t *)(uintptr_t)(addr + 4u) = src[0];
+            *(uint8_t *)(uintptr_t)(addr + 5u) = src[1];
+            *(uint8_t *)(uintptr_t)(addr + 6u) = src[2];
+            *(uint8_t *)(uintptr_t)(addr + 7u) = src[3];
+        }
+        if (alen_ptr != 0u && syscall_user_ptr_ok(alen_ptr, 4u)) {
+            *(uint32_t *)(uintptr_t)alen_ptr = 16u;
+        }
+        return (uint64_t)(uint32_t)n;
+    }
+    n = socket_recv(id, (uint8_t *)(uintptr_t)buf, (uint32_t)len, 1500u);
+    if (n < 0) {
+        return (uint64_t)-11;          /* EAGAIN：这次没收到 */
+    }
+    if (alen_ptr != 0u && syscall_user_ptr_ok(alen_ptr, 4u)) {
+        *(uint32_t *)(uintptr_t)alen_ptr = 0u;
+    }
+    return (uint64_t)(uint32_t)n;
+}
+
+static uint64_t linux_shutdown(uint64_t fd, uint64_t how)
+{
+    int id = lx_sock_id_from_fd(fd);
+
+    (void)how;
+    if (id < 0) {
+        return (uint64_t)-9;
+    }
+    return (uint64_t)(int64_t)socket_shutdown(id);
+}
+
+/* [N5.4b] poll/select：glibc 的 DNS 解析器在 send_dg 里必须能等“可读”，
+ * 没有这两个调用会直接 ENOSYS 失败。
+ * 只处理 socket fd：DGRAM 靠 socket_ready() 真收一个报文进槽内缓冲，
+ * STREAM 一律报可读（recv 自己会等）。其它 fd 按“文件可读、可写”处理。
+ */
+
+#define LX_POLLIN  0x001u
+#define LX_POLLOUT 0x004u
+#define LX_POLLERR 0x008u
+
+/* [N5.4c] epoll 实例与 eventfd 表。
+ * Linux 里 epoll fd / eventfd fd 都是普通 fd；这里没有真正的 fd 表槽，
+ * 用高位编号区分：真实 fd 都是小整数，不会撞。 */
+#define LX_EPOLL_FD_BASE   0x5e000000u
+#define LX_EVENTFD_FD_BASE 0x5f000000u
+#define LX_MAX_EPOLL       8
+#define LX_MAX_EPOLL_ITEMS 32
+#define LX_MAX_EVENTFD     8
+
+typedef struct {
+    int used;
+    int n;
+    int fd[LX_MAX_EPOLL_ITEMS];
+    uint32_t ev[LX_MAX_EPOLL_ITEMS];
+    uint64_t data[LX_MAX_EPOLL_ITEMS];
+} lx_epoll_t;
+
+static lx_epoll_t g_epolls[LX_MAX_EPOLL];
+
+typedef struct {
+    int used;
+    uint64_t count;
+} lx_eventfd_t;
+
+static lx_eventfd_t g_efds[LX_MAX_EVENTFD];
+
+static int lx_epoll_idx(uint64_t fd)
+{
+    uint64_t off;
+
+    if (fd < (uint64_t)LX_EPOLL_FD_BASE) {
+        return -1;
+    }
+    off = fd - (uint64_t)LX_EPOLL_FD_BASE;
+    if (off >= (uint64_t)LX_MAX_EPOLL || g_epolls[off].used == 0) {
+        return -1;
+    }
+    return (int)off;
+}
+
+static int lx_eventfd_idx(uint64_t fd)
+{
+    uint64_t off;
+
+    if (fd < (uint64_t)LX_EVENTFD_FD_BASE) {
+        return -1;
+    }
+    off = fd - (uint64_t)LX_EVENTFD_FD_BASE;
+    if (off >= (uint64_t)LX_MAX_EVENTFD || g_efds[off].used == 0) {
+        return -1;
+    }
+    return (int)off;
+}
+
+/* 给一个 fd 算 poll 语义的 revents（poll / select / epoll 共用）。 */
+static uint16_t lx_fd_revents(int fd, uint16_t events)
+{
+    uint16_t revents = 0u;
+    int sid;
+    int eid;
+    int epid;
+
+    if (fd < 0) {
+        return 0u;
+    }
+    eid = lx_eventfd_idx((uint64_t)(uint32_t)fd);
+    if (eid >= 0) {
+        if ((events & LX_POLLIN) != 0u && g_efds[eid].count != 0u) {
+            revents |= LX_POLLIN;
+        }
+        if ((events & LX_POLLOUT) != 0u) {
+            revents |= LX_POLLOUT;
+        }
+        return revents;
+    }
+    epid = lx_epoll_idx((uint64_t)(uint32_t)fd);
+    if (epid >= 0) {
+        if ((events & LX_POLLIN) != 0u && g_epolls[epid].n > 0) {
+            revents |= LX_POLLIN;
+        }
+        return revents;
+    }
+    sid = lx_sock_id_from_fd((uint64_t)(uint32_t)fd);
+    if (sid >= 0) {
+        if ((events & LX_POLLIN) != 0u && socket_ready(sid) != 0) {
+            revents |= LX_POLLIN;
+        }
+        if ((events & LX_POLLOUT) != 0u) {
+            revents |= LX_POLLOUT;
+        }
+        return revents;
+    }
+    if (fd <= 2) {
+        if ((events & LX_POLLOUT) != 0u) {
+            revents |= LX_POLLOUT;
+        }
+    } else {
+        /* ramfs 文件：当成立即可读/可写 */
+        revents |= (uint16_t)(events & (LX_POLLIN | LX_POLLOUT));
+    }
+    return revents;
+}
+
+/* 等下一个时间片：开中断 + hlt，把 CPU 真正让出去。
+ * 纯自旋会把单核跑满，而 Chromium 的 epoll_wait 是常驻的，必须先解决这个。 */
+static void lx_idle_tick(void)
+{
+    __asm__ volatile("sti; hlt" ::: "memory");
+}
+
+static uint64_t linux_poll(uint64_t fds, uint64_t nfds, uint64_t timeout_ms)
+{
+    uint64_t i;
+    int infinite = ((int64_t)timeout_ms < 0);
+    uint64_t deadline;
+
+    if (nfds == 0u) {
+        /* 纯 sleep：按 10ms 粒度自旋 */
+        uint64_t wait_end;
+        if (infinite) {
+            return 0u;
+        }
+        wait_end = pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u;
+        while (pit_get_ticks() <= wait_end) {
+        }
+        return 0u;
+    }
+    if (nfds > 256u) {
+        nfds = 256u;
+    }
+    if (fds == 0u || !syscall_user_ptr_ok(fds, nfds * 8u)) {
+        return (uint64_t)-14;          /* EFAULT */
+    }
+    if (socket_debug_on() != 0) {
+        sh_print(SH_PLAIN, "[poll] nfds=");
+        sh_print_u32(SH_PLAIN, (uint32_t)nfds);
+        sh_print(SH_PLAIN, " timeout_ms=");
+        sh_print_u32(SH_PLAIN, (uint32_t)(int64_t)timeout_ms);
+        sh_newline();
+    }
+    deadline = pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u;
+
+    for (;;) {
+        int ready = 0;
+
+        {
+            static uint32_t dbg_iters = 0u;
+            if (socket_debug_on() != 0 && dbg_iters < 40u) {
+                uint64_t fl;
+                __asm__ volatile("pushfq; pop %0" : "=r"(fl));
+                sh_print(SH_PLAIN, "[poll] iter=");
+                sh_print_u32(SH_PLAIN, dbg_iters);
+                sh_print(SH_PLAIN, " ticks=");
+                sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+                sh_print(SH_PLAIN, " deadline=");
+                sh_print_u32(SH_PLAIN, (uint32_t)deadline);
+                sh_print(SH_PLAIN, " if=");
+                sh_print_u32(SH_PLAIN, (uint32_t)((fl & 0x200u) ? 1u : 0u));
+                sh_newline();
+                ++dbg_iters;
+            }
+        }
+
+        for (i = 0u; i < nfds; ++i) {
+            uint8_t *p = (uint8_t *)(uintptr_t)(fds + i * 8u);
+            int fd = *(int *)p;
+            uint16_t events = *(uint16_t *)(p + 4u);
+            uint16_t revents = lx_fd_revents(fd, events);
+
+            *(uint16_t *)(p + 6u) = revents;
+            if (revents != 0u) {
+                ready++;
+            }
+        }
+        if (ready > 0) {
+            if (socket_debug_on() != 0) {
+                sh_print(SH_PLAIN, "[poll] ready=");
+                sh_print_u32(SH_PLAIN, (uint32_t)ready);
+                sh_newline();
+            }
+            return (uint64_t)(uint32_t)ready;
+        }
+        if (infinite) {
+            lx_idle_tick();
+            continue;
+        }
+        if (pit_get_ticks() > deadline) {
+            return 0u;
+        }
+        lx_idle_tick();
+    }
+}
+
+/* [N5.4c] epoll_create1 / epoll_ctl / epoll_wait / epoll_pwait。
+ * Chromium 的 MessageLoop 就是 epoll_wait 常驻，缺它整个浏览器起不来。 */
+static uint64_t linux_epoll_create1(uint64_t flags)
+{
+    int i;
+
+    (void)flags;
+    for (i = 0; i < LX_MAX_EPOLL; ++i) {
+        if (g_epolls[i].used == 0) {
+            g_epolls[i].used = 1;
+            g_epolls[i].n = 0;
+            return (uint64_t)(LX_EPOLL_FD_BASE + (uint32_t)i);
+        }
+    }
+    return (uint64_t)-24;          /* EMFILE */
+}
+
+static uint64_t linux_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t fd, uint64_t ev_ptr)
+{
+    int idx = lx_epoll_idx(epfd);
+    lx_epoll_t *ep;
+    uint32_t events = 0u;
+    uint64_t data = 0u;
+    int i;
+
+    if (idx < 0) {
+        return (uint64_t)-9;       /* EBADF */
+    }
+    ep = &g_epolls[idx];
+    if (op != 2u && ev_ptr != 0u) {
+        if (!syscall_user_ptr_ok(ev_ptr, 12u)) {
+            return (uint64_t)-14;
+        }
+        events = *(uint32_t *)(uintptr_t)ev_ptr;
+        data = *(uint64_t *)(uintptr_t)(ev_ptr + 4u);
+    }
+    for (i = 0; i < ep->n; ++i) {
+        if (ep->fd[i] == (int)fd) {
+            break;
+        }
+    }
+    if (op == 1u) {                /* ADD */
+        if (i == ep->n) {
+            if (ep->n >= LX_MAX_EPOLL_ITEMS) {
+                return (uint64_t)-28;   /* ENOSPC */
+            }
+            ep->n++;
+        }
+        ep->fd[i] = (int)fd;
+        ep->ev[i] = events;
+        ep->data[i] = data;
+        return 0u;
+    }
+    if (op == 2u) {                /* DEL */
+        if (i >= ep->n) {
+            return (uint64_t)-2;    /* ENOENT */
+        }
+        ep->fd[i] = ep->fd[ep->n - 1];
+        ep->ev[i] = ep->ev[ep->n - 1];
+        ep->data[i] = ep->data[ep->n - 1];
+        ep->n--;
+        return 0u;
+    }
+    if (op == 3u) {                /* MOD */
+        if (i >= ep->n) {
+            return (uint64_t)-2;
+        }
+        ep->ev[i] = events;
+        ep->data[i] = data;
+        return 0u;
+    }
+    return (uint64_t)-22;
+}
+
+static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
+                                 uint64_t timeout_ms)
+{
+    int idx = lx_epoll_idx(epfd);
+    lx_epoll_t *ep;
+    int infinite = ((int64_t)timeout_ms < 0);
+    uint64_t deadline;
+    uint32_t cap;
+
+    if (idx < 0) {
+        return (uint64_t)-9;
+    }
+    ep = &g_epolls[idx];
+    if (maxev == 0u) {
+        return (uint64_t)-22;
+    }
+    cap = (maxev > 64u) ? 64u : (uint32_t)maxev;
+    if (out == 0u || !syscall_user_ptr_ok(out, (uint64_t)cap * 12u)) {
+        return (uint64_t)-14;
+    }
+    deadline = pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u;
+    for (;;) {
+        int i;
+        uint32_t cnt = 0u;
+
+        for (i = 0; i < ep->n; ++i) {
+            uint16_t rv = lx_fd_revents(ep->fd[i], (uint16_t)ep->ev[i]);
+            if (rv == 0u) {
+                continue;
+            }
+            {
+                uint8_t *p = (uint8_t *)(uintptr_t)(out + (uint64_t)cnt * 12u);
+                *(uint32_t *)p = (uint32_t)rv;
+                *(uint64_t *)(p + 4u) = ep->data[i];
+            }
+            cnt++;
+            if (cnt >= cap) {
+                break;
+            }
+        }
+        if (cnt > 0u) {
+            return (uint64_t)cnt;
+        }
+        if (!infinite && pit_get_ticks() > deadline) {
+            return 0u;
+        }
+        lx_idle_tick();
+    }
+}
+
+/* [N5.4c] eventfd：写是加计数，读是清零；poll 只在 count != 0 时可读。 */
+static uint64_t linux_eventfd2(uint64_t initval, uint64_t flags)
+{
+    int i;
+
+    (void)flags;
+    for (i = 0; i < LX_MAX_EVENTFD; ++i) {
+        if (g_efds[i].used == 0) {
+            g_efds[i].used = 1;
+            g_efds[i].count = initval;
+            return (uint64_t)(LX_EVENTFD_FD_BASE + (uint32_t)i);
+        }
+    }
+    return (uint64_t)-24;
+}
+
+static int lx_eventfd_read(int idx, uint8_t *buf, uint32_t len)
+{
+    if (len < 8u) {
+        return -22;
+    }
+    *(uint64_t *)buf = g_efds[idx].count;
+    g_efds[idx].count = 0u;
+    return 8;
+}
+
+static int lx_eventfd_write(int idx, const uint8_t *buf, uint32_t len)
+{
+    if (len < 8u) {
+        return -22;
+    }
+    g_efds[idx].count += *(const uint64_t *)buf;
+    return 8;
+}
+
+/* [N5.4b] SYSCALL 的 FMASK 清了 IF（0x44700），所以内核态默认是关中断的：
+ * pit_get_ticks() 不推进，任何“等包到/等超时”的忙等都会变成死循环。
+ * 网络相关的 syscall 必须临时开中断，让 IRQ0 推进时钟。
+ * 返回前 cli 不影响用户态——sysret/iretq 会按帧里的 RFLAGS 把 IF=1 还回去。 */
+static void lx_irq_enable(void)
+{
+    __asm__ volatile("sti" ::: "memory");
+}
+
+static void lx_irq_disable(void)
+{
+    __asm__ volatile("cli" ::: "memory");
+}
+
+/* [N5.4b] uname：glibc 的 getaddrinfo 在 2.34+ 里会读 _UTSNAME_DOMAIN_LENGTH，
+ * 没有这个调用就直接 EAI_NONAME（实测 unknown syscall: 63 -> rc=-2）。 */
+static void put_cstr(char *dst, const char *src, uint32_t cap)
+{
+    uint32_t i = 0u;
+
+    while (i + 1u < cap && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+static uint64_t linux_uname(uint64_t buf)
+{
+    char *u = (char *)(uintptr_t)buf;
+    const uint32_t field = 65u;
+
+    if (buf == 0u || !syscall_user_ptr_ok(buf, field * 6u)) {
+        return (uint64_t)-14;
+    }
+    put_cstr(u + field * 0u, "Linux", field);
+    put_cstr(u + field * 1u, "zh-os.local", field);
+    put_cstr(u + field * 2u, "6.1.0-zhos", field);
+    put_cstr(u + field * 3u, "#1 zh_OS N5.4b", field);
+    put_cstr(u + field * 4u, "x86_64", field);
+    put_cstr(u + field * 5u, "(none)", field);
+    return 0u;
+}
+
+/* select 的 fd_set 是 1024 位图；这里只做到“任何 socket 可读就算可读”。 */
+static uint64_t linux_select(uint64_t nfds, uint64_t readfds, uint64_t writefds,
+                             uint64_t exceptfds, uint64_t timeout_ptr)
+{
+    uint64_t fd;
+    uint64_t deadline = 0u;
+    int infinite = 1;
+
+    if (nfds > 1024u) {
+        nfds = 1024u;
+    }
+    if (readfds != 0u && !syscall_user_ptr_ok(readfds, (nfds + 7u) / 8u)) {
+        return (uint64_t)-14;
+    }
+    if (writefds != 0u && !syscall_user_ptr_ok(writefds, (nfds + 7u) / 8u)) {
+        return (uint64_t)-14;
+    }
+    if (timeout_ptr != 0u && syscall_user_ptr_ok(timeout_ptr, 16u)) {
+        long sec = *(long *)(uintptr_t)timeout_ptr;
+        long usec = *(long *)(uintptr_t)(timeout_ptr + 8u);
+        if (sec >= 0 && usec >= 0) {
+            infinite = 0;
+            deadline = pit_get_ticks() + (uint64_t)sec * 100u +
+                       (uint64_t)((usec + 9999) / 10000) + 1u;
+        }
+    }
+    for (;;) {
+        int ready = 0;
+
+        for (fd = 0u; fd < nfds; ++fd) {
+            int sid;
+            uint64_t byte = fd / 8u;
+            uint8_t bit = (uint8_t)(1u << (fd % 8u));
+
+            if (sid = lx_sock_id_from_fd(fd), sid >= 0) {
+                if (readfds != 0u &&
+                    (*(uint8_t *)(uintptr_t)(readfds + byte) & bit) != 0u &&
+                    socket_ready(sid) != 0) {
+                    ready++;
+                }
+                continue;
+            }
+            /* 普通文件：可读可写，直接算就绪 */
+            if (readfds != 0u &&
+                (*(uint8_t *)(uintptr_t)(readfds + byte) & bit) != 0u) {
+                ready++;
+            }
+            if (writefds != 0u &&
+                (*(uint8_t *)(uintptr_t)(writefds + byte) & bit) != 0u) {
+                ready++;
+            }
+        }
+        if (ready > 0) {
+            return (uint64_t)(uint32_t)ready;
+        }
+        if (!infinite && pit_get_ticks() > deadline) {
+            return 0u;
+        }
+    }
+    (void)exceptfds;
+}
+
+static uint64_t linux_getsockname(uint64_t fd, uint64_t addr, uint64_t alen_ptr)
+{
+    int id = lx_sock_id_from_fd(fd);
+    zh_sock_t *s;
+    uint16_t be;
+
+    if (id < 0) {
+        return (uint64_t)-9;
+    }
+    s = socket_at(id);
+    if (s == (zh_sock_t *)0 || addr == 0u || alen_ptr == 0u ||
+        !syscall_user_ptr_ok(addr, 16u) || !syscall_user_ptr_ok(alen_ptr, 4u)) {
+        return (uint64_t)-22;
+    }
+    *(uint16_t *)(uintptr_t)addr = 2u;                 /* AF_INET */
+    be = (uint16_t)((s->port >> 8) | (s->port << 8));
+    *(uint16_t *)(uintptr_t)(addr + 2u) = be;
+    *(uint8_t *)(uintptr_t)(addr + 4u) = s->ip[0];
+    *(uint8_t *)(uintptr_t)(addr + 5u) = s->ip[1];
+    *(uint8_t *)(uintptr_t)(addr + 6u) = s->ip[2];
+    *(uint8_t *)(uintptr_t)(addr + 7u) = s->ip[3];
+    *(uint32_t *)(uintptr_t)alen_ptr = 16u;
+    return 0u;
+}
+
+static uint64_t linux_getsockopt(uint64_t fd, uint64_t level, uint64_t optname,
+                                 uint64_t optval, uint64_t optlen_ptr)
+{
+    int id = lx_sock_id_from_fd(fd);
+
+    if (id < 0) {
+        return (uint64_t)-9;
+    }
+    /* 只认真回答 SO_ERROR：已连接就是 0。其余一律 0，不假装有选项。 */
+    if (level == 1u && optname == 4u && optval != 0u &&
+        syscall_user_ptr_ok(optval, 4u)) {
+        *(uint32_t *)(uintptr_t)optval = 0u;
+        if (optlen_ptr != 0u && syscall_user_ptr_ok(optlen_ptr, 4u)) {
+            *(uint32_t *)(uintptr_t)optlen_ptr = 4u;
+        }
+    }
+    return 0u;
+}
+
+static uint64_t linux_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
+                                 uint64_t optval, uint64_t optlen)
+{
+    (void)level;
+    (void)optname;
+    (void)optval;
+    (void)optlen;
+    if (lx_sock_id_from_fd(fd) < 0) {
+        return (uint64_t)-9;
+    }
+    return 0u;
+}
+
+static uint64_t linux_mprotect(uint64_t va, uint64_t len, uint64_t prot)
+{
+    vmm_space_t *sp = vmm_current_space_ptr();
+    int writable;
+    if (sp == (vmm_space_t *)0) {
+        return (uint64_t)-1;
+    }
+    writable = ((prot & 0x2u) != 0u) ? 1 : 0;
+    return (vmm_protect_range(sp, va, len, writable) == 0) ? 0u : (uint64_t)-1;
+}
+
+/* [N5.3] wait4(pid, status, options, rusage)：glibc fork()/waitpid() 的必需项。
+ * 返回值是子进程 pid，不是退出码；status 写成 Linux 的 (code << 8)。
+ * 阻塞路径由 task.c 的 notify_parent() 在子进程退出时唤醒并写 status。 */
+static uint64_t linux_wait4(struct regs *r, int32_t pid, uint64_t status_ptr,
+                            uint64_t options, uint64_t rusage)
+{
+    task_t *cur = task_current_slot();
+    int rc;
+
+    (void)rusage;
+    if (cur == (task_t *)0) {
+        return (uint64_t)-1;
+    }
+    if (status_ptr != 0u && !syscall_user_ptr_ok(status_ptr, 4u)) {
+        return (uint64_t)-1;
+    }
+    cur->linux_wait_status = status_ptr;
+    cur->linux_wait_pid = (pid > 0) ? (uint32_t)pid : 0u;
+    cur->linux_wait_active = 1u;
+
+    rc = task_waitpid_current(r, pid, (uint32_t)options);
+    cur->linux_wait_active = 0u;
+    cur->linux_wait_status = 0u;
+    if (rc < 0) {
+        return (uint64_t)-1;
+    }
+    if (rc == 0) {
+        return 0u;                  /* WNOHANG：没有可收的状态 */
+    }
+    if ((rc & ZH_WSTOPPED) != 0) {
+        if (status_ptr != 0u) {
+            *((uint32_t *)(uintptr_t)status_ptr) =
+                (uint32_t)(rc & 0xFF) | 0x7Fu;   /* stopped: sig | 0x7f */
+        }
+        return (uint64_t)task_last_wait_pid();
+    }
+    if (status_ptr != 0u) {
+        *((uint32_t *)(uintptr_t)status_ptr) = ((uint32_t)rc & 0xFFu) << 8;
+    }
+    return (uint64_t)task_last_wait_pid();
+}
+
+static uint64_t linux_brk(uint64_t new_break)
+{
+    vmm_space_t *sp = vmm_current_space_ptr();
+    if (sp == (vmm_space_t *)0) {
+        /* 老路径没有堆区，返回窗口尾部，至少 brk(0) 能自洽。 */
+        uint64_t base = task_user_window_current();
+        return base + VMM_USER_SPAN;
+    }
+    return vmm_heap_brk(sp, new_break);
+}
+
+/* Linux ABI 分发：只覆盖 N1.3 需要的五个号，其余仍回落到 zh_OS 私有号。 */
+static void syscall64_linux_dispatch(struct regs *r)
+{
+    if (g_lx_trace_on != 0) {
+        lx_trace_ent_t *e = &g_lx_trace[g_lx_trace_pos];
+        e->nr = r->rax;
+        e->rip = r->rip;
+        e->a = r->rdi;
+        e->b = r->rsi;
+        e->c = r->rdx;
+        e->ret = 0u;
+        g_lx_trace_pos = (g_lx_trace_pos + 1u) % LX_TRACE_MAX;
+        if (g_lx_trace_count < LX_TRACE_MAX) {
+            ++g_lx_trace_count;
+        }
+    }
+    switch (r->rax) {
+    case LX_SYS_WRITE:
+        /* [N5.4a] socket fd 的 write 走 TCP 发送，不是控制台 */
+        {
+            int sid = lx_sock_id_from_fd(r->rdi);
+            if (sid >= 0) {
+                if (r->rsi == 0u || r->rdx == 0u ||
+                    !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                lx_irq_enable();
+                r->rax = (uint64_t)(int64_t)socket_send(
+                    sid, (const uint8_t *)(uintptr_t)r->rsi, (uint32_t)r->rdx);
+                lx_irq_disable();
+                return;
+            }
+        }
+        {
+            int eid = lx_eventfd_idx(r->rdi);
+            if (eid >= 0) {
+                if (r->rsi == 0u || !syscall_user_ptr_ok(r->rsi, 8u)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                r->rax = (uint64_t)(uint32_t)lx_eventfd_write(
+                    eid, (const uint8_t *)(uintptr_t)r->rsi, (uint32_t)r->rdx);
+                return;
+            }
+        }
+        if (r->rdi != 1u && r->rdi != 2u) {
+            r->rax = linux_write(r->rdi, r->rsi, r->rdx);
+            return;
+        }
+        /* Linux write(fd, buf, len) -> zh_sys_write(buf, len) */
+        r->rdi = r->rsi;
+        r->rsi = r->rdx;
+        r->rax = ZH_SYS_WRITE;
+        syscall_dispatch(r);
+        return;
+    case LX_SYS_READ:
+        /* [N5.4a] socket fd 的 read 走 TCP 接收 */
+        {
+            int sid = lx_sock_id_from_fd(r->rdi);
+            if (sid >= 0) {
+                int n;
+                if (r->rsi == 0u || r->rdx == 0u ||
+                    !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                lx_irq_enable();
+                n = socket_recv(sid, (uint8_t *)(uintptr_t)r->rsi,
+                                (uint32_t)r->rdx, 1500u);
+                r->rax = (n < 0) ? (uint64_t)-11 : (uint64_t)(uint32_t)n;
+                lx_irq_disable();
+                return;
+            }
+        }
+        {
+            int eid = lx_eventfd_idx(r->rdi);
+            if (eid >= 0) {
+                if (r->rsi == 0u || !syscall_user_ptr_ok(r->rsi, 8u)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                r->rax = (uint64_t)(uint32_t)lx_eventfd_read(
+                    eid, (uint8_t *)(uintptr_t)r->rsi, (uint32_t)r->rdx);
+                return;
+            }
+        }
+        r->rax = ZH_SYS_READ;
+        syscall_dispatch(r);
+        return;
+    case LX_SYS_PREAD64:
+        r->rax = linux_pread64(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_WRITEV:
+        {
+            uint64_t i = 0u;
+            uint64_t cnt = r->rdx;
+            uint64_t vec = r->rsi;
+            for (i = 0u; i < cnt; ++i) {
+                uint64_t base = *((uint64_t *)(uintptr_t)(vec + i * 16u));
+                uint64_t blen = *((uint64_t *)(uintptr_t)(vec + i * 16u + 8u));
+                if (base == 0u || blen == 0u) {
+                    continue;
+                }
+                r->rdi = base;
+                r->rsi = blen;
+                r->rax = ZH_SYS_WRITE;
+                syscall_dispatch(r);
+            }
+            r->rax = 0u;
+        }
+        return;
+    case LX_SYS_CLOSE:
+        /* [N5.4a] socket fd 关闭：先断 TCP，再释放 fd 表项 */
+        {
+            int sid = lx_sock_id_from_fd(r->rdi);
+            if (sid >= 0) {
+                socket_close(sid);
+                (void)file_close(task_current_fds(), ZH_MAX_FDS, (int)r->rdi);
+                r->rax = 0u;
+                return;
+            }
+        }
+        {
+            int eid = lx_eventfd_idx(r->rdi);
+            int epid = lx_epoll_idx(r->rdi);
+            if (eid >= 0) {
+                g_efds[eid].used = 0;
+                g_efds[eid].count = 0u;
+                r->rax = 0u;
+                return;
+            }
+            if (epid >= 0) {
+                g_epolls[epid].used = 0;
+                g_epolls[epid].n = 0;
+                r->rax = 0u;
+                return;
+            }
+        }
+        r->rax = ZH_SYS_CLOSE;
+        syscall_dispatch(r);
+        return;
+    /* [N5.4a] BSD socket */
+    case LX_SYS_SOCKET:
+        r->rax = linux_socket(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_CONNECT:
+        lx_irq_enable();
+        r->rax = linux_connect(r->rdi, r->rsi, r->rdx);
+        lx_irq_disable();
+        return;
+    case LX_SYS_SENDTO:
+        lx_irq_enable();
+        r->rax = linux_sendto(r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9);
+        lx_irq_disable();
+        return;
+    case LX_SYS_RECVFROM:
+        lx_irq_enable();
+        r->rax = linux_recvfrom(r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9);
+        lx_irq_disable();
+        return;
+    case LX_SYS_SHUTDOWN:
+        r->rax = linux_shutdown(r->rdi, r->rsi);
+        return;
+    case LX_SYS_GETSOCKNAME:
+    case LX_SYS_GETPEERNAME:
+        r->rax = linux_getsockname(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_SETSOCKOPT:
+        r->rax = linux_setsockopt(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
+        return;
+    case LX_SYS_GETSOCKOPT:
+        r->rax = linux_getsockopt(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
+        return;
+    case LX_SYS_BIND:
+        r->rax = linux_bind(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_LISTEN:
+    case LX_SYS_ACCEPT:
+    case LX_SYS_SOCKETPAIR:
+        r->rax = (uint64_t)-95;        /* EOPNOTSUPP：本版不做服务端 */
+        return;
+    case LX_SYS_EPOLL_CREATE1:
+        r->rax = linux_epoll_create1(r->rdi);
+        return;
+    case LX_SYS_EPOLL_CTL:
+        r->rax = linux_epoll_ctl(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_EPOLL_WAIT:
+    case LX_SYS_EPOLL_PWAIT:
+        lx_irq_enable();
+        r->rax = linux_epoll_wait(r->rdi, r->rsi, r->rdx, r->r10);
+        lx_irq_disable();
+        return;
+    case LX_SYS_EVENTFD2:
+        r->rax = linux_eventfd2(r->rdi, r->rsi);
+        return;
+    case LX_SYS_POLL:
+        lx_irq_enable();
+        r->rax = linux_poll(r->rdi, r->rsi, r->rdx);
+        lx_irq_disable();
+        return;
+    case LX_SYS_SELECT:
+        lx_irq_enable();
+        r->rax = linux_select(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
+        lx_irq_disable();
+        return;
+    case LX_SYS_UNAME:
+        r->rax = linux_uname(r->rdi);
+        return;
+    case LX_SYS_GETUID:
+    case LX_SYS_GETEUID:
+        r->rax = 0u;                   /* root */
+        return;
+    case LX_SYS_GETGID:
+    case LX_SYS_GETEGID:
+        r->rax = 0u;                   /* root 组 */
+        return;
+    case LX_SYS_SENDMSG:
+    case LX_SYS_RECVMSG:
+        r->rax = (uint64_t)-38;        /* ENOSYS：暂不支持 iovec 形式 */
+        return;
+    case LX_SYS_LSEEK:
+        r->rax = linux_lseek(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_OPENAT:
+        r->rax = linux_openat(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_STATX:
+        r->rax = linux_statx(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
+        return;
+    case LX_SYS_NEWFSTATAT:
+        r->rax = linux_newfstatat(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_GETDENTS64:
+        r->rax = linux_getdents64(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_MEMFD_CREATE:
+        r->rax = linux_memfd_create(r->rdi, r->rsi);
+        return;
+    case LX_SYS_GETPID:
+        r->rax = ZH_SYS_GETPID;
+        syscall_dispatch(r);
+        return;
+    case LX_SYS_MMAP:
+        r->rax = linux_mmap(r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9);
+        return;
+    case LX_SYS_MPROTECT:
+        r->rax = linux_mprotect(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_MUNMAP:
+        r->rax = linux_munmap(r->rdi, r->rsi);
+        return;
+    case LX_SYS_BRK:
+        r->rax = linux_brk(r->rdi);
+        return;
+    case LX_SYS_CLONE3:
+        /* glibc 2.34+ 先试 clone3；明确 ENOSYS 才会回退到老 clone。 */
+        r->rax = (uint64_t)-38;
+        return;
+    case LX_SYS_SCHED_YIELD:
+        r->rax = 0u;
+        return;
+    case LX_SYS_MADVISE:
+        /* glibc 线程栈会 madvise；当前页表没有回收语义，接受即可。 */
+        r->rax = 0u;
+        return;
+    case LX_SYS_CLONE:
+        /* Linux clone(flags, stack, ptid, ctid, tls) */
+        r->rax = (uint64_t)(int64_t)task_clone_current(
+            r, r->rdi, r->rsi, r->r8, r->r10);
+        return;
+    case LX_SYS_WAIT4:
+        r->rax = linux_wait4(r, (int32_t)(int64_t)r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_EXECVE:
+        r->rax = linux_execve(r, r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_FUTEX: {
+        /* futex(uaddr, op, val, timeout, uaddr2, val3) */
+        const uint64_t op = r->rsi & 0x7Fu;
+        if (op == 0u || op == 9u) {      /* FUTEX_WAIT / FUTEX_WAIT_BITSET */
+            r->rax = (uint64_t)(int64_t)task_futex_wait_current(r, r->rdi, r->rdx);
+        } else if (op == 1u || op == 10u) { /* FUTEX_WAKE / FUTEX_WAKE_BITSET */
+            r->rax = (uint64_t)task_futex_wake(r->rdi, (uint32_t)r->rdx);
+        } else {
+            r->rax = (uint64_t)-1;      /* FUTEX_WAIT_BITSET 等留给后面 */
+        }
+        return;
+    }
+    case LX_SYS_RT_SIGACTION:
+    case LX_SYS_RT_SIGPROCMASK:
+        /* glibc 启动会装信号处理器；当前没有信号投递，先接受。 */
+        r->rax = 0u;
+        return;
+    case LX_SYS_GETTID:
+        r->rax = task_current_pid();
+        return;
+    case LX_SYS_TGKILL:
+        /* 单进程内没有需要真正投递的信号。 */
+        r->rax = 0u;
+        return;
+    case LX_SYS_ARCH_PRCTL:
+        r->rax = (uint64_t)(int64_t)task_arch_prctl_current(r, r->rdi, r->rsi);
+        return;
+    case LX_SYS_SET_TID_ADDRESS:
+        /* glibc 启动会把 clear_child_tid 放这里；本版不实现 futex 唤醒，先返回 tid。 */
+        r->rax = task_current_pid();
+        return;
+    case LX_SYS_SET_ROBUST_LIST:
+        /* robust futex 链表：单线程程序暂时不需要，返回 0 表示接受。 */
+        r->rax = 0u;
+        return;
+    case LX_SYS_CLOCK_GETTIME:
+        r->rax = linux_clock_gettime(r->rdi, r->rsi);
+        return;
+    case LX_SYS_READLINKAT:
+    case LX_SYS_PRLIMIT64:
+    case LX_SYS_GETRANDOM:
+        /* glibc 会探测这些号；明确返回 -ENOSYS，让上层走回退路径。 */
+        r->rax = (uint64_t)-38;
+        return;
+    case LX_SYS_RSEQ:
+        /* 明确说“没有 rseq”，让 glibc 走无 rseq 的回退路径，而不是假装支持却不在切换时修。 */
+        r->rax = (uint64_t)-38;   /* -ENOSYS */
+        return;
+    case LX_SYS_EXIT:
+    case LX_SYS_EXIT_GROUP:
+        r->rax = ZH_SYS_EXIT;
+        syscall_dispatch(r);
+        return;
+    default:
+        /* 还没建 Linux 号表，未覆盖的号按 zh_OS 私有号处理 */
+        syscall_dispatch(r);
+        return;
+    }
+}
+
+void syscall64_set_linux_abi(int on)
+{
+    g_linux_abi = (on != 0) ? 1 : 0;
+}
+
+void syscall64_dispatch(struct regs *r)
+{
+    if (g_linux_abi != 0) {
+        uint32_t slot = g_lx_trace_pos;
+        syscall64_linux_dispatch(r);
+        if (g_lx_trace_on != 0) {
+            g_lx_trace[slot].ret = r->rax;
+        }
+        return;
+    }
+    syscall_dispatch(r);
+}
+
+void syscall64_self_test(void)
+{
+    static const char message[] = "hello from RING 3 via syscall instruction\n";
+    uint64_t i;
+    volatile uint32_t *res;
+    uint32_t msg_addr;
+    uint32_t msg_len;
+    uint32_t res_addr;
+
+    g_linux_abi = 0;
+    g_win = (uint8_t *)(uintptr_t)usermode_code_base();
+    if (g_win == (uint8_t *)0) {
+        err("syscall64: no user window available");
+        plain("  run 'memmap' to see what the frame allocator has left");
+        return;
+    }
+    syscall_set_user_window(g_win);
+
+    msg_len = (uint32_t)(sizeof(message) - 1u);
+    if (msg_len > USER_MSG_MAX) {
+        err("syscall64: message too long");
+        return;
+    }
+    for (i = 0u; i < msg_len; ++i) {
+        g_win[USER_MSG_OFF + i] = (uint8_t)message[i];
+    }
+
+    msg_addr = (uint32_t)(uintptr_t)(g_win + USER_MSG_OFF);
+    res_addr = (uint32_t)(uintptr_t)(g_win + USER_RES_OFF);
+    build_program(msg_addr, msg_len, res_addr);
+
+    for (i = 0u; i < USER_RES_COUNT; ++i) {
+        *((volatile uint32_t *)(uintptr_t)(g_win + USER_RES_OFF + 4u * i)) = 0u;
+    }
+
+    task_allow_user_window(g_win);
+    tss_set_rsp0(tss_kernel_stack_top());
+    syscall64_set_kstack(tss_kernel_stack_top());
+
+    info("x86_64 syscall self-test (N1.1):");
+    plain("  ABI       : rax=number, args rdi/rsi/rdx/r10/r8/r9, return rax");
+    warn("now dropping to ring 3: the next line is printed by the KERNEL");
+    plain("   on behalf of ring 3 -> that is write via syscall working.");
+
+    usermode_enter((uint64_t)(uintptr_t)g_win,
+                   (uint64_t)(uintptr_t)(g_win + USER_WINDOW_BYTES - 16u),
+                   0x202u,
+                   GDT_USER_CODE_RPL3, GDT_USER_DATA_RPL3);
+
+    ok("back in ring 0: sys_exit handed control back (no panic)");
+
+    res = (volatile uint32_t *)(uintptr_t)(g_win + USER_RES_OFF);
+    sh_print(SH_PLAIN, "  res[0] write ret  : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    plain(res[0] == msg_len ? "  (== len, ok)" : "  (unexpected)");
+
+    sh_print(SH_PLAIN, "  res[1] pit ticks  : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_newline();
+
+    sh_print(SH_PLAIN, "  res[2] caller cpl : ");
+    sh_print_u32(SH_PLAIN, res[2]);
+    plain(res[2] == 3u ? "  <- 3 means syscall really came from ring 3"
+                       : "  <- NOT 3: syscall entry is broken");
+
+    if (res[0] == msg_len && res[2] == 3u) {
+        ok("N1.1 PASS: ring 3 -> syscall -> kernel -> sys_exit -> shell");
+    } else {
+        err("N1.1 FAIL: see the values above");
+    }
+}
+
+void syscall64_task_test(void)
+{
+    static const char message[] = "hello from a TASK via syscall instruction\n";
+    uint8_t *win;
+    volatile uint32_t *res;
+    uint32_t msg_len;
+    uint32_t msg_addr;
+    uint32_t res_addr;
+    uint64_t i;
+    int pid;
+
+    task_reset();
+
+    win = task_user_window(0);
+    if (win == (uint8_t *)0) {
+        err("syscall64task: no 2MB user window available");
+        return;
+    }
+
+    msg_len = (uint32_t)(sizeof(message) - 1u);
+    for (i = 0u; i < msg_len; ++i) {
+        win[USER_MSG_OFF + i] = (uint8_t)message[i];
+    }
+
+    g_win = win;
+    msg_addr = (uint32_t)(uintptr_t)(win + USER_MSG_OFF);
+    res_addr = (uint32_t)(uintptr_t)(win + USER_RES_OFF);
+    build_program(msg_addr, msg_len, res_addr);
+    for (i = 0u; i < USER_RES_COUNT; ++i) {
+        *((volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF + 4u * i)) = 0u;
+    }
+
+    task_allow_user_window(win);
+
+    pid = task_create("syscall64task",
+                      (uint64_t)(uintptr_t)win,
+                      (uint64_t)(uintptr_t)(win + USER_WINDOW_BYTES - 16u));
+    if (pid < 0) {
+        err("syscall64task: task_create failed");
+        return;
+    }
+
+    info("x86_64 syscall task test (N1.2):");
+    sh_print(SH_PLAIN, "  task pid  : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pid);
+    sh_newline();
+    plain("  running one real TCB through syscall -> task_exit");
+
+    task_run_all();
+
+    res = (volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF);
+    sh_print(SH_PLAIN, "  res[0] write ret  : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    plain(res[0] == msg_len ? "  (== len, ok)" : "  (unexpected)");
+    sh_print(SH_PLAIN, "  res[2] caller cpl : ");
+    sh_print_u32(SH_PLAIN, res[2]);
+    sh_newline();
+
+    if (res[0] == msg_len && res[2] == 3u) {
+        ok("N1.2 PASS: task -> syscall -> task_exit -> shell");
+    } else {
+        err("N1.2 FAIL: see the values above");
+    }
+}
+
+/* N1.3：真正用 Linux x86_64 调用号跑 write/getpid/mmap。
+ * 仍然复用老 task_create 路径（2MB 窗口共享内核 CR3），先把 ABI 号表打通；
+ * 任意地址 mmap、brk、mprotect 留给 N2。 */
+void syscall64_linux_test(void)
+{
+    static const char message[] = "hello from Linux-ABI syscall (N1.3)\n";
+    uint8_t *win;
+    volatile uint32_t *res;
+    uint32_t msg_len;
+    uint32_t msg_addr;
+    uint32_t res_addr;
+    uint64_t i;
+    int pid;
+
+    task_reset();
+
+    win = task_user_window(0);
+    if (win == (uint8_t *)0) {
+        err("syscall64linux: no 2MB user window available");
+        return;
+    }
+
+    msg_len = (uint32_t)(sizeof(message) - 1u);
+    for (i = 0u; i < msg_len; ++i) {
+        win[USER_MSG_OFF + i] = (uint8_t)message[i];
+    }
+
+    g_win = win;
+    msg_addr = (uint32_t)(uintptr_t)(win + USER_MSG_OFF);
+    res_addr = (uint32_t)(uintptr_t)(win + USER_RES_OFF);
+    g_pos = 0u;
+
+    /* write(1, msg, len) */
+    emit_mov_eax(LX_SYS_WRITE);
+    emit_mov_edi(1u);
+    emit_mov_esi(msg_addr);
+    emit_mov_edx(msg_len);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+
+    /* getpid() */
+    emit_mov_eax(LX_SYS_GETPID);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(4u);
+
+    /* mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) */
+    emit_mov_eax(LX_SYS_MMAP);
+    emit_xor_edi();
+    emit_mov_esi(4096u);
+    emit_mov_edx(3u);
+    emit_mov_r10d(0x22u);
+    emit_mov_r8d(0xFFFFFFFFu);
+    emit_mov_r9d(0u);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(8u);
+
+    /* 用户态往 mmap 回来的页里写一个标记，再读回来存进 res[3] */
+    emit_store_at_eax(0x5A5A5A5Au);
+    emit_load_ecx_at_eax();
+    emit_store_ecx(12u);
+
+    /* exit(0)：Linux 号 60 */
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    for (i = 0u; i < USER_RES_COUNT; ++i) {
+        *((volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF + 4u * i)) = 0u;
+    }
+
+    task_allow_user_window(win);
+
+    pid = task_create("syscall64linux",
+                      (uint64_t)(uintptr_t)win,
+                      (uint64_t)(uintptr_t)(win + USER_WINDOW_BYTES - 16u));
+    if (pid < 0) {
+        err("syscall64linux: task_create failed");
+        return;
+    }
+
+    info("Linux x86_64 ABI syscall test (N1.3):");
+    plain("  numbers   : write=1 getpid=39 mmap=9 exit=60");
+    sh_print(SH_PLAIN, "  task pid  : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pid);
+    sh_newline();
+
+    g_linux_abi = 1;
+    task_run_all();
+    g_linux_abi = 0;
+
+    res = (volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF);
+    sh_print(SH_PLAIN, "  res[0] write ret  : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    plain(res[0] == msg_len ? "  (== len, ok)" : "  (unexpected)");
+    sh_print(SH_PLAIN, "  res[1] getpid     : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[2] mmap ptr   : ");
+    sh_print_u32(SH_PLAIN, res[2]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[3] mmap write : ");
+    sh_print_u32(SH_PLAIN, res[3]);
+    sh_newline();
+
+    if (res[0] == msg_len && (int)res[1] == pid &&
+        res[2] == (uint32_t)(uintptr_t)(win + USER_MMAP_OFF) &&
+        res[3] == 0x5A5A5A5Au) {
+        ok("N1.3 PASS: Linux ABI numbers -> write/getpid/mmap/exit");
+    } else {
+        err("N1.3 FAIL: see the values above");
+    }
+}
+
+/* N3：独立地址空间里的匿名 mmap/brk/mprotect/munmap。
+ * 用 task_create_va 建真正的四层页表进程，代码页物理地址拿来到里面铺机器码。
+ * mmap 返回堆窗口地址，用户第一次写才由 #PF 分配物理帧。 */
+void syscall64_mmap_test(void)
+{
+    uint8_t *code;
+    volatile uint32_t *res;
+    uint32_t res_addr;
+    uint64_t i;
+    int pid;
+
+    task_reset();
+    pid = task_create_va("syscall64mmap");
+    if (pid < 0) {
+        err("syscall64mmap: task_create_va failed");
+        return;
+    }
+    code = task_code_phys((uint32_t)pid);
+    if (code == (uint8_t *)0) {
+        err("syscall64mmap: no code page");
+        return;
+    }
+    for (i = 0u; i < 4096u; ++i) {
+        code[i] = 0u;
+    }
+    res_addr = (uint32_t)(VMM_USER_BASE + USER_RES_OFF);
+
+    g_win = code;
+    g_pos = 0u;
+
+    /* mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) */
+    emit_mov_eax(LX_SYS_MMAP);
+    emit_xor_edi();
+    emit_mov_esi(8192u);
+    emit_mov_edx(3u);
+    emit_mov_r10d(0x22u);
+    emit_mov_r8d(0xFFFFFFFFu);
+    emit_mov_r9d(0u);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+
+    /* 写第一页标记，读回存 res[1] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_store_at_eax(0xDEADBEEFu);
+    emit_load_ecx_at_eax();
+    emit_store_ecx(4u);
+
+    /* 写第二页标记（触发第二个按需页），读回存 res[2] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_add_eax(4096u);
+    emit_store_at_eax(0xCAFEBABEu);
+    emit_load_ecx_at_eax();
+    emit_store_ecx(8u);
+
+    /* brk(0)，返回当前堆顶存 res[3] */
+    emit_mov_eax(LX_SYS_BRK);
+    emit_xor_edi();
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(12u);
+
+    /* mprotect(mmap, 4096, PROT_READ) -> res[4] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_esi(4096u);
+    emit_mov_edx(1u);                 /* PROT_READ */
+    emit_mov_eax(LX_SYS_MPROTECT);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(16u);
+
+    /* 改成只读后仍然能读第一页，读回标记存 res[6] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_load_ecx_at_eax();
+    emit_store_ecx(24u);
+
+    /* munmap(mmap+4096, 4096) -> res[5] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_add_eax(4096u);
+    emit_mov_edi_eax();
+    emit_mov_esi(4096u);
+    emit_mov_eax(LX_SYS_MUNMAP);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(20u);
+
+    /* exit(0) */
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    g_linux_abi = 1;
+    task_run_all();
+    g_linux_abi = 0;
+
+    res = (volatile uint32_t *)(uintptr_t)(code + USER_RES_OFF);
+    info("Linux mmap/brk/mprotect/munmap test (N3):");
+    sh_print(SH_PLAIN, "  res[0] mmap ptr   : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    sh_print(SH_PLAIN, "  (expect ");
+    sh_print_u32(SH_PLAIN, (uint32_t)VMM_USER_HEAP_BASE);
+    plain(")");
+    sh_print(SH_PLAIN, "  res[1] page0 mark : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[2] page1 mark : ");
+    sh_print_u32(SH_PLAIN, res[2]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[3] brk(0)     : ");
+    sh_print_u32(SH_PLAIN, res[3]);
+    sh_print(SH_PLAIN, "  (expect ");
+    sh_print_u32(SH_PLAIN, (uint32_t)(VMM_USER_HEAP_BASE + 8192u));
+    plain(")");
+    sh_print(SH_PLAIN, "  res[4] mprotect   : ");
+    sh_print_u32(SH_PLAIN, res[4]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[5] munmap     : ");
+    sh_print_u32(SH_PLAIN, res[5]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[6] after prot : ");
+    sh_print_u32(SH_PLAIN, res[6]);
+    sh_newline();
+
+    if (res[0] == (uint32_t)VMM_USER_HEAP_BASE &&
+        res[1] == 0xDEADBEEFu &&
+        res[2] == 0xCAFEBABEu &&
+        res[3] == (uint32_t)(VMM_USER_HEAP_BASE + 8192u) &&
+        res[4] == 0u && res[5] == 0u && res[6] == 0xDEADBEEFu) {
+        ok("N3 PASS: anonymous mmap/brk/mprotect/munmap on demand heap");
+    } else {
+        err("N3 FAIL: see the values above");
+    }
+}
+
+/* N3 文件段：openat -> write -> lseek -> read -> close -> statx -> getdents64。
+ * 全部走 Linux 号，落在现有 ramfs + fd 表；验证用户缓冲区、目录枚举和 statx 字段。 */
+void syscall64_file_test(void)
+{
+    static const char path[] = "/home/zh/n3file.txt";
+    static const char msg[] = "N3 file works\n";
+    uint8_t *code;
+    volatile uint32_t *res;
+    uint32_t res_addr;
+    uint32_t path_addr = (uint32_t)(VMM_USER_BASE + 0xF00u);
+    uint32_t msg_addr = (uint32_t)(VMM_USER_BASE + 0x400u);
+    uint32_t read_addr = (uint32_t)(VMM_USER_BASE + 0x500u);
+    uint32_t st_addr = (uint32_t)(VMM_USER_BASE + 0x600u);
+    uint32_t dir_addr = (uint32_t)(VMM_USER_BASE + 0x800u);
+    uint32_t dir_path_addr = (uint32_t)(VMM_USER_BASE + 0xF40u);
+    uint32_t proc_path_addr = (uint32_t)(VMM_USER_BASE + 0xF80u);
+    uint64_t i;
+    int pid;
+
+    task_reset();
+    pid = task_create_va("syscall64file");
+    if (pid < 0) {
+        err("syscall64file: task_create_va failed");
+        return;
+    }
+    code = task_code_phys((uint32_t)pid);
+    if (code == (uint8_t *)0) {
+        err("syscall64file: no code page");
+        return;
+    }
+    for (i = 0u; i < 4096u; ++i) {
+        code[i] = 0u;
+    }
+    for (i = 0u; i < sizeof(path); ++i) {
+        code[0xF00u + i] = (uint8_t)path[i];
+    }
+    for (i = 0u; i < sizeof(msg); ++i) {
+        code[0x400u + i] = (uint8_t)msg[i];
+    }
+    code[0xF40u] = '/';
+    code[0xF41u] = 'h';
+    code[0xF42u] = 'o';
+    code[0xF43u] = 'm';
+    code[0xF44u] = 'e';
+    code[0xF45u] = '/';
+    code[0xF46u] = 'z';
+    code[0xF47u] = 'h';
+    code[0xF48u] = '\0';
+    code[0xF80u] = '/';
+    code[0xF81u] = 'p';
+    code[0xF82u] = 'r';
+    code[0xF83u] = 'o';
+    code[0xF84u] = 'c';
+    code[0xF85u] = '/';
+    code[0xF86u] = 's';
+    code[0xF87u] = 'e';
+    code[0xF88u] = 'l';
+    code[0xF89u] = 'f';
+    code[0xF8Au] = '/';
+    code[0xF8Bu] = 'm';
+    code[0xF8Cu] = 'a';
+    code[0xF8Du] = 'p';
+    code[0xF8Eu] = 's';
+    code[0xF8Fu] = '\0';
+    res_addr = (uint32_t)(VMM_USER_BASE + USER_RES_OFF);
+
+    g_win = code;
+    g_pos = 0u;
+
+    /* openat(AT_FDCWD, path, O_CREAT|O_RDWR|O_TRUNC, 0644) */
+    emit_mov_eax(LX_SYS_OPENAT);
+    emit_mov_rdi_signed(0xFFFFFF9Cu);   /* -100 = AT_FDCWD */
+    emit_mov_esi(path_addr);
+    emit_mov_edx(0x242u);               /* O_CREAT|O_RDWR|O_TRUNC */
+    emit_mov_r10d(0644u);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+
+    /* write(fd, msg, strlen(msg)) -> res[1] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);           /* eax=fd，先搬到 edi */
+    emit_mov_edi_eax();
+    emit_mov_esi(msg_addr);
+    emit_mov_edx((uint32_t)(sizeof(msg) - 1u));
+    emit_mov_eax(LX_SYS_WRITE);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(4u);
+
+    /* lseek(fd, 0, SEEK_SET) -> res[2] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_esi(0u);
+    emit_xor_edx();
+    emit_mov_eax(LX_SYS_LSEEK);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(8u);
+
+    /* read(fd, read_addr, 32) -> res[3] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_esi(read_addr);
+    emit_mov_edx(32u);
+    emit_mov_eax(LX_SYS_READ);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(12u);
+
+    /* mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) -> 文件映射 res[10] */
+    emit_xor_edi();
+    emit_mov_esi(4096u);
+    emit_mov_edx(1u);                   /* PROT_READ */
+    emit_mov_r10d(0x2u);                /* MAP_PRIVATE */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_r8d_eax();
+    emit_mov_r9d(0u);
+    emit_mov_eax(LX_SYS_MMAP);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(40u);
+
+    /* 读映射页第一个 dword 存 res[11] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(40u);
+    emit_load_ecx_at_eax();
+    emit_mov_edi(res_addr);
+    emit_store_ecx(44u);
+
+    /* munmap(mmap_ptr, 4096) -> res[12] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(40u);
+    emit_mov_edi_eax();
+    emit_mov_esi(4096u);
+    emit_mov_eax(LX_SYS_MUNMAP);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(48u);
+
+    /* close(fd) -> res[4] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_eax(LX_SYS_CLOSE);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(16u);
+    emit_mov_eax(LX_SYS_STATX);
+    emit_mov_rdi_signed(0xFFFFFF9Cu);
+    emit_mov_esi(path_addr);
+    emit_xor_edx();
+    emit_mov_r10d(0x7FFu);
+    emit_mov_r8d(st_addr);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(20u);
+
+    /* statx 的 stx_size 在偏移 40，读出来存 res[9] */
+    emit_mov_eax(st_addr);
+    emit_load_ecx_at_eax_disp(40u);
+    emit_mov_edi(res_addr);
+    emit_store_ecx(36u);
+
+    /* openat(AT_FDCWD, "/home/zh", O_DIRECTORY, 0) -> res[6] */
+    emit_mov_eax(LX_SYS_OPENAT);
+    emit_mov_rdi_signed(0xFFFFFF9Cu);
+    emit_mov_esi(dir_path_addr);
+    emit_mov_edx(0x10000u);             /* O_DIRECTORY */
+    emit_mov_r10d(0u);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(24u);
+
+    /* getdents64(dirfd, dir_addr, 512) -> res[7] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(24u);
+    emit_mov_edi_eax();
+    emit_mov_esi(dir_addr);
+    emit_mov_edx(512u);
+    emit_mov_eax(LX_SYS_GETDENTS64);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(28u);
+
+    /* close(dirfd) -> res[8] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(24u);
+    emit_mov_edi_eax();
+    emit_mov_eax(LX_SYS_CLOSE);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(32u);
+
+    /* openat(AT_FDCWD, "/proc/self/maps", O_RDONLY, 0) -> res[13] */
+    emit_mov_eax(LX_SYS_OPENAT);
+    emit_mov_rdi_signed(0xFFFFFF9Cu);
+    emit_mov_esi(proc_path_addr);
+    emit_xor_edx();
+    emit_mov_r10d(0u);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(52u);
+
+    /* read(proc_fd, read_addr, 128) -> res[14] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(52u);
+    emit_mov_edi_eax();
+    emit_mov_esi(read_addr);
+    emit_mov_edx(128u);
+    emit_mov_eax(LX_SYS_READ);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(56u);
+
+    /* close(proc_fd) -> res[15] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(52u);
+    emit_mov_edi_eax();
+    emit_mov_eax(LX_SYS_CLOSE);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(60u);
+
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    g_linux_abi = 1;
+    task_run_all();
+    g_linux_abi = 0;
+
+    res = (volatile uint32_t *)(uintptr_t)(code + USER_RES_OFF);
+    info("Linux file syscall test (N3):");
+    sh_print(SH_PLAIN, "  res[0] open fd    : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    sh_print(SH_PLAIN, "  res[1] write      : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_print(SH_PLAIN, "  res[2] lseek      : ");
+    sh_print_u32(SH_PLAIN, res[2]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[3] read       : ");
+    sh_print_u32(SH_PLAIN, res[3]);
+    sh_print(SH_PLAIN, "  res[4] close      : ");
+    sh_print_u32(SH_PLAIN, res[4]);
+    sh_print(SH_PLAIN, "  res[5] statx      : ");
+    sh_print_u32(SH_PLAIN, res[5]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[9] file size  : ");
+    sh_print_u32(SH_PLAIN, res[9]);
+    sh_print(SH_PLAIN, "  res[6] dir fd     : ");
+    sh_print_u32(SH_PLAIN, res[6]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[7] getdents   : ");
+    sh_print_u32(SH_PLAIN, res[7]);
+    sh_print(SH_PLAIN, "  res[8] closedir   : ");
+    sh_print_u32(SH_PLAIN, res[8]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[10] file mmap : ");
+    sh_print_u32(SH_PLAIN, res[10]);
+    sh_print(SH_PLAIN, "  res[11] mmap mark : ");
+    sh_print_u32(SH_PLAIN, res[11]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[12] munmap    : ");
+    sh_print_u32(SH_PLAIN, res[12]);
+    sh_print(SH_PLAIN, "  res[13] proc fd   : ");
+    sh_print_u32(SH_PLAIN, res[13]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[14] proc rd   : ");
+    sh_print_u32(SH_PLAIN, res[14]);
+    sh_print(SH_PLAIN, "  res[15] proc cls  : ");
+    sh_print_u32(SH_PLAIN, res[15]);
+    sh_newline();
+
+    if (res[0] < ZH_MAX_FDS && res[1] == sizeof(msg) - 1u && res[2] == 0u &&
+        res[3] == sizeof(msg) - 1u && res[4] == 0u && res[5] == 0u &&
+        res[9] == sizeof(msg) - 1u && res[6] < ZH_MAX_FDS && res[7] >= 24u &&
+        res[8] == 0u && res[10] != 0xFFFFFFFFu && res[10] >= VMM_USER_HEAP_BASE &&
+        res[11] != 0u && res[12] == 0u && res[13] < ZH_MAX_FDS &&
+        res[14] > 0u && res[15] == 0u) {
+        ok("N3 FILE PASS: openat/write/lseek/read/close/statx/getdents64");
+    } else {
+        err("N3 FILE FAIL: see the values above");
+    }
+}
+
+/* N3 memfd：匿名文件节点 + 标准 fd 读写，不需要目录路径。 */
+void syscall64_memfd_test(void)
+{
+    static const char msg[] = "memfd";
+    uint8_t *code;
+    volatile uint32_t *res;
+    uint32_t res_addr = (uint32_t)(VMM_USER_BASE + USER_RES_OFF);
+    uint32_t msg_addr = (uint32_t)(VMM_USER_BASE + 0x400u);
+    uint64_t i;
+    int pid;
+
+    task_reset();
+    pid = task_create_va("syscall64memfd");
+    if (pid < 0) {
+        err("syscall64memfd: task_create_va failed");
+        return;
+    }
+    code = task_code_phys((uint32_t)pid);
+    if (code == (uint8_t *)0) {
+        err("syscall64memfd: no code page");
+        return;
+    }
+    for (i = 0u; i < 4096u; ++i) {
+        code[i] = 0u;
+    }
+    for (i = 0u; i < sizeof(msg); ++i) {
+        code[0x400u + i] = (uint8_t)msg[i];
+    }
+
+    g_win = code;
+    g_pos = 0u;
+
+    /* memfd_create(NULL, 0) -> res[0] */
+    emit_mov_eax(LX_SYS_MEMFD_CREATE);
+    emit_xor_edi();
+    emit_xor_esi();
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+
+    /* write(fd, msg, 5) -> res[1] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_esi(msg_addr);
+    emit_mov_edx((uint32_t)(sizeof(msg) - 1u));
+    emit_mov_eax(LX_SYS_WRITE);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(4u);
+
+    /* lseek(fd,0,SEEK_SET) -> res[2] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_esi(0u);
+    emit_xor_edx();
+    emit_mov_eax(LX_SYS_LSEEK);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(8u);
+
+    /* read(fd, 0x500, 16) -> res[3] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_esi((uint32_t)(VMM_USER_BASE + 0x500u));
+    emit_mov_edx(16u);
+    emit_mov_eax(LX_SYS_READ);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(12u);
+
+    /* close(fd) -> res[4] */
+    emit_mov_edi(res_addr);
+    emit_load_eax_at_edi(0u);
+    emit_mov_edi_eax();
+    emit_mov_eax(LX_SYS_CLOSE);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(16u);
+
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    g_linux_abi = 1;
+    task_run_all();
+    g_linux_abi = 0;
+
+    res = (volatile uint32_t *)(uintptr_t)(code + USER_RES_OFF);
+    info("Linux memfd_create test (N3):");
+    sh_print(SH_PLAIN, "  res[0] memfd fd   : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    sh_print(SH_PLAIN, "  res[1] write      : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[2] lseek      : ");
+    sh_print_u32(SH_PLAIN, res[2]);
+    sh_print(SH_PLAIN, "  res[3] read       : ");
+    sh_print_u32(SH_PLAIN, res[3]);
+    sh_print(SH_PLAIN, "  res[4] close      : ");
+    sh_print_u32(SH_PLAIN, res[4]);
+    sh_newline();
+
+    if (res[0] < ZH_MAX_FDS && res[1] == sizeof(msg) - 1u && res[2] == 0u &&
+        res[3] == sizeof(msg) - 1u && res[4] == 0u) {
+        ok("N3 MEMFD PASS: memfd_create + write/lseek/read/close");
+    } else {
+        err("N3 MEMFD FAIL: see the values above");
+    }
+}
+
+/* N2.1：Linux clone(CLONE_VM) 造线程。
+ * 父子跑同一段用户代码，靠 clone 返回值分支：父线程拿 tid，子线程拿 0。
+ * 子线程写共享窗口里的 flag 后 exit；父线程 sleep 等它，再读 flag。 */
+void syscall64_thread_test(void)
+{
+    static const char child_msg[] = "hello from a CLONE_VM thread\n";
+    static const char parent_msg[] = "parent thread sees the flag\n";
+    const uint32_t flags = 0x01250F00u;   /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CLEARTID|SETTID */
+    uint8_t *win;
+    volatile uint32_t *res;
+    uint32_t child_len;
+    uint32_t parent_len;
+    uint32_t child_msg_addr;
+    uint32_t parent_msg_addr;
+    uint32_t res_addr;
+    uint32_t ctid_addr;
+    uint32_t stack_addr;
+    uint32_t jz_pos;
+    uint32_t jmp_pos;
+    uint32_t child_label;
+    uint32_t parent_label;
+    uint64_t i;
+    int pid;
+
+    task_reset();
+
+    win = task_user_window(0);
+    if (win == (uint8_t *)0) {
+        err("syscall64thread: no 2MB user window available");
+        return;
+    }
+
+    child_len = (uint32_t)(sizeof(child_msg) - 1u);
+    parent_len = (uint32_t)(sizeof(parent_msg) - 1u);
+    for (i = 0u; i < child_len; ++i) {
+        win[USER_MSG_OFF + i] = (uint8_t)child_msg[i];
+    }
+    for (i = 0u; i < parent_len; ++i) {
+        win[0x260u + i] = (uint8_t)parent_msg[i];
+    }
+
+    g_win = win;
+    child_msg_addr = (uint32_t)(uintptr_t)(win + USER_MSG_OFF);
+    parent_msg_addr = (uint32_t)(uintptr_t)(win + 0x260u);
+    res_addr = (uint32_t)(uintptr_t)(win + USER_RES_OFF);
+    ctid_addr = res_addr + 28u;
+    stack_addr = (uint32_t)(uintptr_t)(win + 0x180000u);
+    g_pos = 0u;
+
+    /* clone(flags, child_stack, 0, ctid, 0) */
+    emit_mov_eax(LX_SYS_CLONE);
+    emit_mov_edi(flags);
+    emit_mov_esi(stack_addr);
+    emit_xor_edx();
+    emit_mov_r10d(ctid_addr);
+    emit_mov_r8d(0u);
+    emit_syscall();
+
+    /* 父/子都从这里返回：rax != 0 是父，== 0 是子 */
+    emit_test_eax();
+    jz_pos = emit_jz32_placeholder();
+    jmp_pos = emit_jmp32_placeholder();
+
+    child_label = g_pos;
+    /* 子线程：在共享窗口的 res[4]（res+16）写 flag */
+    emit_mov_eax(res_addr + 16u);
+    emit_store_at_eax(0x600DF00Du);
+    /* write(1, child_msg, child_len) */
+    emit_mov_eax(LX_SYS_WRITE);
+    emit_mov_edi(1u);
+    emit_mov_esi(child_msg_addr);
+    emit_mov_edx(child_len);
+    emit_syscall();
+    /* exit(0) */
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    parent_label = g_pos;
+    /* 父线程：先把 tid 存进 res[0] */
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+    /* futex_wait(ctid, tid)：等子线程 exit 时的 CLEARTID + FUTEX_WAKE */
+    emit_mov_eax(res_addr);
+    emit_load_edx_at_eax();
+    emit_mov_eax(LX_SYS_FUTEX);
+    emit_mov_edi(ctid_addr);
+    emit_xor_esi();
+    emit_syscall();
+    /* sleep 20 tick，等子线程先跑（Linux 号 6 在本内核仍回落到 zh sleep） */
+    emit_mov_eax(6u);
+    emit_mov_edi(20u);
+    emit_syscall();
+    /* res[1] = *(u32 *)(res + 16)：子线程写的 flag */
+    emit_mov_eax(res_addr);
+    emit_load_ecx_at_eax_disp(16u);
+    emit_mov_edi(res_addr);
+    emit_store_ecx(4u);
+    /* write(1, parent_msg, parent_len) */
+    emit_mov_eax(LX_SYS_WRITE);
+    emit_mov_edi(1u);
+    emit_mov_esi(parent_msg_addr);
+    emit_mov_edx(parent_len);
+    emit_syscall();
+    /* exit(0) */
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    patch_rel32(jz_pos, child_label);
+    patch_rel32(jmp_pos, parent_label);
+
+    for (i = 0u; i < USER_RES_COUNT; ++i) {
+        *((volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF + 4u * i)) = 0u;
+    }
+
+    task_allow_user_window(win);
+
+    pid = task_create("syscall64thread",
+                      (uint64_t)(uintptr_t)win,
+                      (uint64_t)(uintptr_t)(win + USER_WINDOW_BYTES - 16u));
+    if (pid < 0) {
+        err("syscall64thread: task_create failed");
+        return;
+    }
+
+    info("Linux clone(CLONE_VM) thread test (N2.1):");
+    plain("  flags     : CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM");
+    sh_print(SH_PLAIN, "  main pid  : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pid);
+    sh_newline();
+
+    g_linux_abi = 1;
+    task_run_all();
+    g_linux_abi = 0;
+
+    res = (volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF);
+    sh_print(SH_PLAIN, "  res[0] child tid  : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[1] seen flag  : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  threads created   : ");
+    sh_print_u32(SH_PLAIN, task_thread_count());
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[7] ctid       : ");
+    sh_print_u32(SH_PLAIN, res[7]);
+    sh_newline();
+
+    {
+        const task_t *main_t = task_lookup((uint32_t)pid);
+        const task_t *thread_t = task_lookup((uint32_t)pid + 1u);
+        if (main_t != (const task_t *)0 && thread_t != (const task_t *)0) {
+            plain(main_t->fds == thread_t->fds
+                  ? "  shared fd table   : yes (CLONE_FILES)"
+                  : "  shared fd table   : NO");
+            plain(main_t->sig_handler == thread_t->sig_handler
+                  ? "  shared sighand    : yes (CLONE_SIGHAND)"
+                  : "  shared sighand    : NO");
+        }
+    }
+
+    if (res[0] != 0u && res[0] != (uint32_t)-1 &&
+        res[1] == 0x600DF00Du && task_thread_count() >= 1u &&
+        res[7] == 0u) {
+        ok("N2.1 PASS: clone(CLONE_VM) thread + CLONE_CHILD_CLEARTID join");
+    } else {
+        err("N2.1 FAIL: see the values above");
+    }
+}
+
+/* N2.2：futex(FUTEX_WAIT/WAKE)。
+ * 子线程把 ready 写 1，然后 futex_wait(var, 0) 阻塞；父线程 sleep 后把 var 写 1，
+ * 再 futex_wake(var, 1)。子线程被唤醒后写 flag。 */
+void syscall64_futex_test(void)
+{
+    static const char child_msg[] = "futex child woke up\n";
+    static const char parent_msg[] = "parent woke the futex waiter\n";
+    const uint32_t flags = 0x00050F00u;
+    uint8_t *win;
+    volatile uint32_t *res;
+    uint32_t child_len;
+    uint32_t parent_len;
+    uint32_t child_msg_addr;
+    uint32_t parent_msg_addr;
+    uint32_t res_addr;
+    uint32_t stack_addr;
+    uint32_t jz_pos;
+    uint32_t jmp_pos;
+    uint32_t child_label;
+    uint32_t parent_label;
+    uint64_t i;
+    int pid;
+
+    task_reset();
+
+    win = task_user_window(0);
+    if (win == (uint8_t *)0) {
+        err("syscall64futex: no 2MB user window available");
+        return;
+    }
+
+    child_len = (uint32_t)(sizeof(child_msg) - 1u);
+    parent_len = (uint32_t)(sizeof(parent_msg) - 1u);
+    for (i = 0u; i < child_len; ++i) {
+        win[USER_MSG_OFF + i] = (uint8_t)child_msg[i];
+    }
+    for (i = 0u; i < parent_len; ++i) {
+        win[0x260u + i] = (uint8_t)parent_msg[i];
+    }
+
+    g_win = win;
+    child_msg_addr = (uint32_t)(uintptr_t)(win + USER_MSG_OFF);
+    parent_msg_addr = (uint32_t)(uintptr_t)(win + 0x260u);
+    res_addr = (uint32_t)(uintptr_t)(win + USER_RES_OFF);
+    stack_addr = (uint32_t)(uintptr_t)(win + 0x180000u);
+    g_pos = 0u;
+
+    emit_mov_eax(LX_SYS_CLONE);
+    emit_mov_edi(flags);
+    emit_mov_esi(stack_addr);
+    emit_xor_edx();
+    emit_mov_r10d(0u);
+    emit_mov_r8d(0u);
+    emit_syscall();
+
+    emit_test_eax();
+    jz_pos = emit_jz32_placeholder();
+    jmp_pos = emit_jmp32_placeholder();
+
+    child_label = g_pos;
+    /* ready = 1 */
+    emit_mov_eax(res_addr + 16u);
+    emit_store_at_eax(1u);
+    /* futex_wait(var, 0)：var 在 res+20 */
+    emit_mov_eax(LX_SYS_FUTEX);
+    emit_mov_edi(res_addr + 20u);
+    emit_xor_esi();
+    emit_xor_edx();
+    emit_syscall();
+    /* 被唤醒后写 flag = 0xF00DF00D */
+    emit_mov_eax(res_addr + 24u);
+    emit_store_at_eax(0xF00DF00Du);
+    emit_mov_eax(LX_SYS_WRITE);
+    emit_mov_edi(1u);
+    emit_mov_esi(child_msg_addr);
+    emit_mov_edx(child_len);
+    emit_syscall();
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    parent_label = g_pos;
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+    /* 给子线程时间进入 FUTEX_WAIT */
+    emit_mov_eax(6u);
+    emit_mov_edi(30u);
+    emit_syscall();
+    /* var = 1 */
+    emit_mov_eax(res_addr + 20u);
+    emit_store_at_eax(1u);
+    /* futex_wake(var, 1) */
+    emit_mov_eax(LX_SYS_FUTEX);
+    emit_mov_edi(res_addr + 20u);
+    emit_mov_esi(1u);
+    emit_mov_edx(1u);
+    emit_syscall();
+    /* 再睡一会儿，让子线程跑完 */
+    emit_mov_eax(6u);
+    emit_mov_edi(20u);
+    emit_syscall();
+    /* res[1] = flag */
+    emit_mov_eax(res_addr);
+    emit_load_ecx_at_eax_disp(24u);
+    emit_mov_edi(res_addr);
+    emit_store_ecx(4u);
+    emit_mov_eax(LX_SYS_WRITE);
+    emit_mov_edi(1u);
+    emit_mov_esi(parent_msg_addr);
+    emit_mov_edx(parent_len);
+    emit_syscall();
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    patch_rel32(jz_pos, child_label);
+    patch_rel32(jmp_pos, parent_label);
+
+    for (i = 0u; i < USER_RES_COUNT; ++i) {
+        *((volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF + 4u * i)) = 0u;
+    }
+
+    task_allow_user_window(win);
+
+    pid = task_create("syscall64futex",
+                      (uint64_t)(uintptr_t)win,
+                      (uint64_t)(uintptr_t)(win + USER_WINDOW_BYTES - 16u));
+    if (pid < 0) {
+        err("syscall64futex: task_create failed");
+        return;
+    }
+
+    info("Linux futex wait/wake test (N2.2):");
+    sh_print(SH_PLAIN, "  main pid  : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pid);
+    sh_newline();
+
+    g_linux_abi = 1;
+    task_run_all();
+    g_linux_abi = 0;
+
+    res = (volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF);
+    sh_print(SH_PLAIN, "  res[0] child tid  : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[1] woken flag : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_newline();
+
+    if (res[0] != 0u && res[0] != (uint32_t)-1 && res[1] == 0xF00DF00Du) {
+        ok("N2.2 PASS: futex FUTEX_WAIT blocked, FUTEX_WAKE resumed the thread");
+    } else {
+        err("N2.2 FAIL: see the values above");
+    }
+}
+
+/* N2.3：arch_prctl(ARCH_SET_FS/ARCH_GET_FS) + 用户态 fs:[0] 读取。
+ * 这一条是 TLS 的地基：pthread 的 thread pointer 就是 FS 基址，
+ * Chromium 的线程局部存储全挂在这上面。 */
+void syscall64_tls_test(void)
+{
+    uint8_t *win;
+    volatile uint32_t *res;
+    uint64_t *got;
+    uint32_t res_addr;
+    uint32_t tls_addr;
+    uint64_t i;
+    int pid;
+
+    task_reset();
+
+    win = task_user_window(0);
+    if (win == (uint8_t *)0) {
+        err("syscall64tls: no 2MB user window available");
+        return;
+    }
+
+    g_win = win;
+    res_addr = (uint32_t)(uintptr_t)(win + USER_RES_OFF);
+    tls_addr = (uint32_t)(uintptr_t)(win + 0x1A0000u);
+    g_pos = 0u;
+
+    /* arch_prctl(ARCH_SET_FS, tls_addr) */
+    emit_mov_eax(LX_SYS_ARCH_PRCTL);
+    emit_mov_edi(0x1002u);
+    emit_mov_esi(tls_addr);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(0u);
+
+    /* *(u64 *)tls_addr = 0x11223344，然后读 fs:[0] */
+    emit_mov_eax(tls_addr);
+    emit_store_at_eax(0x11223344u);
+    emit_load_eax_fs0();
+    emit_mov_edi(res_addr);
+    emit_store_eax(4u);
+
+    /* arch_prctl(ARCH_GET_FS, res+16) */
+    emit_mov_eax(LX_SYS_ARCH_PRCTL);
+    emit_mov_edi(0x1003u);
+    emit_mov_esi(res_addr + 16u);
+    emit_syscall();
+    emit_mov_edi(res_addr);
+    emit_store_eax(8u);
+
+    emit_mov_eax(LX_SYS_EXIT);
+    emit_xor_edi();
+    emit_syscall();
+
+    for (i = 0u; i < USER_RES_COUNT; ++i) {
+        *((volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF + 4u * i)) = 0u;
+    }
+
+    task_allow_user_window(win);
+
+    pid = task_create("syscall64tls",
+                      (uint64_t)(uintptr_t)win,
+                      (uint64_t)(uintptr_t)(win + USER_WINDOW_BYTES - 16u));
+    if (pid < 0) {
+        err("syscall64tls: task_create failed");
+        return;
+    }
+
+    info("arch_prctl FS base / TLS test (N2.3):");
+    sh_print(SH_PLAIN, "  task pid  : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pid);
+    sh_newline();
+
+    g_linux_abi = 1;
+    task_run_all();
+    g_linux_abi = 0;
+
+    res = (volatile uint32_t *)(uintptr_t)(win + USER_RES_OFF);
+    got = (uint64_t *)(uintptr_t)(win + USER_RES_OFF + 16u);
+    sh_print(SH_PLAIN, "  res[0] set_fs ret : ");
+    sh_print_u32(SH_PLAIN, res[0]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[1] fs:[0]     : ");
+    sh_print_u32(SH_PLAIN, res[1]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  res[2] get_fs ret : ");
+    sh_print_u32(SH_PLAIN, res[2]);
+    sh_newline();
+    sh_print(SH_PLAIN, "  get_fs value      : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)(*got & 0xFFFFFFFFu));
+    sh_newline();
+
+    if (res[0] == 0u && res[1] == 0x11223344u && res[2] == 0u &&
+        *got == (uint64_t)tls_addr) {
+        ok("N2.3 PASS: arch_prctl FS base works, fs:[0] reads the TLS word");
+    } else {
+        err("N2.3 FAIL: see the values above");
+    }
+}

@@ -21,15 +21,20 @@
 #include "../mm/phys.h"  // [ADD]  M3 物理内存：Multiboot2 内存图 + 页帧位图分配器
 #include "fb.h"  // [ADD] M25：Multiboot2 帧缓冲（图形模式 + 点阵字体）
 #include "ata.h"  // [ADD]  B 组第 2 个功能：ATA PIO 驱动
+#include "acpi.h"
+#include "e1000.h"
+#include "smp.h"  // [ADD] M38：ACPI 表发现（MCFG/ECAM）
 #include "ahci.h"  // [ADD] M31：AHCI（SATA）
 #include "nvme.h"  // [ADD] M32：NVMe（PCIe SSD）
 #include "xhci.h"  // [ADD] M33：USB（xHCI + HID 键盘）
+#include "mouse.h"  // [ADD] M37：PS/2 鼠标
 #include "users_persist.h"  // [ADD]  B 组第 2 个功能：用户表持久化
 // [ADD] 本文件已有 static klog(enum log_level,...)，不能包含 klog.h，改用别名声明
 extern void klog_init(void); // [ADD]
 extern void klog_ring(const char *fmt, ...); // [ADD]
 #include "tss.h"  // [ADD]  M1 用户态：含 DPL=3 用户段的 GDT + TSS
 #include "syscall.h"  // [ADD]  M2 系统调用：int 0x80 门与分发器
+#include "syscall64.h"  // [ADD]  N1.1：x86_64 syscall/sysret 入口
 
 /*
  * 内核入口。执行状态是这样：GRUB（multiboot2）把控制权交给 boot/boot.asm 的 _start 时
@@ -205,6 +210,41 @@ void kernel_main(uint32_t mb2_magic, uint32_t mb2_info)
 
     klog(LOG_INFO, "vga: text mode 80x25, framebuffer 0xb8000");
     klog_ring("vga: text mode 80x25, framebuffer 0xb8000"); // [ADD]
+    /* [ADD] M38：ACPI 表发现。放在这里是因为 NVMe/AHCI 都要用 ECAM 读配置空间，
+     * 而 ECAM 基址只有 MCFG 表里才有。找不到也继续跑，PCI 退回 0xCF8。 */
+    if (acpi_init(mb2_info)) {
+        klog(LOG_INFO, "acpi: RSDP found, table list ready");
+        klog_ring("acpi: RSDP found, table list ready");
+    } else {
+        klog(LOG_INFO, "acpi: no RSDP (ACPI tables unavailable)");
+        klog_ring("acpi: no RSDP (ACPI tables unavailable)");
+    }
+    /* [ADD] M39：解析 MADT，把"这台机器有几个核 / APIC 在哪"先弄清楚。
+     * 这一步只读，不启动 AP；`smp` 命令可以看细节。 */
+    if (smp_init()) {
+        char smp_line[96];
+        uint32_t n = smp_cpu_count();
+        uint32_t k = 0u;
+
+        smp_line[k++] = 's'; smp_line[k++] = 'm'; smp_line[k++] = 'p'; smp_line[k++] = ':';
+        smp_line[k++] = ' ';
+        if (n >= 100u) { smp_line[k++] = (char)('0' + (n / 100u)); n %= 100u; }
+        if (k > 5u || n >= 10u) { smp_line[k++] = (char)('0' + (n / 10u)); n %= 10u; }
+        smp_line[k++] = (char)('0' + n);
+        smp_line[k++] = ' ';
+        smp_line[k++] = 'C'; smp_line[k++] = 'P'; smp_line[k++] = 'U';
+        smp_line[k++] = '('; smp_line[k++] = 's'; smp_line[k++] = ')';
+        smp_line[k++] = ' ';
+        smp_line[k++] = 'f'; smp_line[k++] = 'r'; smp_line[k++] = 'o'; smp_line[k++] = 'm';
+        smp_line[k++] = ' '; smp_line[k++] = 'M'; smp_line[k++] = 'A'; smp_line[k++] = 'D';
+        smp_line[k++] = 'T';
+        smp_line[k] = '\0';
+        klog(LOG_INFO, smp_line);
+        klog_ring(smp_line);
+    } else {
+        klog(LOG_INFO, "smp: no MADT, assuming 1 CPU");
+        klog_ring("smp: no MADT, assuming 1 CPU");
+    }
     klog(LOG_INFO, "console [tty0] enabled");
     klog_ring("console [tty0] enabled"); // [ADD]
 
@@ -218,6 +258,7 @@ void kernel_main(uint32_t mb2_magic, uint32_t mb2_info)
     /* 中断子系统：顺序必须是 IDT -> PIC -> 键盘驱动 -> 最后开中断 */
     idt_init();
     syscall_init(); // [ADD]  M2 系统调用：给向量 0x80 挂 DPL=3 的门
+    syscall64_init(); // [ADD]  N1.1：EFER.SCE + LSTAR/FMASK，保留 int 0x80 旧路径
     klog(LOG_INFO, "idt: 256 entries, vectors 0-47 installed");
     klog_ring("idt: 256 entries, vectors 0-47 installed"); // [ADD]
 
@@ -226,6 +267,11 @@ void kernel_main(uint32_t mb2_magic, uint32_t mb2_info)
     klog_ring("pic: 8259A remapped, IRQ0-15 -> vectors 32-47"); // [ADD]
 
     keyboard_init();
+    /* [ADD] M37：PS/2 鼠标。没接鼠标就安静地跳过，不影响启动；
+     * 有鼠标就在屏幕正中显示准星，用户可用 `mouse off` 关掉 */
+    if (mouse_init()) {
+        fb_pointer_set_enabled(1);
+    }
     klog(LOG_INFO, "keyboard: PS/2 IRQ1 enabled, 256-byte ring buffer");
     klog_ring("keyboard: PS/2 IRQ1 enabled, 256-byte ring buffer"); // [ADD]
 
@@ -262,6 +308,20 @@ void kernel_main(uint32_t mb2_magic, uint32_t mb2_info)
         vga_print("[USB] xHCI keyboard up\n", VGA_BLUE, VGA_BLACK);
     } else {
         vga_print("[USB] no xHCI keyboard (PS/2 only)\n", VGA_DARK_GREY, VGA_BLACK);
+    }
+    /* [ADD] M40：e1000 网卡（QEMU 的 -device e1000）。轮询式，不开中断；
+     * 没网卡就安静跳过，`net` / `ping` 会提示 no e1000 controller。 */
+    if (e1000_init() == 0) {
+        if (e1000_link_up()) {
+            vga_print("[NET] e1000 up, link up\n", VGA_BLUE, VGA_BLACK);
+            klog_ring("net: e1000 up, link up");
+        } else {
+            vga_print("[NET] e1000 up, link down\n", VGA_BLUE, VGA_BLACK);
+            klog_ring("net: e1000 up, link down");
+        }
+    } else {
+        vga_print("[NET] no e1000 controller\n", VGA_DARK_GREY, VGA_BLACK);
+        klog_ring("net: no e1000 controller");
     }
     if (ahci_init() == 0) {
         vga_print("[AHCI] SATA controller up\n", VGA_BLUE, VGA_BLACK);

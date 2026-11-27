@@ -1,13 +1,22 @@
 # zh_OS 1.0 (x86_64)
 
-zh_OS 是个 x86_64 的 64 位小内核：GRUB2 + Multiboot2 引导，NASM 加不带 libc 的 freestanding
-C，屏幕是 80x25 VGA 彩色文本。现在能跑长模式、4 级页表、GDT、IDT/ISR/PIC、PS/2 键盘、
-行编辑器、仿 Linux 的账户登录、带彩色提示符的内置 Shell、内存文件系统 ramfs、ATA PIO 磁盘
-驱动（账户表能持久化），还有 FAT16 只读挂载。
+zh_OS 是一个从零自研的 x86_64 操作系统：GRUB2 + Multiboot2 引导，NASM 加不带 libc 的
+freestanding C。现在有长模式、4 级页表、GDT、IDT/ISR/PIC、PS/2 键盘鼠标、仿 Linux 的账户
+登录、内置 Shell、ramfs / ext2 / FAT16、ATA/AHCI/NVMe、e1000 网络与 TLS，以及 **M52 图形
+桌面 2.0**（后台缓冲合成、双工作区、可缩放/最大化/最小化的窗口、窗口内 Terminal
+直接复用完整内核命令表、真实 ramfs 文件浏览、内置 HTTP 浏览器（文字 + 图片缩略图）、顶栏日历/通知/快捷设置）。文本控制台仍然保留，
+Shell 里执行 `desktop` 进桌面，Esc 回文本模式。
 
 版本号只有一个来源，kernel/version.h 的 ZH_OS_VERSION_TEXT。启动横幅、uname、登录横幅、
 GRUB 菜单项都从它取；build.sh 构建时会拿脚本侧的 VERSION_TEXT 跟它对一遍，改一处忘了另一处
 直接报错，不会悄悄漂版本。
+
+## 浏览器路线
+
+2026-11-22 起，浏览器主线改为**原生 Chromium 长期路线**：先补 Linux x86_64 系统调用门、
+任务/线程、动态 ELF、`mmap` 和网络栈，再运行上游 Chromium。远程 Edge PoC 的代码、ISO 备份
+和截图保留为历史备用方案，但不再作为主线迭代。Gate 计划和第一步见
+`docs/Chromium原生路线.md`。
 
 开发在 Windows 11 上，构建放在 WSL2 的 Ubuntu 里跑。脚本全是 Linux 的 `.sh`，一律在 WSL
 内执行，不生成任何 `.bat`。产物是 zh_OS-1.0.iso，Hybrid ISO，QEMU / VirtualBox / VMware
@@ -32,12 +41,15 @@ zh_OS/
 │   ├── ring3.asm   进 ring3 保存内核现场 / usermode_resume 回内核（M2）
 │   ├── usermode.c  ring3 自检：拼机器码、页表 U/S 置位、iretq 降权（M1）
 │   ├── syscall.c   int 0x80 门、sys_write/ticks/exit/cpl（M2）、putc/sleep（M4）、fork/wait（M7）、exec（M8）
-│   ├── task.c      M4 进程与调度：TCB、引导帧、时钟抢占、环形轮转、异常杀任务
+│   ├── syscall64.c N1-N3：syscall 入口、Linux ABI、CLONE_VM/futex/TLS、mmap/brk、openat/statx/getdents64/memfd
+│   ├── syscall64_entry.asm N1.2：syscall 入口，切到当前任务内核栈并构造 struct regs
+│   ├── task.c      M4 进程与调度：64 个 TCB、引导帧、时钟抢占、环形轮转、异常杀任务
 │   ├── task_switch.asm  M4 zh_sched_enter / zh_resume_frame / zh_sched_leave
 │   ├── vmm.c       M5 进程地址空间：每进程 PML4/PDPT/PD/PT、4KB 页、独立 CR3
-│   ├── elf.c       M6 ELF64 装载器：校验头、按 PT_LOAD 逐段映射并拷贝、取 e_entry
+│   ├── elf.c       M6 ELF64 装载器：校验头、按 PT_LOAD 逐段映射并拷贝、取 e_entry；N4 加 ET_DYN + RELATIVE 重定位和 AT_PHDR/PT_INTERP 记录
 │   ├── klog.c      内核日志环（128 槽，dmesg 数据源）
 │   └── history.c   Shell 历史（上/下箭头召回）
+├── gui/            图形桌面（M52：desktop.c 合成器 + 窗口管理器 + 自绘应用图标）
 ├── drivers/        设备驱动（vga、keyboard、pit、ata、fb）
 │   ├── ata.c       ATA PIO：LBA28 读写主/从盘，LBA 200 存取用户表
 │   ├── fb.c        M25 线性帧缓冲控制台：Multiboot2 标签解析 + 清屏/写字/滚屏 + res 换模式
@@ -46,7 +58,7 @@ zh_OS/
 ├── users/          账户与登录（users.c/.h、login.c/.h、users_persist.c/.h）
 ├── shell/          Shell（shell.c/.h、commands.c 命令表、cmd_*.c 各命令实现）
 ├── fs/             文件系统（ramfs.c 内存 FS、fat16.c FAT16 只读、ext2.c ext2 只读、vfs.c 统一命名空间挂载表、initrd.c 把嵌入的 ELF 铺进 /bin、file.c 每进程 fd 表）
-├── user/           用户态程序（hello.c、forkdemo.c、execdemo.c、fddemo.c、wrdemo.c、spawndemo.c、argvdemo.c、reexec.c、zhsh3.c、ls.c、cat.c、cowdemo.c、demanddemo.c、spin.c、sigdemo.c、sigcatch.c、jobdemo.c：用 gcc 编成真 ELF64；user.ld：链接到 0x40000000）
+├── user/           用户态程序（hello.c、forkdemo.c、execdemo.c、fddemo.c、wrdemo.c、spawndemo.c、argvdemo.c、reexec.c、zhsh3.c、ls.c、cat.c、cowdemo.c、demanddemo.c、spin.c、sigdemo.c、sigcatch.c、jobdemo.c、piedemo.c、auxdemo.c、dyndemo.c、interp.c：用 gcc 编成真 ELF64；user.ld/dyn.ld/interp.ld：链接脚本）
 ├── mm/             内核堆（heap.c：2MB 池的 first-fit + 相邻块合并）
 │   └── phys.c      M3 物理内存：Multiboot2 内存图 + 4KB 页帧位图分配器
 ├── arch/           CPU 信息采集（cpuinfo.c，CPUID 封装）
@@ -58,7 +70,7 @@ zh_OS/
 ├── check.sh        只读环境体检：打印 gcc/nasm/grub-mkrescue/xorriso/qemu 版本
 ├── build.sh        一键编译（内核 + 用户态 ELF + 二进制嵌入）+ grub-mkrescue 出 ISO
 ├── env.mode        工具链路线（system-gcc / cross）
-├── COMMANDS.txt    67 条内置命令速查与详解
+├── COMMANDS.txt    68 条内置命令速查与详解
 └── README.md
 ```
 
@@ -216,7 +228,7 @@ VGA 文本模式是 CP437 字符集，没有中文字模。内核里的提示/�
 | `passwd [user]` | 改自己密码；root 可用 `passwd <user>` 改他人 | 普通用户仅能改自己 |
 | `color` | 8 行 × 2 列一次展示 16 种前景色 | 全部用户 |
 | `reboot` | 通过 8042 键盘控制器 `0xFE` 复位 CPU | 全部用户 |
-| `shutdown` | 打印 `System halted.` 后 `cli; hlt` 停机（无 ACPI 断电） | 全部用户 |
+| `shutdown` | 优先经 ACPI S5 真正断电（`Powering off via ACPI S5...`）；SLP_TYP 依次尝试 DSDT `_S5_` 的值、`0`（QEMU）和 `5`（VirtualBox）；没有 FADT 电源寄存器时回退 `cli; hlt` 停机 | 全部用户 |
 | `meminfo [test]` | 显示内核堆用量（pool/used/free/blocks）；`test` 跑分配/合并/越界自测 | 全部用户 |
 | `uptime` | 显示开机时长 `up X hours, Y minutes, Z seconds` | 全部用户 |
 | `date` | 显示 RTC 日期与时间 `YYYY-MM-DD HH:MM:SS` | 全部用户 |
@@ -250,7 +262,7 @@ VGA 文本模式是 CP437 字符集，没有中文字模。内核里的提示/�
 | `demand` | 跑 `/bin/demanddemo.elf`：它声明 64KB `.bss`（16 页）却只碰 3 页，命令打印 `cost@load` / `cost@run` / `pages materialised`，证明页在第一次访问时才出现（M16） | 全部用户 |
 | `sig` | 投递一个 SIGKILL 给还没跑的自旋进程 + 跑 `/bin/sigdemo.elf`（fork→kill→waitpid），打印 `term_sig` / `exit_code=137`，证明信号在回 ring3 那一刻才送达（M17） | 全部用户 |
 
-合计 64 条，与 `help` 输出条数一致。其中 `ls/cd/pwd/cat/mkdir/touch/rm`
+合计 76 条，与 `help` 输出条数一致。其中 `ls/cd/pwd/cat/mkdir/touch/rm`
 操作的是 ramfs（内存文件系统），`fatls/fatcat` 操作的是 FAT16 只读盘，
 `ring3/syscall` 是用户态自检，`memmap` 看物理内存，`tasks/taskrun` 看进程与调度，
 `vmspace` 看每个进程自己的页表，互不覆盖、互不干扰。
@@ -350,7 +362,7 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
 | 操作 | 预期结果 |
 | --- | --- |
 | `login: zh` / `Password: zh` | 绿色 `Welcome back, zh!` + 绿色 `[zh@zh_OS ~]$` |
-| `help` | 彩色 64 条命令列表 |
+| `help` | 彩色 76 条命令列表 |
 | `color` | 一屏 16 色板 |
 | `ls` / `cd /home/zh` / `pwd` / `cat readme.txt` | ramfs 列目录、切目录、打印路径与文件内容 |
 | `mkdir tmp` / `touch a.txt` / `rm a.txt` | ramfs 建目录、建文件、删除，均绿字反馈 |
@@ -367,7 +379,7 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
 | `fatmount` → `fatls /` | 绿字 `fat16 mounted`，列出 `HELLO.TXT ZH.TXT SUB/` |
 | `fatcat /hello.txt` / `fatcat /sub/zh.txt` | 打印文件内容（8.3 名大小写不敏感） |
 | `ls /`（ramfs）与 `fatls /`（FAT16） | 各自独立，ramfs 仍是 `home/ root/` |
-| `shutdown` / `reboot` | 黄字停机 / 重新引导到登录界面 |
+| `shutdown` / `reboot` | 绿字 `Powering off via ACPI S5...` 后虚拟机断电退出 / 重新引导到登录界面 |
 
 ## 七、已知限制
 
@@ -381,7 +393,7 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
   启动阶段才从 `LBA 200-207` 读回，`useradd` / `passwd` 成功后立即回写。
   只从 ISO/CD 启动时写扇区会失败（返回 `-EROFS`），此时命令仍会成功但追加黄字
   `[warn] disk read-only, changes lost on reboot`，重启后复位为 `zh`。
-  密码只存 FNV-1a 64 位哈希（非密码学哈希，仅教学演示）。
+  密码只存 FNV-1a 64 位哈希（非密码学哈希，仅用于演示）。
 - ramfs 全内存态：目录树与文件内容都在内核堆里，重启清空、不落盘；
   单目录上限 32 个子项、路径最多 8 段、`cat` 单次读上限 4KB（超出截断）。
 - FAT16 只读且功能收窄：不实现写 / `mkdir` / `rm`；只解析 8.3 短文件名，
@@ -414,7 +426,7 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
   inode 权限位，只有「root 全树 / 普通用户限自己 home 子树」这一层粗粒度检查。
   外加 Shell 历史的上/下箭头召回；无组合键、无功能键、无 USB 键盘。
 - 显示：仅 VGA 文本模式 80x25 / CP437，无图形模式、无 UTF-8 中文字模。
-- 电源管理：`reboot` 依赖 8042 复位线；`shutdown` 只是 `cli; hlt`，不触发 ACPI 断电。
+- 电源管理：`reboot` 依赖 8042 复位线；`shutdown` 已支持 ACPI S5 软关机（FADT `PM1a_CNT_BLK` + DSDT `_S5_`，`acpi` 命令可查看端口与 SLP_TYP），没有电源寄存器时回退到 `cli; hlt`。ACPI 休眠（S3/S4）与重启仍未实现。
 - 从 ISO 启动没有可写介质：CD/ISO 无法写入，因此持久化只在挂载可写磁盘时生效。
 
 ### ATA PIO 持久化（已实现，B 组第 2 个功能）
@@ -569,6 +581,146 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
   flags=5 (R-X)  vaddr=0x40000000 filesz=0x65 memsz=0x65`）；屏 3 一屏看全流程：
   `pages mapped: 1`、`pid 0  cr3=0x355000`、`sys_write: 36 bytes delivered for ring 3`、
   `state=DEAD exit code=42`、`M6 PASS`。
+- N4.2a 追加 Linux 初始栈：`user/user.ld` 用 `PHDRS { all PT_LOAD FILEHDR PHDRS; }`
+  把 ELF 头和程序头装进第一个 `PT_LOAD`，`elf_load_into()` 用包含 `e_phoff` 的段算出
+  真实 `AT_PHDR`；`task_create_elf()` 调 `build_linux_stack()` 在栈页顶端铺
+  `argc/argv/envp/auxv`，`rsp=0x401ffe00`。`elf aux` 跑 `user/auxdemo.c`，验证
+  `argc=1`、`AT_PAGESZ=4096`、`AT_PHENT=56`、`AT_PHDR` 指向的 `p_type` 是 `PT_LOAD`；
+  QEMU 与 VirtualBox 都出现 `N4.2a PASS`，截图在 `build/m25_verify/n4_*_aux.png`。
+  N4.2a 时 `PT_INTERP` 仍拒绝，`AT_BASE` 暂为 0。
+- N4.2b1 接上 `PT_INTERP` 交棒：`elf_image_t` 记录 `load_base/main_entry/interp_base/interp_entry`；
+  `task_create_elf_dyn()` 先装 main，再把 interp 装进同一地址空间，boot 到 interp；
+  `build_linux_stack()` 的 `AT_ENTRY` 指 main、`AT_BASE` 指 interp。`user/dyn.ld` 生成
+  带 `PT_INTERP /lib/interp.elf` 的 `dyndemo.elf`，`user/interp.ld` 把测试 interp 固定装在
+  `0x40080000`；`elf dyn` 的 QEMU/VirtualBox 都出现 `N4.2b PASS`。这只是交棒测试，
+  interp 不解析 `DT_NEEDED`/GOT/PLT，真 `ld.so` 属于 N4.2b2。
+- N4.2b2a 跑通真实静态 glibc：`user/glibcdemo.c` 用 `gcc -static` 生成 816888 字节的
+  `build/glibcdemo.elf`，`elf glibc` 装载 4 个 `PT_LOAD`、`pages=178`。`build_linux_stack()`
+  补 `AT_RANDOM` 与 16 字节随机区，`syscall64.c` 补 `exit_group`、`set_tid_address`、
+  `set_robust_list`、`rseq`、`clock_gettime`，并让 `readlinkat`、`prlimit64`、`getrandom` 明确返回
+  `-ENOSYS`。QEMU 与 VirtualBox 都出现 `N4.2b2a PASS: static glibc reached main() and
+  returned 0`，截图在 `build/m25_verify/n4_*_glibc.png`。这还是静态链接，不是真 ld.so。
+- N4.2b2b2 跑通真 `ld.so` + 真 `libc.so.6`：用户窗口扩到 8MB + 8MB 堆，`linux_mmap`
+  支持 `MAP_FIXED`，补 `pread64`/`writev`/`DT_RELR`，真 ld.so 作为 interpreter 时内核
+  不再重复做 RELATIVE；文件 mmap 后按 `PT_LOAD` 的 `p_filesz`/`p_memsz` 差清零 BSS，
+  避免整文件映射把文件尾部的调试字符串带进 libc 的 stdout 锁。`elf so` 装载
+  `build/dynglibc.elf`，ld.so 自己找到并加载 `/lib/libc.so.6`，依次调用 libc/ld.so 的
+  fini 后 exit 0。QEMU 与 VirtualBox 都出现
+  `N4.2b2b2 PASS: real ld.so loaded and the dynamic program exited 0`，截图在
+  `build/m25_verify/n4_probe.png` 与 `build/m25_verify/n4_vbox_so.png`。
+- N5.1 跑通动态 glibc 的 `pthread_create/pthread_join`：`user/pthreaddemo.c` 用
+  256KB 线程栈创建一个 worker，`pthread_join` 校验返回值 42 和共享变量 41。内核侧补
+  `FUTEX_WAIT_BITSET`/`FUTEX_WAKE_BITSET`、`clone3=ENOSYS` 回退、`sched_yield`、
+  `madvise`，并把 `task_create_elf_dyn()` 的 64KB 栈白名单扩到 `pt*`。另外修了 ramfs：
+  `/lib` 对普通用户可读（等价 0755），否则以 `zh` 登录时 ld.so 打开 `/lib/libc.so.6`
+  会得到 `Operation not permitted`。QEMU 与 VirtualBox 都出现 `N5.1 PASS`，截图在
+  `build/m25_verify/n5_qemu_pthread.png` 与 `build/m25_verify/n5_vbox_pthread.png`。
+  全量回归还修了 `user_word_ok()` 不接受旧 identity 2MB 窗口的问题，N2.3 `arch_prctl`
+  TLS 测试在 QEMU/VBox 都恢复 PASS。
+- N5.2a 把固定窗口从 8MB + 8MB 扩到 64MB + 64MB（总 128MB），每段 32 张连续 PTE 页；
+  `vmm_space_t` 的按需页标记改成 `kmalloc` 指针，避免 32KB 结构体压在 8KB 内核栈上。
+  `elf.c` 的 `touched[]` 改为 1 bit/页 位图，新增 `kernel/string.c` 提供内核
+  `memcpy/memset`。新增 `user/pthreadbig.c`，不设 stacksize，走 glibc 默认 8MB 线程栈；
+  QEMU/VBox 都出现 `N5.2 PASS: default 8MB pthread stack reached clean exit 0`。
+  这只是固定窗口，不是动态 VMA。
+- N5.2b/N5.2c 把固定窗口升级成 1GB 用户 arena：`VMM_USER_BASE=0x40000000`，
+  低 64MB 仍放 ELF/主线程栈，`0x44000000` 起 960MB 给 mmap/brk；`pt_pages[]` 只存
+  512 个 2MB 槽的页号，PTE 页首次碰才分配；`desire` 改成 2bit/页 位图（64KB）。
+  这样每个新地址空间不再预占 256KB 连续 PTE + 32KB 数组。`elf`、`elf so`、
+  `elf fork`、`elf exec`、`elf pthreadbig` 在 QEMU/VBox 双环境全部 PASS；
+  备份 `build/zh_OS-1.0-n5.2c-arena1g.iso`（MD5 `E8CC791186BE13885A66CD38B9E8E0E5`）。
+  仍不是真正的动态 VMA；单次 mmap 上限 960MB。
+- N5.2d 在 16TB 处另开 2TB 高区（PML4[32..35]）：每个地址空间预占 4 张 PDPT，
+  PD/PTE 页按 1GB/2MB 段惰性分配；`high_top` + `vmm_vma` 链表记录 `PROT_NONE`
+  保留区和可读写段，不再为高区维护整段位图。`elf mmapbig` 申请 1GB/2GB
+  `PROT_NONE`、只碰首尾页后 `mprotect`/`munmap`，QEMU/VBox 双环境 PASS。
+  备份 `build/zh_OS-1.0-n5.2d-high2t.iso`（MD5 `099E5E10F7B788EBEB4EB3732531E1E4`，21,979,136 字节）。
+- N5.3 补上 Linux `execve`(59)：`linux_execve()` 从用户态逐段复制 path/argv/envp，
+  用 `ramfs_read_file` 取主 ELF，`task_exec_current_linux()` 新建地址空间、16 页新栈、
+  装主 ELF 与 `PT_INTERP`（`/lib64/ld-linux-x86-64.so.2`），再按 Linux 规范铺栈并跳到
+  `ld.so` 入口。验收 `elf execdyn`：动态 glibc 程序 `fork` → 子进程 `execve` 自己并带
+  `argv[1]="child"` → 子进程在 glibc `main()` 里 `exit(7)` → 父进程 `wait4` 收到 7、
+  父进程自身干净退出 0。QEMU/VBox 双环境 PASS（`N5.3 PASS: Linux execve dynamic ELF + wait4 OK`）。
+- N5.3 两个必须记住的坑：
+  1. **栈布局方向**：字符串池必须放在 `rsp` 之上（页尾方向），`rsp` 尽量贴近页首。
+     早期把字符串放页首 `0x40`、`rsp` 在 `0xCC0`，等于把 `argv[1]` 放在栈顶下方 3KB，
+     `ld.so` 启动压栈直接把它踩成 0，表现为 `argv[1]` 永远空、程序反复 exec 自己。
+  2. **COW 后必须重载 CR3**：`vmm_space_clone()` 把父进程 PTE 改成只读+COW，但 TLB 里
+     还留着可写项的陈旧映射；不重载 CR3，父进程继续写栈不触发 COW，父子共享同一帧，
+     子进程一写栈就踩坏父进程的栈 canary，父进程返回时报 `*** stack smashing detected ***`。
+     `task_fork_current()` 末尾补 `vmm_load_cr3(parent->cr3)` 后消失（QEMU 上原本必现，
+     VBox 上是概率性触发）。
+
+  ISO 备份 `build/zh_OS-1.0-n5.3-execdyn.iso`，MD5 `CE5EF2BB7481CC43DDFE7C934B8C870B`，22,005,760 字节。
+  同轮全量回归（QEMU + VBox）：N1.1/N1.2/N1.3/N2.1/N2.2/N2.3/N3 mmap/file/memfd、N4.1/N4.2a/
+  N4.2b1/N4.2b2a/N4.2b2b2、N5.1/N5.2 pthreadbig、`elf fork`/`elf exec`/`elf mmapbig` 全 PASS。
+- N5.4a 把 ring3 的 BSD socket 面接上真实 TCP：`socket(41)/connect(42)/sendto(44)/
+  recvfrom(45)/shutdown(48)/getsockname(51)/setsockopt(54)/getsockopt(55)`，
+  `read/write/close` 按 fd 类型分派到 socket 而不是 ramfs。fd 表新增 `kind`
+  （`ZH_FD_FILE/DIR/SOCKET`），socket 槽存 `&g_socks[i]`。底层复用
+  `drivers/http.c` 的同步 TCP（`net_tcp_open` + `http_net_send/recv`）。
+  验收 `elf nettest`：动态 glibc 程序用 `socket()/connect()/send()/recv()/close()`
+  连 `10.0.2.2:8080`（QEMU slirp / VBox NAT 的宿主别名），取回 HTTP 200。
+  QEMU/VBox 双环境 PASS（`N5.4a PASS: ring3 socket + TCP send/recv over e1000`）。
+- N5.4a 三个必须记住的坑：
+  1. **QEMU 必须把测试服务起在 WSL 里**：QEMU 跑在 WSL 里，slirp 把 10.0.2.2 转发到
+     *WSL 自己*的 127.0.0.1。服务起在 Windows 侧时 slirp 直接回 RST，表现是
+     `connect -> -1 (ECONNREFUSED)`，而 VBox NAT 走 Windows 进程、同一个端口能通。
+     用 `-object filter-dump,id=f0,netdev=n0,file=/tmp/x.pcap` 抓到 SYN + RST 后
+     确认了这一点。
+  2. **`sys_write` 的 256 字节上限会吃掉 printf**：glibc stdio 全缓冲，一次 flush 4KB；
+     旧代码 `len > USER_MSG_MAX` 直接拒绝，nettest 的整段输出都丢了。改成按 256 字节切片。
+  3. **动态程序要 64KB 启动栈**：`task_create_elf_dyn` 原先按程序名前缀给栈，
+     `nettest` 不在名单里只拿到 1 页，`printf` 一压栈就 #PF 在 `0x43ffefd0`。
+- N5.4a 当前限制：单链路（同时只能有一个已连接 socket）、只有客户端 TCP、
+  没有 bind/listen/accept、没有 UDP、没有 `epoll`、`sendmsg/recvmsg` 返回 ENOSYS。
+- N5.4b 补上 UDP + DNS，让 glibc 的 `getaddrinfo` 真的能解析域名：新增 `drivers/udp.c`
+  （自己 ARP 取下一跳、DF 置位、UDP 校验和），`kernel/socket.c` 重写成 STREAM/DGRAM 双类型
+  （`type`/`local_port`/`rx_sport`/1KB 收包缓存，DGRAM 端口 `40000+槽号`），
+  `syscall64` 补 `bind/sendto/recvfrom/poll/select/uname/getuid/getgid`，
+  `fs/initrd.c` 生成 `/etc/resolv.conf`、`/etc/hosts`、`/etc/nsswitch.conf`。
+  验收 `elf dnstest`：`getaddrinfo("example.com")` 两次拿到 `93.184.216.34`，
+  QEMU/VBox 双环境 PASS（`N5.4b PASS: glibc getaddrinfo over ring3 UDP + DNS`）。
+- N5.4b 四个必须记住的坑：
+  1. **`SOCK_CLOEXEC` 毁掉 `socket()`**：glibc 传的是 `SOCK_DGRAM|0x80000`，
+     只认 `type == 2` 会回 `EPROTONOSUPPORT`，一个 fd 都建不出来。改成取低 4 位。
+  2. **`uname(63)` 必须实现**：glibc 2.34+ 的 `getaddrinfo` 先 `uname` 判平台，
+     缺它直接 `EAI_NONAME`，与网络无关。
+  3. **`SYSCALL` 的 `FMASK = 0x44700` 清 IF**：进内核默认关中断，`pit_get_ticks()` 不前进，
+     `poll` 的忙等变死循环（打一行 `iter=1 ticks=2062 deadline=2563` 后永远停住）。
+     在 `CONNECT/SENDTO/RECVFROM/POLL/SELECT` 与 socket 的 `READ/WRITE` 前后 `sti/cli` 解决。
+  4. **DNS 服务放哪**：QEMU 的 10.0.2.2 是 WSL 的 127.0.0.1，服务得用 root 起在 WSL 内；
+     VBox 的 10.0.2.2 是 Windows 宿主 127.0.0.1，而宿主 `0.0.0.0:53` 被 `SharedAccess`(ICS)
+     占着不回包 —— 改绑 `127.0.0.1:53` 后立刻通。VBox 测试脚本还要存成纯 ASCII，
+     否则 PS 5.1 按 ANSI 读 UTF-8，中文注释会把后面的 `$py = ...` 解析坏掉。
+- N5.4b 当前限制：DGRAM 只缓存一个报文（无队列）、`poll/select` 是自旋忙等不睡眠、
+  无 `epoll`、无 IPv6、无 TCP 服务端。
+- N5.4c 补 epoll + eventfd，给 Chromium 的 message loop 打地基：
+  `epoll_create1(291)/epoll_ctl(233)/epoll_wait(232)/epoll_pwait(281)`、
+  `eventfd2(290)`（读清计数、写累加）；epoll/eventfd 的 fd 用高位编号
+  （`0x5e000000`/`0x5f000000`）与真实 fd 分开；把 fd 就绪判定抽成 `lx_fd_revents()`，
+  `poll`/`select`/`epoll_wait` 共用；等待从纯自旋改成 `sti; hlt`（`lx_idle_tick()`）。
+  验收 `elf eventtest`：eventfd 写 1 → epoll_wait 拿到 `data=0x1234` → read 清零 →
+  300ms 无事件返回 0 → UDP socket 挂进同一个 epoll 等 DNS 回包可读。
+  QEMU/VBox 双环境 PASS（`N5.4c PASS: epoll + eventfd for Chromium message loop`）。
+- N5.4c 四个必须记住的坑：
+  1. **`struct epoll_event` 是 packed 12 字节**（4B events + 8B data），按 16 字节写会把
+     下一个元素冲掉，返回值对、`data` 全错。
+  2. **`hlt` 必须跟 `sti` 一起**：`SYSCALL` 的 `FMASK` 清了 IF，单独 `hlt` 等不到中断，
+     直接把机器挂死。`asm("sti; hlt")` 才是"能被 IRQ0 叫醒地睡一觉"。
+  3. **epoll/eventfd 的 fd 不能借 fd 表**：会跟 ramfs 的 `open` 抢槽、`close` 语义也串；
+     用高位基址 + 静态表。
+  4. **毫秒超时要向上取整到 tick**：pit 100Hz，`1ms` 若 `ticks+0` 就永不超时，
+     统一 `(ms+9)/10 + 1`。
+- N5.4c 当前限制：只有水平触发（无 `EPOLLET/ONESHOT/EXCLUSIVE`）、`eventfd` 无
+  `EFD_SEMAPHORE/NONBLOCK`、单核无真调度（`hlt` 最多让别的线程晚 10ms）、
+  无 `timerfd/signalfd/inotify`。**TLS 不再自研**：Chromium 自带 BoringSSL，
+  zh_OS 只需把 socket 面做对。
+
+  ISO 备份 `build/zh_OS-1.0-n5.3-execdyn.iso`（MD5 `CE5EF2BB7481CC43DDFE7C934B8C870B`，22,005,760 字节）、
+  `build/zh_OS-1.0-n5.4a-socket.iso`（MD5 `9BB5586E9DB17643FCF6AB08808C5D7F`，22,030,336 字节）、
+  `build/zh_OS-1.0-n5.4b-dns.iso`（MD5 `AD6E31DFAF2E9C38916071F39860218B`，22,054,912 字节）、
+  `build/zh_OS-1.0-n5.4c-epoll.iso`（MD5 `E87E4C4A4E15D05133049A1F6EBB9B63`，22,077,440 字节）。
 
 ### 进程的 fork / wait M7（已实现）
 
@@ -577,9 +729,9 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
   `fork()`（复制当前进程）+ `wait()`（等子进程并收退出码）+ `getpid()`。
 - fork 的核心只有两句话：把地址空间复制一份，把寄存器现场复制一份。
 
-  1. 地址空间：`vmm_space_clone()`（`kernel/vmm.c`）新建 PML4/PDPT/PD/PT，
-     然后遍历父进程 PT 的 512 项，把每个已映射页 `phys_alloc_frame()` 申请一帧、
-     整页拷贝、按原权限映射进子空间 ， 没有 COW，父子从这一刻起各有一份物理页；
+  1. 地址空间：`vmm_space_clone()`（`kernel/vmm.c`）新建 PML4/PDPT/PD/PT，遍历父进程 PT，
+     把已映射页挂成 COW（父子指向同一帧、双方 PTE 只读，谁先写谁复制），fork 本身不再
+     整页拷贝。早期版本是整页 `phys_alloc_frame()` + `memcpy`，M15 才换成 COW；
   2. 寄存器现场：把父进程此刻的中断帧（`struct regs *r`，就是 `int 0x80` 压的那 176 字节）
      原样拷到子进程自己的内核栈顶，只把 `rax` 改成 0。
 
@@ -1741,7 +1893,7 @@ write(i_block[12], g_wptr)           <- 一次写回，256 个槽同时生效
 
 这样省掉 255 次"改一个槽就写回整块"的重复落盘，但代价是中途崩溃会留下
 "数据块已分配、指针块还没写"的半成品 ， 正是 Linux 里 journalled 日志要解决的
-问题。教学内核先不碰 journal，把顺序做成"数据先、指针后"已经算对得起 ext2 的良心。
+问题。本项目先不碰 journal，把顺序做成"数据先、指针后"已经算对得起 ext2 的良心。
 
 #### 3) `i_blocks` 要算上指针块
 
@@ -2156,8 +2308,8 @@ bash build/qemu_verify_m25.sh
 
 | 产物 | 编法 | GRUB 给什么 | 谁在用 |
 | --- | --- | --- | --- |
-| `build/zh_OS.elf` | `nasm -f elf64 boot/boot.asm` | 文本模式 80×25 | 默认菜单项，M2..M24 的验收 |
-| `build/zh_OS_fb.elf` | `nasm -f elf64 -DFB_REQUEST boot/boot.asm` | 图形模式 + fb 标签 | 菜单第 2 项，M25 的验收 |
+| `build/zh_OS.elf` | `nasm -f elf64 boot/boot.asm` | 文本模式 80×25 | 历史留档：M2..M24 那批读 `0xB8000` 的验收脚本 |
+| `build/zh_OS_fb.elf` | `nasm -f elf64 -DFB_REQUEST boot/boot.asm` | 图形模式 + fb 标签 | **唯一菜单项**，进 ISO 的就是它 |
 
 `boot.asm` 里只加了一层条件汇编：
 
@@ -2169,13 +2321,17 @@ align 8
 ```
 
 `build.sh` 的 `link_kernel()` 会先把 `boot_fb.o` 单独编出来，再把 `OBJECTS` 里的
-`build/boot/boot.o` 换成它、其余目标文件原封不动地链第二遍。两个 ELF 一起放进 ISO，
-菜单两项各指一个。抗风险的设计：默认项是文本模式，所以以前那套东西照旧能跑；
-要图形模式按一下方向键下再回车。
+`build/boot/boot.o` 换成它、其余目标文件原封不动地链第二遍。
 
-（顺带一个时序细节：`set timeout=3`。老的验收脚本是 `sleep 4` 之后开始发 `sendkey`，
+> **M41 起菜单只剩一项。** 以前是"文本一项 + 图形一项（+ 两个固定分辨率变体）"，
+> 用户明确要求"功能别东一个西一个"，所以 ISO 里只放 `zh_OS_fb.elf`，菜单只有
+> `zh_OS 1.0 (x86_64)` 这一条：分辨率由固件自动挑，字号交给 `fontscale`。
+> 文本内核还在编（`build/zh_OS.elf`），但不再进 ISO、也不占菜单项；哪天要重跑
+> M2..M24 的老脚本，手工把它拷进 ISO 的 `/boot` 再补一条 cfg 即可。
+
+（顺带一个时序细节：`set timeout=3`。验收脚本是 `sleep 4` 之后开始发 `sendkey`，
 而 GRUB 菜单收到任何按键都会停住倒计时，所以超时时间不能拖到 4 秒以后，
-否则脚本的第一下按键就把菜单按停了，永远进不去系统。）
+否则脚本的第一下按键就把菜单按停了，永远进不去系统。现在只有一项，脚本连方向键都不用发。）
 
 #### 11) 整屏字符缓冲：换分辨率不再丢屏（M26）
 
@@ -2744,67 +2900,992 @@ usb: BAR0 0xfebb0000  ports 8  slots 64
 都会被拒。而 `ExitBootServices` 之后内核也调不到 GOP 的 `SetMode`，真机上改分辨率
 只能由 GRUB 在启动那一刻完成。
 
-做法一：每个目标分辨率编一个内核变体。
+做法一（M41 已废弃）：曾经给每个目标分辨率编一个内核变体。
 
-`boot.asm` 的 Multiboot2 帧缓冲请求标签（type 5）支持用 `-DFB_W/-DFB_H/-DFB_D` 写死宽高深，
-`build.sh` 据此多编三个内核：
+`boot.asm` 的 Multiboot2 帧缓冲请求标签（type 5）可以用 `-DFB_W/-DFB_H/-DFB_D` 写死宽高深，
+M34 时期 `build.sh` 因此多编过 `zh_OS_fb1800.elf`（2880x1800x32）和
+`zh_OS_fb1080.elf`（1920x1080x32）两个变体，好在真机上从菜单里挑。
 
-| 内核 | 头里请求的模式 |
-| --- | --- |
-| `zh_OS_fb.elf` | 不指定（`0/0/0`，交给 GRUB 挑，通常是固件原生） |
-| `zh_OS_fb1200.elf` | 1920x1200x32 |
-| `zh_OS_fb800.elf` | 1280x800x32 |
-| `zh_OS_fb768.elf` | 1024x768x32 |
-
-GRUB 菜单里选中哪一档，就加载哪个 ELF，内核拿到的就是那一档几何。
+合并成单一启动项后这条路废掉了（用户要"功能集中"，不要一屏菜单），只保留
+`zh_OS_fb.elf`：宽高写 `0/0/0`，让 GRUB 按固件原生模式给。真机实测这条就是
+2880x1800（`bench` 写出 20250 KB = 2880×1800×4，可反证），不需要写死。
 
 > 踩坑：在菜单项里写 `set gfxpayload=1920x1200x32` 是没用的。只要内核头里带帧缓冲
-> 请求标签，GRUB 就按"请求里写的宽高"去要模式，`gfxpayload` 被静默忽略 ， 实测选了
-> 1920x1200 那一项，内核仍然报 `1280x800x32`。改 `gfxmode` 也没用（它只改 gfxterm 自己的
-> 显示，payload 照样被请求标签接管）。所以只能走"一个模式一个内核"。
+> 请求标签，GRUB 就按"请求里写的宽高"去要模式，`gfxpayload` 被静默忽略。
+> 另一条教训更贵：**请求一个固件里不存在的模式 = 黑屏**。GOP 切不过去，内核拿不到
+> 帧缓冲标签就退回 VGA 文本模式，而 UEFI 下没有 VGA 文本硬件，屏幕一片黑。
 
-做法二：软件字体缩放 `fontscale`（推荐，真机上唯一有把握的一条）。
+做法二：软件字体缩放（`fontscale`）。
 
 真机 2880x1800 面板、8x16 字体 = 360x112 格，字只有屏宽的 1/360，看着很小。
 `fontscale 2` 把每个字模像素画成 2x2 的块，格子变 16x32，立刻变成 180x56 格；
 `fontscale 3` 是 120x37 格。纯软件，不动显卡模式，任何固件都能用。
 
-实测（QEMU）：
+M34 之后**启动时按宽度自动选倍数**（≥2400 → 3x，≥1500 → 2x，其余 1x），
+原生 2880x1800 直接就是能看的 120x37，不必再手敲。
+
+实测（真机 Redmi Book 14 2026，2880x1800）：
 
 ```
-[zh@zh_OS ~]$ videomode
-framebuffer 1024x768x32  pitch 4096
-text grid 128x48 cells (8x16 font)
-[zh@zh_OS ~]$ fontscale 2
-fontscale 2  grid 50x18 cells          # 800x600 屏上（M34 首测）
+[root@zh_OS /root]# bench
+bench: wrote 20250 KB to the framebuffer in 6850K cycles -> 0.33 cycles/byte   WC bytes 0 KB
 ```
 
-#### 量一量：`memtype` / `bench`（M34）
+`20250 KB` 正好是 2880 × 1800 × 4，说明拿到的就是原生模式；`0.33 cycles/byte`
+说明这块内存的写本来就跟普通内存一样快（Intel 核显的显示读取走 LLC，CPU 写缓存对显示可见），
+**不需要 MTRR/PAT 那套写合并**，强行改成 WC 反而更慢。
+
+#### 收口：GRUB 只剩一个启动项（M41）
+
+菜单从"4 个 BIOS 项 + 3 个 UEFI 项"（文本 80x25 / 图形可换分辨率 / 2880x1800 / 1920x1080）
+缩成**一个** `zh_OS 1.0 (x86_64)`，理由很直白：功能东一个西一个，用户每次都得琢磨该点哪一项。
+
+落地改动（`build.sh`）：
+
+- `write_grub_cfg()` / `write_efi_grub_cfg()`：各只写一条 `menuentry`，都加载
+  `zh_OS_fb.elf`（宽高 `0/0/0` 的帧缓冲请求）；
+- `build_iso()`：ISO 里只放 `zh_OS_fb.elf` 一份内核（17,283,072 → 16,066,560 字节；
+  之后为了菜单字体再加 2,413,171 字节的 `unicode.pf2`，最终 ISO 18,483,200 字节）；
+- `build_efi_image()`：EFI memdisk 同样只带这一份；
+- `link_kernel()`：删掉 `link_fb_variant 2880 1800` / `1920 1080` 两行，不再编固定分辨率变体。
+
+顺手修的两个显示问题：
+
+1. **gfxterm 边框乱码**。菜单走 `gfxterm` 却没有 `loadfont`，GRUB 用不到 unicode 字体，
+   边框的制表符全渲染成 `▁`。现在把 `/usr/share/grub/unicode.pf2` 拷进
+   `iso/boot/grub/fonts/`（EFI 侧塞进 memdisk），cfg 里先
+   `insmod font` + `loadfont ...` 再 `insmod gfxterm`，边框恢复正常；
+2. **分辨率掉到 800x600**。`set gfxpayload=keep` 才能把菜单用的模式原样交给内核；
+   不写 keep 时 GRUB 会按请求标签另挑一个，实测 QEMU 直接掉到 800x600。
+   现在保留 `keep`：QEMU(UEFI) 菜单 1280x800、BIOS 800x600，真机仍然是原生 2880x1800。
+
+#### 登录提示符也能编辑了（M42）
+
+症状：在 `login:` 那一行敲 `abcdef`、按两下 `←`、再按 Del，屏幕毫无变化，
+看上去就是"删除键又坏了"。真因不在键盘：
+
+- shell 用的是 `read_line_with_history()`（`kernel/console_hist.c`），←/→/Del/Home/End 都支持；
+- 登录页用的是 `read_line()`（`kernel/console.c`），原来只认"字符 + 退格 + 回车"，
+  **特殊键一条都没处理**（方向键走的是另一条 special 缓冲，`keyboard_getchar()` 根本看不到）。
+
+改法：把 `kernel/console.c` 换成一个带行内编辑的公共实现，`read_line()` 和
+`read_password()` 都走它（密码模式回显 `*`）：
+
+- ←/→ 移动插入点，Del 删插入点右边一个字符，Home/End 跳行首行尾；
+- 退格删插入点左边一个字符，**先把屏幕光标退回被删的那一格再重画**——漏了这一步，
+  空格会打在行尾外面，被删的字留在屏幕上，又变成"退格没反应"的假象；
+- 插入/删除都靠"从插入点重画剩余字符 + 退格把光标退回来"，文本模式和帧缓冲模式同一套代码。
+
+顺带在登录横幅上加了一行构建时间：
+
+```
+  +------------------------------------------+
+  |          zh_OS 1.0 (x86_64) Login        |
+  |     tty0  |  x86_64  |  Multiboot2        |
+  |     build  Nov 17 2026  18:29:53         |
+  +------------------------------------------+
+```
+
+这行的 `__DATE__`/`__TIME__` 就是编译时刻，和 `dmesg` 首行一致。以前"我到底刷没刷新盘"
+全靠猜，现在进系统一眼就能对上 `zh_OS-1.0.iso` 的文件时间。
+
+实测（VirtualBox，Bochs VGA 640x480）：
+
+- `login:` 行敲 `abcdef` + `←` `←` + Del → `abcdf` ✔
+- `login:` 行敲 `abc` + 退格两次 → `a` ✔
+- 登录后 shell 里同样 `abcdf` ✔，`keys` 计数 `special/del` 正常增长
+
+> 已知差异：QEMU 的 BIOS (`-vga std`) 下 GRUB 只给 800x600x24（`text grid 100x37`），
+> 真机是 2880x1800（`fontscale` 自动 3x）。这是虚拟显卡的模式表问题，不是内核回归。
+
+#### Del 能删但屏幕不消失（M44）
+
+两个症状连着出现：登录提示符按 Del 有反应，shell 里敲命令按 Del 像没按；把行尾语义补上之后，
+又露出更真实的一层——字符在缓冲区里确实删掉了（回车执行出来的命令是对的），屏幕上那个字还在。
+
+根因一：**Del 是前向删除**。光标停在行尾时右边没有字符，`delete_at_cursor()` 直接 `return`，
+看起来就是"按键坏了"；登录那边显得能用，是因为当时光标被 `←` 挪到了行中间。
+
+根因二：**shell 那份行编辑器少了一步光标回退**（`kernel/console_hist.c`）。
+退格（以及行尾 Del 借用的退格）先把 `g_len`/`g_pos` 各减一，但屏幕光标还停在原来那一格；
+`redraw_tail_erase()` 是从"当前光标位置"开始写空格擦字的，于是空格打在了被删字符的**右边一格**，
+被删的字留在屏幕上。`kernel/console.c` 在 M42 已经补过 `vga_move_cursor(-1)`，shell 这份一直没补。
+
+改法：
+
+- `delete_at_cursor()`：光标在行尾且行不为空时改调 `backspace_at_cursor()`，删左边一个字；
+- `backspace_at_cursor()`：重画之前先 `vga_move_cursor(-1)`，把屏幕光标退到被删的那一格；
+- 两个编辑器（`kernel/console.c` / `kernel/console_hist.c`）保持同一套逻辑。
+
+实测（QEMU BIOS 800x600，fontscale 1 和 3 各跑一遍）：
+
+- shell `abcdef` + Del（行尾）→ 屏幕 `abcde`，没有残留 ✔
+- 接着退格 → `abcd` ✔
+- `abcd` + `←` + Del（行中）→ `abc` ✔
+- fontscale 3 下同样是 `abcde` / `abcd` / `abc`，按字块重画正确 ✔
+- VirtualBox 里 `abcdef` + `←` `←` + Del → `abcdf` ✔
+
+#### 鼠标快速移动会"走反"（M43）
+
+症状：指针慢慢移动正常，稍微快一点就反向、或者只往一个方向跑。
+
+三个原因叠在一起：
+
+1. **采样率被设成 10 包/秒**（`0xF3 0x0A`）。10pps 下快速甩手只能采到一两个包，一次位移被压成
+   很大的 delta，很容易超过 8 位能表示的范围，直接撞溢出位。改成 `0xF3 0x64`（100 包/秒）。
+2. **溢出位以前是"整轴清零"**。`flags & 0x40`（X 溢出）/ `0x80`（Y 溢出）置位时把 `dx`/`dy` 直接写 0，
+   快速移动时那一轴等于丢帧，手感就是"卡一下"或者被另一轴带着画出斜线、看着像走反。
+   现在按符号位（bit4 = X 符号、bit5 = Y 符号，1 = 负）把位移钳到 ±127，方向保留。
+3. **滚轮鼠标是 4 字节一包**。如果设备（或 BIOS）把鼠标留在 IntelliMouse 4 字节模式，
+   3 字节解析会永久错位——滚轮字节被当成包头，后面的字节全跟着串，表现正是"快速移动乱跳/反向"。
+   初始化时用 `0xF2` 读设备 ID（0x03 = 滚轮、0x04 = 五键），命中就按 4 字节拼包，滚轮字节丢掉。
+
+还有一个初始化残留：`0xF6` 复位后鼠标会连发 `0xFA`(ACK) + `0xAA`(自检通过) + `0x00`(设备 ID)，
+原来只读了 ACK，后两个字节留在 8042 输出缓冲里，被 IRQ12 当成包数据 -> 开局就错位。
+新增 `aux_drain()`，复位和开启上报之后都把残留的 AUX 字节读干净。
+
+`mouse` 命令新增两行诊断：
+
+```
+  desync   : 0
+  dev id   : 0x00
+```
+
+`desync` 记的是"包头 bit3 不是 1"的丢弃次数，`dev id` 是 `0xF2` 读到的设备 ID。
+真机上指针要是还乱跳，先看这两个数：`desync` 一直涨 = 包格式对不上（多半还是 4 字节鼠标没被识别）；
+`dev id` 是 `0x03`/`0x04` 而 `desync` 不涨 = 已经按 4 字节在解析。
+
+实测（QEMU BIOS，monitor `mouse_move`，800x600）：
+
+- 初始 `400,300` -> `mouse_move 100 0` x3 -> `700,300`（向右）✔
+- `mouse_move 0 100` x3 -> `700,599`（向下，撞底边钳住）✔
+- `mouse_move -400 0` -> `300,599`（向左）✔
+- `mouse_move 0 -400` -> `300,199`（向上）✔
+- 大位移 `mouse_move 300 0` x3 -> `799,300`（QEMU 拆成 9 个包，`packets 9`、`desync 0`）✔
+
+#### 鼠标滚轮上下翻控制台（M46）
+
+M35 的 PgUp / PgDn 已经能往回翻历史，但得按键盘；`mouse` 里的滚轮字节在 M43 是被"丢掉"的。
+M46 把它接上：滚轮向上 = 往回翻（看更早的输出），滚轮向下 = 往前翻（回到最新），一格 3 行。
+
+**让鼠标进 4 字节滚轮模式**（`drivers/mouse.c`）：在 `0xF2` 读设备 ID 之前先送 IntelliMouse 魔术序列
+`0xF3 0xC8` -> `0xF3 0x64` -> `0xF3 0x50`（每条等 ACK，然后 `aux_drain()`）。
+成功后再读 `0xF2` 就是 `0x03`（滚轮）/ `0x04`（五键），数据包变成 4 字节。
+
+**解析**：`mouse_handle_irq()` 的 `default:` 分支现在处理第 4 个字节（原来直接丢），
+按有符号 8 位累加到 `g_wheel`；`mouse_wheel_take()` 取走并清零，`mouse_wheel_events()`
+给 `mouse` 命令当计数器。
+
+**两个行编辑器**（`kernel/console.c` 登录、`kernel/console_hist.c` shell）在 `for (;;)` 顶部取滚轮量：
+
+```c
+if (fb_active()) {
+    int32_t wheel = mouse_wheel_take();
+    if (wheel != 0) {
+        (void)fb_view_scroll(wheel * 3);   /* 一格滚 3 行 */
+        fb_cursor_show();
+    }
+}
+```
+
+> 坑一：`fb_putchar()` 只要写任何一个字符就会把 `g_view_off` 清 0 并整屏重画（`drivers/fb.c:794`），
+> 所以**千万别用打印字符的方式去调试滚动**——打完 `#` 视图就被拉回最新了，看着像"滚轮没反应"。
+> 真要标记就用 `fb_fill_rect()` 画像素。
+>
+> 坑二：QEMU monitor 的 `mouse_move dx dy dz` 里 **dz 的符号和 PS/2 滚轮字节相反**：
+> `dz = -1` 才是"向上滚"（内核收到 Z=+1）。一开始按 `dz = +1` 测，看着完全没反应，其实是方向反了。
+
+`mouse` 命令新增一行：
+
+```
+  wheel    : 6
+```
+
+实测（QEMU BIOS 800x600，`build/qemu_wheel4.sh`）：`help` 铺满一屏 -> 上滚 3 格（`mouse_move 0 0 -1` x3）
+-> 视图回到更早 9 行 -> 再上滚 3 格 -> 再往前 9 行 -> 下滚 6 格 -> 精确回到最新，
+`mouse` 里 `dev id: 0x03`、`wheel: 12`。PgUp / PgDn 的老用法没变。
+
+## M48 - HTTP 下载器（wget）
+
+`wget <http://host[:port]/path> [ext2_path]` 把远端文件直接写进 ext2；默认存 `/download.bin`。
+`wget -n <url>` 只测网络吞吐，不落盘。
+
+实现要点：
+
+- 自带极简 TCP 客户端：SYN / SYN-ACK / ACK 握手、随机源端口、每段 ACK（4KB 合并），
+  校验 IP/TCP 伪首部校验和；接收按序号判断，乱序回 ACK 等重传。
+- HTTP/1.0 GET。`wget` 落盘只接受 `Content-Length`（不支持 chunked）；浏览器内存取页
+  额外支持 chunked 和“读到连接关闭”两种 body。301/302/303/307/308
+  最多跟 3 跳，支持绝对地址与 `/path` 相对地址（相对地址会带上原端口）。
+- 边收边写：`ext2_create_stream()` 的生成回调里直接向 TCP 要下一块，不整文件进内存。
+- 目标文件已存在则先删除（覆盖下载）；下载中断会删掉半截文件，不留垃圾。
+- 打印 `bytes saved`、总耗时、平均速度，以及 `net stats: segs/bytes/txwait_ms/gap_avg_ms/gap_max_ms`。
+
+实测结论（同一条 1MB 文件）：
+
+- VirtualBox NAT（82540EM）：1.69 s，约 **577 KB/s**，段间隔约 2 ms。
+- QEMU 10.2.1 user net（e1000）：25.5 s，约 **38 KB/s**，段间隔稳定 34 ms。
+  裸 socket 服务器（TCP_NODELAY、一次性 sendall）也是同样结果，说明限速在
+  QEMU 的 slirp/网卡模拟，不在本内核的 TCP 栈。
+- 5GB 的 Windows ISO 在 QEMU 里按此速度要几十小时，VirtualBox 约 2.4 小时；
+  真机 e1000 不受这个 34 ms 节奏限制，但 ext2 每分配一个块都要写位图/组描述符/超级块，
+  大文件仍是瓶颈，后续要做批量分配 + 多扇区 ATA 写。
+
+已知限制：M48 当时只支持 `http://`，TLS 已在 M50 补上；必须有 `Content-Length`；
+没有断点续传（失败要整段重下）。
+
+## M49 - 批量写盘提速（diskspeed）
+
+M48 下载大文件时暴露出真正的瓶颈不在 TCP，而在 ext2 的逐块写盘：
+
+- 每分配一个块都要读改写位图、组描述符和超级块；
+- 每写一个块一条 ATA WRITE 命令，PIO 逐字搬 512 字节；
+- 跨入间接块后，每写一个数据块还要反复读改写指针块。
+
+M49 的做法：
+
+- `ata_write_run(lba, buf, nsec)`：一条 WRITE SECTORS 命令最多 255 个扇区，
+  逐扇区等 DRQ，整条命令结束再等 BSY；NVMe/AHCI 退化为逐扇区。
+- ext2 `alloc_run()`：在位图里找连续空闲块，一次标记整段、只写一次位图/GDT/超级块。
+- 指针树缓存：一级/二级/三级间接块各自缓存，切换父块时才落盘，最后统一 flush。
+- `ext2_create_stream()` 按 `EXT2_RUN_MAX = 32` 块成段分配，`g_runbuf` 填满后
+  一次 `ata_write_run` 落盘。
+- M49b：PIO 数据搬运从逐字 `outw/inw` 改成 `rep outsw/rep insw`。
+  VirtualBox 下每次端口 I/O 都有 VM 陷入，逐字版实测约 18 ms/扇区（53 KB/s）；
+  一条指令搬完整个扇区后升到 1566 KB/s（29 倍）。
+
+实测（8 MB 文件，`diskspeed 8`，ext2 1KB 块，随后 `e2fsck -fn` + 全量 pattern 校验）：
+
+| 环境 | 旧路径 | M49b |
+|---|---|---|
+| QEMU 10.2.1（IDE/PIO） | 1 MB 3.15 s（325 KB/s），7 MB 超 30 s 未完 | 8 MB 2.26 s（**3624 KB/s**） |
+| VirtualBox VM `1`（PIIX4） | 2 MB 38.1 s（53 KB/s） | 8 MB 5.23 s（**1566 KB/s**） |
+
+两个环境都通过 `e2fsck -fn`（18 files, 9426/16384 blocks）和 8 MB 全量
+`PATTERN OK`；`wget` 1 MB 落到 ext2 后字节比对一致（QEMU 24.0 s / 40 KB/s，
+VBox 2.46 s / 396 KB/s，均为网络限速而非写盘限速）。
+
+已知限制：现有测试镜像只有 16 MB，1 KB 块下三级间接块路径仍未实测；
+更快的下一步是把 PIO 换成 Bus Master DMA。
+
+## M50 - HTTPS/TLS 1.2（wget 支持 https）
+
+`wget` 现在直接吃 `https://`：`wget https://host[:port]/path [ext2_path]`，
+重定向到绝对 https 或相对路径也能跟。握手信息会逐行打印
+（ClientHello / ServerHello / certificate / x25519 key exchange / handshake ok）。
+
+实现要点：
+
+- 新增 `drivers/sha256.c`（SHA-256 + HMAC-SHA256）、`drivers/aes_gcm.c`
+  （AES-128 + GCM，S-box 由 GF(2^8) 求逆现场生成）、`drivers/x25519.c`
+  （TweetNaCl 精简版 Curve25519）、`drivers/p256.c`（M52.3 补的 NIST P-256）、
+  `drivers/tls.c`（TLS 1.2 客户端）。
+- 套件只开 `ECDHE_RSA_WITH_AES_128_GCM_SHA256` 与
+  `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`，曲线支持 x25519 和 secp256r1，PRF 用 P_SHA256。
+- ClientHello 带 SNI、supported_groups、ec_point_formats、signature_algorithms；
+  首条记录版本按 RFC 用 0x0301，之后 0x0303。
+- 记录层加解密：AAD = seq || type || 0x0303 || len，explicit nonce = seq，
+  固定 IV 4 字节；Finished 做双向校验。
+- 证书只收不验：等价于 `curl -k`，握手成功时会打印
+  `tls: handshake ok (certificate not verified)`。链路是加密的，但不防中间人。
+- 加解密模块先在宿主侧用标准向量自测（`build/test_crypto.c`）：
+  SHA-256("abc")、NIST SP800-38D 的 GCM ct/tag、RFC 7748 的 x25519
+  公钥与共享密钥全部对上，再进内核联调。
+
+实测：
+
+- 本地 Python HTTPS 服务（`build/tls_srv.py`，TLS1.2 only、同一套件，1 MB `big.bin`）：
+  QEMU 27.13 s / 35 KB/s，`tls.bin` 与源文件 `cmp` 一致，`e2fsck -fn` 干净；
+  VirtualBox 0.72 s / **1355 KB/s**，1,000,000 字节一致。
+- 真实公网 GitHub raw：`README.md` 166,341 字节，QEMU 8.25 s / 19 KB/s，
+  与宿主机 `curl` 下载的文件逐字节一致（`REAL_HTTPS_MATCH 166341`）。
+
+已知限制：
+
+- 只支持 TLS 1.2，不支持 TLS 1.3；只支持 x25519 / secp256r1 + AES-128-GCM 两组套件，
+  少数只开 TLS1.3/ECDSA 套件的站点会握手失败。
+- 不校验证书链、域名和有效期，存在中间人风险；下载系统 ISO 请只在可信网络里做，
+  后续计划加 `--pin <sha256>` 指纹锁定。
+- 仍要求 `Content-Length`，不支持 chunked；没有断点续传；大文件（GB 级）
+  的 TLS 长连接与超时策略还没实测。
+
+## M51 - 图形桌面（desktop）
+
+从 M51 起 zh_OS 不再只是"内核 + 文本 Shell"，而是一个带图形外壳的操作系统。
+在 Shell 里输入 `desktop` 进入桌面，`Esc` 退回到文本模式；退出时清屏并重新打印提示符。
+
+桌面外壳：
+
+- 渐变壁纸 + 抽象装饰圆，全部按当前帧缓冲分辨率实时计算（QEMU 800x600 / VBox 640x480 都适配）。
+- 顶部状态栏：左 `Activities`，中间 RTC 时钟（读 CMOS，失败时退回 uptime），
+  右侧 `zh_OS`、信号条和电源圆点。
+- 底部 Dock：Terminal / Files / Settings / About 四个自绘图标，点击启动应用。
+- Activities 总览：整屏应用网格，点磁贴启动；`o` / `Tab` 切换，`Esc` 关闭总览。
+- 键盘 `1`..`4` 直接启动四个应用，方便没有鼠标的自动化测试。
+
+窗口管理器：
+
+- 四个应用窗口，固定 Z 序、点击提层、标题栏拖动、右上角关闭按钮；
+- 圆角窗口 + 投影 + 标题栏，应用图标、内容全部是像素原语和 8x16 点阵字画出来的；
+- 鼠标用 PS/2 IRQ12 的当前位置和按键做边沿检测，拖拽时不抢中断；
+- 每次状态变化整屏重画，重画期间先把软件指针藏起来，画完再恢复，避免指针残影。
+
+实测：
+
+- QEMU BIOS 800x600：进入桌面、点 Dock 打开 Files、拖动标题栏、Activities 总览、
+  点磁贴再次启动 Files、两次 Esc 回 Shell，全部按预期，截图见
+  `build/m25_verify/m51_desktop.png` / `m51_files.png` / `m51_drag.png` /
+  `m51_overview.png` / `m51_tile_files.png` / `m51_shell.png`。
+- VirtualBox VM `1` 640x480：`desktop` 启动、`o` 总览、`2` 打开 Files、
+  `Esc` 回 Shell，全部通过，截图见 `m51_vbox_*.png`。
+
+已知限制：应用内容是静态演示页，Terminal 还没把真实 Shell 输出接进窗口；
+没有双缓冲 / 局部重绘，拖动大窗口时整屏重画；没有窗口缩放、最小化、多工作区；
+鼠标指针仍是 M37 的十字，不是 GNOME 箭头。下一步是应用框架和输入事件队列，
+再让 Terminal 变成真正的窗口内 Shell。
+
+## M52 - 桌面 2.0（compositor + 窗口内应用）
+
+M52 保留 M51 的整体视觉，但把桌面从“每次直接用显存重画”改成真正的合成器，
+并把 M51 列出的缺口补成可交互功能。
+
+合成与指针：
+
+- `drivers/fb.c` 增加 1920×1080 的 32bpp 后台缓冲：`fb_back_begin()` 后所有
+  `fb_*` 绘制落到内存，`fb_back_present_all()` 再按行一次性拷到显存；
+  非 32bpp 或超分辨率时自动退回直绘，桌面逻辑不假定缓冲一定成功。
+- 桌面使用 28×40 经典箭头指针：轮廓取自 Adwaita 默认光标，按极简主义 V5
+  「陶烬褐」的金边（#FEC060）重上色；保存/还原指针覆盖区背景，逐像素 alpha
+  混合，移到屏幕边缘时只裁切、不改变热点位置。
+- 壁纸、窗口阴影、圆角、图标、文字仍全部由像素原语和 8×16 点阵字体生成；
+  唯一的外部位图资源是上面的指针像素表（`gui/cursor_classic.h`），
+  授权与来源见 `gui/CURSOR_LICENSE.txt`。
+
+窗口管理：
+
+- 五个应用窗口（Terminal / Files / Settings / About / Browser）支持点击提层、标题栏拖动、
+  双击标题栏最大化、右上角关闭/最大化/最小化。
+- 边框 6px 拖拽缩放，限制最小 240×150，并保证窗口不会被拖出屏幕。
+- `Tab` 在当前工作区已打开的窗口间循环焦点；`Ctrl+1`..`Ctrl+5` 从任何焦点直接启动应用；
+  `Ctrl+O` 从任何焦点开/关 Activities 总览（Terminal 聚焦时单独按 `o` 会打进命令）。
+- 两个工作区：顶栏圆点显示当前区，`PgUp`/`PgDn`、`Ctrl+Left`/`Ctrl+Right` 或点顶栏圆点切换；
+  Dock 图标下的绿点表示应用正在运行。
+
+窗口内应用：
+
+- Terminal：窗口内直接接 `shell_command_table[]`（约 80 条内核命令），不再是 8 条
+  迷你命令。`help` 列出全部命令名，`help <cmd>` 走内核的详细说明；`ls` / `cd` / `cat` /
+  `uname` / `date` / `meminfo` / `res` 等命令直接执行；`su [user]` 在终端内显示
+  `Password:` 和星号回显，校验后更新当前会话，提示符随 `root` / 普通用户切换；
+  `su root` 后 `useradd` 可用。18 行 × 52 列，支持退格、回车和绿色块光标。
+  需要独占键盘、切任务/地址空间或重启关机的命令被挡下，见 M52.1。
+- Files：直接调用 `ramfs_lookup()` 读取真实内存文件系统，根目录下能看到 `bin`、`home`、
+  `root`；可进入子目录、点 `..` 返回上级，左侧 Home/Root/bin/root 是快捷入口；
+  文件显示字节数。
+- Settings：显示当前帧缓冲分辨率、RTC 日期时间、uptime 和渲染/输入路径，不再写死 800×600。
+- About：显示 `ZH_OS_VERSION_TEXT` 和 “self-made operating system”。
+- 顶栏：中间时钟点开日历（日期 + 当前时间），铃铛点开通知中心，右侧点开快捷设置；
+  Wi-Fi / Sound / Night Light 只是本地 UI 开关状态，没有对应驱动。
+
+实测：
+
+- QEMU BIOS 800×600：`desktop` 进入、点 Dock 开 Files、进入 `/home` 再回根、最大化/还原、
+  边框缩放、最小化、Dock 再打开、`Tab` 切焦点、`PgDn`/`PgUp` 双工作区、
+  Activities 总览、三次 Esc 回 Shell，全部通过；截图见
+  `build/m25_verify/m52b_desktop.png`、`m52b_home.png`、`m52b_max.png`、
+  `m52b_resize.png`、`m52b_min.png`、`m52b_tab.png`、`m52b_ws2.png`、
+  `m52b_overview.png`、`m52b_term_ls.png`、`m52b_calendar.png`、`m52b_quick.png`。
+- VirtualBox VM `1` 640×480：`desktop` 启动、`Ctrl+2` 打开 Files、`Ctrl+O` 总览、
+  `PgDn` 切工作区、Esc 回 Shell，全部通过；截图见 `m52_vbox_desktop.png`、
+  `m52_vbox_files.png`、`m52_vbox_overview.png`、`m52_vbox_ws2.png`。
+- 指针皮肤增量：QEMU 800×600 验证了桌面居中、右下角裁切、左上角、Dock 点击、
+  浅色 Files 窗口、快速横向移动无残影；VirtualBox 640×480 验证桌面与 Files。
+  截图见 `m52c2_desktop.png`、`m52c2_edge.png`、`m52c2_light.png`、
+  `m52c2_trail.png`、`m52c_vbox_desktop.png`、`m52c_vbox_files.png`。
+  指针素材来源与授权说明见 `gui/cursor_classic.h` 头部注释。
+
+#### M52.1 - Terminal 接完整命令表
+
+M52 初版的 Terminal 只有 `help/ls/date/uname/echo/open/clear/exit` 八条本地分支，
+所以内核里明明有的 `su`、`res` 会报 `command not found`。M52.1 改成直接复用
+`shell/shell.c` 的 `shell_command_table[]`，不再维护第二份命令表：
+
+- `shell_parse_line()` 负责切参数，`shell_lookup_command()` 查表，找到后调用
+  `cmd->fn(argc, argv)`；未知命令才回 `zhsh: <cmd>: command not found`。
+- `drivers/vga.c` 增加输出钩子：`vga_putchar()` 在 GUI 终端打开时把字符交给窗口，
+  `sh_print` / `vga_print` / 命令里直接写 VGA 的输出都能被捕获；`clear` 不经过钩子，
+  由终端本地清历史。
+- `su [user]` 不再推给文本控制台：终端显示 `Password:`，输入以 `*` 回显，回车后
+  调 `user_auth()`；成功后更新 `zh_current_user`，提示符从 `[zh@zh_OS ~]$` 切成
+  `[root@zh_OS ~]#`。`su root` 之后 `useradd` 可用。
+- `passwd [user]` 也在窗口内完成：先 `New password:` 再 `Retype new password:`，
+  两次都以 `*` 回显，匹配后调 `user_set_password()`；失败/空密码/不一致都有提示。
+  从 ISO 启动时 `users_save()` 写盘失败会额外警告“重启丢失”。
+- `res` 允许执行：`fb_set_mode()` 成功后桌面按新分辨率重画；`term_clamp_windows()`
+  把普通窗口拉回屏内、最大化窗口重新铺满、指针重新居中。
+- 终端改为 18 行 × 52 列，`help` 的 80 条命令名能在一屏内显示完，长输出按 52 列折行，
+  不再在 64 列处被窗口裁掉。
+- Files 从浅色内容区改成全深色：侧栏、路径栏、文件名全部深底浅字，和 Terminal 一致，
+  不再出现左边黑、右边白的混搭。文件列表按窗口实际高度裁剪，超出部分显示右侧滚动条，
+  鼠标滚轮可上下翻；不会再出现条目画到窗口外、掉在壁纸上的情况。Terminal 里可用
+  `open files [path]` 直接打开指定目录（如 `open files /bin`）。
+- 仍然挡下需要独占键盘、切任务/地址空间、重启关机或递归启动桌面的命令：
+  `login logout reboot shutdown desktop sh3 ring3 syscall taskrun elf fd wr spawn
+  argv mm cow demand sig vmx mouse draw fontscale bench`。它们会提示
+  `gui: needs text console/keyboard; press Esc`，不是静默失败。
+
+实测：
+
+- QEMU 800×600：`help` 列出全部命令、`uname` 回 `zh_OS 1.0 (x86_64)`、`ls /` 列出
+  `bin/ home/ root/`、`res 1024x768` 真的切到 1024×768 并重绘桌面、`help res` 回
+  `res Switch resolution at runtime: res 1024x768 (M52)`、`su` 输密码 `zh` 后切到
+  root、`whoami` 回 `root`、`passwd` 两步输入后提示
+  `password updated (RAM only, reset on reboot)` 并警告 ISO 只读。截图见
+  `m52d_help.png`、`m52d_ls.png`、`m52d_res.png`、`m52d_help_res.png`、
+  `m52d_su_prompt.png`、`m52d_su_typed.png`、`m52d_su.png`、`m52d_whoami.png`、
+  `m52d_passwd_new.png`、`m52d_passwd_new_typed.png`、`m52d_passwd_retype.png`、
+  `m52d_passwd_done.png`。
+- VirtualBox VM `1` 640×480：`help`、`ls /`、`su` 星号回显与 root 切换、
+  `whoami`、`passwd` 成功写盘（无只读警告）、`res 800x600` 全部通过；截图见
+  `m52d_vbox_desktop.png`、`m52d_vbox_help.png`、`m52d_vbox_ls.png`、
+  `m52d_vbox_su_prompt.png`、`m52d_vbox_su.png`、`m52d_vbox_whoami.png`、
+  `m52d_vbox_passwd_done.png`、`m52d_vbox_res.png`。
+- Files 深色与裁剪：QEMU 1024×768 执行 `open files /bin`，列表只画在窗口内，右侧出现
+  滚动条与 `wheel to scroll`；`mouse_move 0 0 1` 滚轮后列表从 `jobdemo.elf` 翻到
+  `cowdemo.elf`，滚动块同步移动。VirtualBox 640×480 的 `/bin` 同样裁剪在窗口内，
+  没有条目掉到壁纸上。截图见 `m52d_files_bin.png`、`m52d_files_scrolled.png`、
+  `m52d_vbox_files_bin.png`。
+- 六套回归 `m36e/m37/m38/m38n/m39/m40` 全部 `exit 0`。
+
+已知限制（这一版没有实现，不能当成已完成）：
+
+- 只有 ASCII 8×16 点阵，没有中文字库，也没有输入法；桌面文字全部是英文。
+- 没有音频驱动、真实 Wi-Fi/音量/电池状态，快捷设置里的开关只是 UI 状态。
+- 没有 VT-x 虚拟机管理器；宿主 Hyper-V/VBS 占着 VT-x，QEMU TCG 也不提供 VMX，
+  类 Docker 的 VM 功能仍停留在 `vmx` 探测阶段。
+- 没有包管理器/安装器、应用进程隔离、剪贴板、拖放、多显示器/DPI 缩放；
+  终端应用仍和桌面同在内核态运行。
+
+
+#### M52.2 - 内置轻量浏览器
+
+桌面加入第 5 个应用 Browser，定位是“能取网页、能读文字、能看缩略图”的最小浏览器，不在内核里塞
+完整排版引擎：
+
+- 入口：Dock 第 5 个地球图标、Activities 第 5 个磁贴、`Ctrl+5` / 数字 `5`，或 Terminal
+  里执行 `open browser`。也可以直接带地址：`open browser http://10.0.2.2:8000/index.html`。
+- 顶部工具栏：`<` 后退、`>` 前进、`R` 重载、URL 输入框；打开时 URL 框自动聚焦，
+  输入后回车加载，`Ctrl+L` 重新聚焦，`Backspace` 在非编辑状态回退，`Ctrl+R` 重载。
+- 起始页 `about:start` 内置在 `gui/desktop.c`，不联网也能看到使用说明和
+  `http://example.com/`、`http://10.0.2.2:8000/` 两个示例链接。
+- HTTP/HTTPS 取页走新增的 `net_http_get_mem()`：TCP/HTTP 层直接把响应 body 读进
+  262,144 字节（256 KB）的内存缓冲，不建 ext2 文件、不落盘；超时 8,000 ms。
+  body 支持三种传输方式：`Content-Length`、`Transfer-Encoding: chunked` 流式解码，
+  以及没有长度、靠连接关闭（FIN）结束的响应。响应头缓冲 8 KB。`wget` 仍走原来的
+  落盘路径，只支持 `Content-Length`，`net_http_get()` 行为不变。
+- HTML 解析只做文本：跳过 `script/style/head`，识别 `p/div/br/h1/h2/h3/li/a/img`，
+  解码 `&amp; &lt; &gt; &quot; &apos; &nbsp;` 和数字实体；`<a href>` 转绝对/相对 URL，
+  点蓝字链接即可跳转；`<img src>` 抓取并解码成 240×160 缩略图，每页最多 4 张，
+  也读取 `og:image` 作为页面主图。CSS、JavaScript、表单和视频都不支持。字体只有 ASCII 点阵，UTF-8 中文等非 ASCII 字符会被跳过，
+  所以英文站点显示较好，中文站点文字会缺失。
+- 正文按 67 字符、优先在空格处折行，避免把单词硬切成两半；右侧滚动条 + 鼠标滚轮翻页，
+  历史最多 10 条，新导航会截断当前位置之后的前进记录。
+- 页面大小上限 262,144 字节；超出时状态栏报
+  `Page too large (max 256 KB)`；其他失败报 `Load failed: DNS/TCP/HTTP/TLS`，
+  e1000 不存在时报 `No e1000 network card`。
+
+实测：
+
+- QEMU 800×600：`open browser` 显示起始页；`open browser http://10.0.2.2:8000/index.html`
+  成功取回测试页 772 字节，标题/段落/链接/实体/`[alt]`/列表全部按文本渲染；
+  `long.html` 6 次滚轮从 `Paragraph 03` 翻到 `Paragraph 20`；`Backspace` 回到
+  `about:start`；鼠标点击 `example.com` 链接能发起导航。截图见
+  `m52e_browser_start.png`、`m52e_browser_index.png`、`m52e_browser_long_top.png`、
+  `m52e_browser_long_scrolled.png`、`m52e_browser_index_back.png`、`m52e_click_second.png`。
+- VirtualBox VM `1` 640×480：起始页完整显示；NAT 下取回同一测试页 772 字节；
+  `Backspace` 回起始页。截图见 `m52e_vbox_browser_start.png`、
+  `m52e_vbox_browser_index.png`、`m52e_vbox_browser_back.png`。
+- 测试服务：QEMU 用 WSL 内 `python3 -m http.server 8000`，VBox 用 Windows 侧同一服务，
+  客户机都通过 `10.0.2.2:8000` 访问；测试页在 `build/http_test/`。
+- 真实外部站点（QEMU 800×600）：`http://example.com/` 返回 577 字节，
+  `https://example.com/` 返回 577 字节，`http://bing.com/` 返回约 199 KB；状态栏显示
+  `Loaded N bytes, 1 img`，页面顶部显示 Bing 当日主图（240×135 JPEG 缩略图）。Bing 页面
+  本身大量中文标签因 ASCII 字体限制被跳过，只显示 `MSN`、`Office`、`Outlook` 等英文导航文字。
+  截图见 `m52e_browser_example.png`、`m52e_browser_https.png`、`m52e_browser_bing.png`。
+- 本地图片页（QEMU）：`http://10.0.2.2:8000/images.html` 一次显示 4 张图
+  （真实 Bing JPEG、PNG RGB、PNG RGBA、BMP），状态栏 `Loaded 469 bytes, 4 img`；
+  滚轮后显示第 4 张和尾部文字。截图见 `m52e_browser_images.png`、
+  `m52e_browser_images_scrolled.png`。
+- 分块传输（QEMU）：本地 `build/chunked_server.py` 用 HTTP/1.1 发 6 个 chunk，
+  浏览器显示 `Chunked transfer works`，状态栏 `Loaded 219 bytes`，截图见
+  `m52e_browser_chunked.png`。
+- VirtualBox VM `1` 640×480：`http://example.com/` 577 字节、`http://bing.com/`
+  约 199 KB 均实际显示；`https://www.bing.com/` 状态栏 `Loaded 202020 bytes,` 并显示
+  Bing 当日主图（640×480 下右边缘裁掉 `1 img` 字样）。截图见 `m52e_vbox_example.png`、
+  `m52e_vbox_bing.png`、`m52e_vbox_bing_images.png`。
+
+已知限制：
+
+- 不是 Chromium：没有 CSS 布局、DOM、JavaScript、表单、Cookie、下载管理；没有
+  gzip/deflate 解压，遇到压缩响应会显示乱码；重定向最多 3 层。
+- 图片只支持 JPEG baseline（不含 progressive）、8 位非隔行 PNG（灰度/RGB/调色板/RGBA）
+  和 24/32 位未压缩 BMP；不支持 GIF、WebP、SVG、CSS `background-image`、16 位 PNG。
+  每页最多 4 张、每张 240×160，超过 1 MB 的图片不抓取；JPEG 用 DC 系数出图，大图
+  只有 1/8 分辨率的马赛克观感。
+- 字体只有 ASCII 点阵，没有中文/Unicode 字体，中文网页只能显示其中的英文和数字。
+- 单连接、同步取页，加载时整个桌面会停在 `Loading...`，没有后台线程/取消按钮。
+- HTTPS 复用现有 TLS 客户端；证书校验和现代站点兼容性仍受 M48 限制。
+- URL 框是单行文本，超长地址只显示前 71 个字符，光标不会自动横向滚动。
+
+#### M52.3 - 浏览器图片管线与 P-256 TLS
+
+浏览器不再只显示文字，网页里的真实照片可以出图：
+
+- 新增 `drivers/image.c` / `drivers/image.h`，统一入口
+  `img_make_thumb(data, len, out, &w, &h)`，输出固定 240×160、`0x00RRGGBB` 像素。
+  JPEG 只支持 baseline/SOF0，用每个 8×8 块的 DC 系数直接出 1/8 分辨率缩略图；
+  PNG 支持 8 位非隔行（灰度/RGB/调色板/RGBA），自带 zlib inflate 和五种 PNG filter；
+  BMP 支持 24/32 位未压缩。
+- `gui/desktop.c` 的 `struct brow_line` 增加 `src[]` 和 `img`，每页最多 4 个图片槽
+  （`BROW_IMG_MAX`），单图抓取上限 1 MB。HTML 解析出 `<img src>` 后按条目计算行高，
+  图片行高 `img_h+8`，文本行 16，滚轮和滚动条都按可变行高工作。
+- 根路径、相对路径、`//host`、`http(s)://` 统一由 `brow_abs_url()` 拼接；
+  `&amp;`/`&#38;` 会被还原。抓图失败或超出 4 张时退回 `[web image]`/`[image]` 文本占位。
+- 额外扫描 `<meta property="og:image" content="...">`，把主图插到页面顶部 0 号槽。
+  Bing 首页的主要视觉是 CSS/JS 背景图，正文里没有 `<img>`，靠 og:image 才能显示当日照片。
+- 状态栏成功时显示 `Loaded N bytes, M img`；无图时只显示字节数。
+
+TLS 侧补了 NIST P-256：
+
+- 新增 `drivers/p256.c` / `drivers/p256.h`：8 个 32 位 limb、Montgomery 乘法
+  （R=2^256，n0=1）、Jacobian 坐标标量乘法、affine 输出和曲线点校验。
+  ClientHello 的 `supported_groups` 现在是 `x25519(29), secp256r1(23)`，服务器选哪个就走哪个。
+- 修复 P-256 的 ClientKeyExchange 长度：handshake body 是 `1 + 65 = 66` 字节，
+  加 4 字节 handshake 头共 70 字节，不能按 71 发。这个 1 字节的尾巴会让 OpenSSL/Bing
+  把后续 CCS 当成 unexpected message。
+- 用本地 OpenSSL `s_server -groups P-256` 验证完整握手（ServerHello → Certificate →
+  ServerKeyExchange → CKE → CCS → Finished → 应用数据），再用真实 Bing 验证。
+  Bing 的 TLS 前置要求是 ClientHello 里必须有 P-256；只给 X25519 会在 ClientHello 后
+  直接被重置连接，日志表现为 `tls: handshake read failed`。
+
+实测：
+
+- QEMU 本地图片页 `images.html`：真实 Bing JPEG、PNG RGB、PNG RGBA、BMP 共 4 张，
+  状态栏 `Loaded 469 bytes, 4 img`；截图 `m52e_browser_images.png`、
+  `m52e_browser_images_scrolled.png`。
+- QEMU `http://bing.com/` 与 `https://www.bing.com/`：约 199 KB，状态栏
+  `Loaded N bytes, 1 img`，顶部显示 Bing 城市照片；截图 `m52e_browser_bing_http_images.png`、
+  `m52e_browser_binghttps_p256b.png`。
+- QEMU 本地 P-256 OpenSSL 服务器：浏览器显示 s_server 的 1666 字节会话页；
+  截图 `m52e_browser_local_tls.png`，服务端日志确认 `read finished`。
+- VirtualBox 640×480：`https://www.bing.com/` 显示同一张主图，状态栏
+  `Loaded 202020 bytes,`；截图 `m52e_vbox_bing_images.png`。
+
+已知限制：图片解码器不支持 progressive JPEG、GIF/WebP/SVG、16 位 PNG 和
+CSS 背景图；每页最多 4 张；TLS 仍不校验证书，P-256 只实现 ECDHE，不做签名。
+
+#### VT-x 探测：`vmx`（M47）
+
+类 Docker 的虚拟机要走硬件虚拟化，第一块试金石是"VT-x 到底能不能打开"。`drivers/vmx.c` 只做探测：
+
+- `vmx`：CPUID.1:ECX[5]、`IA32_FEATURE_CONTROL`（是否已锁 / 是否允许 SMX 外 VMXON）、
+  `IA32_VMX_BASIC`（VMCS 修订号）、CR0/CR4 固定位、二级控制能力位（EPT / unrestricted guest）、
+  `IA32_VMX_EPT_VPID_CAP`；
+- `vmx on`：按 SDM 修 CR0/CR4 固定位、置 CR4.VMXE，在 4KB 对齐区域上真的执行 `VMXON`，
+  成功立刻 `VMXOFF`，之后把 CR0/CR4 恢复原值。
+
+实测（三个环境都不给 VT-x）：
+
+- **QEMU 默认 CPU**：`cpuid vmx: no`，`vmx on` 主动跳过（硬试会 #UD）；
+- **QEMU `-cpu max`**：仍然 no —— TCG 后端不实现 VT-x 指令，`-cpu help` 里的 `vmx*`
+  特性名只对 KVM/WHPX 之类加速器有意义；
+- **VirtualBox VM `1`**：`modifyvm --nested-hw-virt on` 能设上（`showvminfo` 显示
+  `nested-hw-virt="on"`），但 VBox.log 里写着
+  `HM: HMR3Init: Attempting fall back to NEM: VT-x is not available` ——
+  宿主机 VT-x 被 Hyper-V/VBS 占着，VBox 退回 WHPX/NEM，自然也没法把 VT-x 透给来宾；
+  引导后 `cpuid vmx` 仍是 no；
+- **云主机 Linux**：容器环境，没有 `/dev/kvm`。
+
+结论：内核里的 hypervisor 只能在**真机**（zh_OS 原生启动时 Windows 不在跑，VT-x 是空的）
+或**支持嵌套虚拟化的 Linux + KVM** 主机上验证。
+
+> 探测做了故障安全：`rdmsr` / `wrmsr` / `vmxon` 各有一个汇编桩，`kernel/isr.c` 收到 #GP/#UD
+> 时若 `rip` 落在桩的 insn 标签上就改到 fixup 继续，失败变成返回值 0，而不是整机 panic。
+> VirtualBox 的第一次探测正是靠这个从 panic 变成一行 `#GP`。
+
+> 真机要腾出 VT-x 需要关的是 Hyper-V / 内存完整性（VBS），**不是 Secure Boot**；
+> 关前者不影响 Windows 正常启动，Secure Boot 可以一直开着。
+
+#### 量一量：`memtype` / `bench` / `wc`（M34）
 
 - `memtype`：打印 `MTRRdefType` 和每一条 variable MTRR（base / size / type），最后一行报
-  "帧缓冲有多少字节被 WC 的 MTRR 盖住"。0 就是没盖上，说明固件压了一条 UC 的 MTRR 在上面，
-  这时页表里的 PAT=WC 会被"最严格类型胜出"吃掉。
-- `bench`：整屏写一遍 32 位字，用 `RDTSC` 数周期，输出 `cycles/byte`。
-  `3 左右` = WC 生效；`> 50` = 还是不可缓存。QEMU 里这个数是内存速度，不代表真机。
+  "帧缓冲有多少字节被 WC 的 MTRR 盖住"。
+- `bench`：整屏写一遍 32 位字，用 `RDTSC` 数周期，输出 `cycles/byte`。真机实测 0.33。
+- `wc on` / `wc off`：**运行时**才动 PAT 与 MTRR（启动时一律不动，见下）。
 
-#### 题外：真机上撞到的两个坑（M34 修正）
+#### 滚屏为什么不再"一行一行蹦"（M34 修正）
 
-1. UEFI 报 `file '/boot/zh_OS_fb800.elf' not found`：EFI 侧走
-   `grub-mkstandalone` 生成的 BOOTX64.EFI，内核是从 memdisk 里取的，不扫 ISO9660；
-   而 memdisk 的参数里只塞了 `zh_OS_fb.elf` 和默认内核。已补上三个变体
-   （`-o BOOTX64.EFI` 后跟 `"boot/<name>=<elf>"`），BOOTX64.EFI 由 5.1MB 涨到 6.2MB，
-   12MB 的 `efi.img` 仍然放得下。QEMU/OVMF 选 "1280x800x32" 实测拿到
-   `framebuffer 1280x800x32 pitch 5120 / text grid 160x50 cells`。
-2. `fontscale 2` 之后 `help` 慢到一行一行蹦：帧缓冲默认按 UC（不可缓存）访问，
-   2880x1800x32 一屏约 20MB，每次滚屏都要按字节搬 20MB → 每换行几百毫秒。三处一起改：
-   - `kernel/paging.c` 新增 `paging_map_2mb_range_type(phys, bytes, wc)`：`wc=1` 时先把
-     IA32_PAT（MSR `0x277`）的 PA4 从默认 WB 改成 WC（注意 PA4 编码在 bit 35:32，
-     即 EDX 低 4 位，不是 EAX），再给 2MB 大页置 PAT 位（bit 12）。写了 CPUID.01H:EDX[16]
-     的 PAT 支持检查，避免老 CPU 上 `wrmsr` 报 #GP。
-   - `drivers/fb.c` 的 `put_pixel`（32bpp）改成单次 32 位写；`fill_rect` 走 32bpp 行内
-     连续写；`draw_cell` 32bpp 每行只算一次行指针，缩放时把字模像素展开成连续字。
-   - `fb_scroll` 由逐字节改成 8 字节一次。
-   `fb_init` / `fb_set_mode` 的映射调用都换成 `wc=1` 版本。
+第一版滚屏是"从显存读整屏 → 搬上去一行 → 写回显存"。2880x1800x32 一屏 20MB，
+而显存的**读**在任何内存类型下都不走缓存（WC 只合并写，不加速读），
+等于每换一行搬 40MB，于是 `help` 一行一行往外冒。
+
+现在改成：把整屏字符缓冲（`g_buf`）上滚一行，再按缓冲整屏重画 ——
+纯写、零显存读，流量砍一半以上，WC 装没装上都快。`fill_all` 与 `draw_cell`
+的 32bpp 路径也都改成连续 32 位写。
+
+#### 黑屏那两次：改内存类型必须晚于"能看见"
+
+M34 期间连续两次真机全黑（连原本能用的 auto 项也黑），根因是引导早期就改
+IA32_PAT / 插 MTRR：
+
+- `drivers/mtrr.c` 早期版本会把固件给 MMIO 空洞留的 UC MTRR 腾出来，再把残段补回去，
+  并且允许一条 MTRR 比帧缓冲多罩 16MB（后来放宽到 64MB）。帧缓冲前后紧挨着显卡的
+  寄存器 BAR 与 GTT 窗口，多罩出去的那段一旦变成 WC，显示控制器就不再扫屏 → 全黑。
+- 这段发生在 `fb_init` 里，即**内核一行日志都还没打印之前**，所以黑了也没有任何信息。
+
+现在的规则：
+
+1. `fb_init` 只做普通映射（不动 PAT、不动 MTRR），启动永远走安全路径；
+2. `mtrr_wc_range()` 与任何已有 MTRR 重叠就返回 0，一个字节都不改；不重叠也只允许
+   "刚好装下"（`max_over = 0`）；
+3. 想加速就进系统后手动 `wc on`，黑了断电重启即可恢复。
+
+#### 命令行编辑：Tab 补全 / 行内光标 / help <cmd>（M36）
+
+M35 之前只能"末尾追加 + 退格"，`help` 也只能整页列出。现在：
+
+| 操作 | 键 |
+| --- | --- |
+| 补全命令名 | `Tab`（唯一命中直接补全并跟一个空格；多命中列出候选） |
+| 光标左/右移 | `←` / `→` |
+| 跳到行首 / 行尾 | `Ctrl-A` / `Ctrl-E` |
+| 删光标处字符 | `Del` |
+| 查单条命令 | `help <cmd>`，支持唯一前缀（`help ext2c` 会列出候选） |
+
+实现上只动了三处：`kernel/console_hist.c` 的插入/删除改成"从光标处重画剩余字符"，
+`drivers/fb.c` 新增 `fb_move_cursor()`（只挪光标、不擦字符——原来的 `\b` 是"退格并擦除"，
+拿它当移动用会把后面的字吃掉）与软件块光标 `fb_cursor_show/hide()`，
+`shell/shell.c` 注册了 `shell_complete()` 回调，`shell/commands.c` 加了 `help_one()`。
+
+#### 鼠标与图形原语（M37）
+
+M36 之前屏幕只能写字。M37 把帧缓冲当画布用，并接上了 PS/2 鼠标。
+
+**图形原语**（`drivers/fb.c`，颜色统一 `0xRRGGBB`）：
+
+| 函数 | 说明 |
+| --- | --- |
+| `fb_draw_pixel(x, y, rgb)` | 单点 |
+| `fb_fill_rect(x, y, w, h, rgb)` | 实心矩形 |
+| `fb_draw_line(x0, y0, x1, y1, rgb)` | Bresenham 直线 |
+| `fb_draw_rect(x, y, w, h, rgb)` | 空心矩形 |
+| `fb_draw_circle(cx, cy, r, rgb)` | 中点法空心圆 |
+
+**PS/2 鼠标**（`drivers/mouse.c`）：走 8042 的 AUX 口（命令口 `0x64` / 数据口 `0x60`）
++ IRQ12。初始化序列 `0xA8` 开 AUX → 读配置字节（`0x20`）置位 `0x02`（IRQ12）、
+清 `0x20`（开 AUX 时钟）→ 写回（`0x60`）→ `0xF6` 默认参数 → `0xF3 0x0A`（10 包/秒）
+→ `0xE6`（1:1 比例）→ `0xF4` 开始上报，每步都校验 `0xFA`。最后
+`pic_clear_mask(2)`（级联）+ `pic_clear_mask(12)`。
+
+3 字节包解析：byte0 的 bit0/1/2 是左/右/中键、bit3 是同步位（为 0 就丢掉这一包重新对齐）、
+bit4/5 是 X/Y 符号、bit6/7 是溢出；byte1 = dx、byte2 = dy，屏幕 Y 轴取反。
+
+**软件指针**：十字准星（黑描边 + 白细线），半径 `6 * g_scale`（上限 24）。画之前先把
+`(2r+3)^2` 个像素的背景存进 `g_ptr_save`，移动时先还原再画。这里有个坑：**只靠"存背景
+再还原"不够**——如果存背景那一刻屏幕内容和字符缓冲不一致（刚开机、刚滚过屏、刚换过字体
+倍率），还原就会把旧内容留在屏上，变成洗不掉的残影。所以 `ptr_erase()` 在还原像素之后，
+还会把指针压到的那几个字符格按 `g_buf` 重画一遍，以字符缓冲为准。另外指针初始位置放在
+屏幕正中（不是 0,0），否则准星会被夹到左上角、正好压在第 0 行的开机日志上。
+
+**8042 数据口是键盘和鼠标共用的**。`keyboard_handle_irq()` 原来无条件 `inb(0x60)`，
+会把鼠标的位移包当扫描码吃掉，屏幕上就冒出乱字符（M37 期间踩到的"第 0 行 `[i`"就是
+这个）。现在两边都先读状态口 `0x64`：键盘只在 `(status & 0x01) && !(status & 0x20)`
+时读数据，鼠标只在 `status & 0x20` 时读、否则直接返回，谁也不抢对方的字节。
+
+**两个新命令**：
+
+| 命令 | 作用 |
+| --- | --- |
+| `mouse` | 打印 `present / pointer / position / buttons / aux_skip / packets` |
+| `mouse on` / `mouse off` | 开关软件指针 |
+| `draw demo` | 蓝实心矩形 + 白描边 + 绿线 + 红圆，验证原语 |
+| `draw clear` | 清屏（等同 `clear`） |
+| `draw rect/line/circle/pixel ...` | 单次调用某个原语，坐标和颜色支持十进制与 `0x` 十六进制 |
+
+
+
+`help` 一屏装不下，以前只能看到最后 37 行。现在把"滚出屏幕的每一行"存进一个
+512 行的环形缓冲（`g_hist`，480 列 × 4 字节 ≈ 0.98MB，静态 `.bss`，不进镜像），
+翻页只是换一个起点重画：
+
+| 键 | 作用 |
+| --- | --- |
+| `PgUp` / `Shift+↑` / `Ctrl+↑` | 往回翻一屏 |
+| `PgDn` / `Shift+↓` / `Ctrl+↓` | 往前翻一屏 |
+| `Home` | 翻到最旧一行 |
+| `End` | 回到最新（等价于 `fb_view_live()`） |
+
+实现要点：
+
+- 只有 `fb_scroll` 真正滚屏时，才把 `g_buf[0]` 这一行推进历史；
+- `fb_redraw()` 按 `g_view_off` 拼接"历史 + 实时屏"，屏幕第 0 行 =
+  总行数 − 往回翻的行数；
+- 翻着历史时只要有新输出（`fb_putchar`），立刻回到最新并重画，免得看起来像卡死；
+- `clear`（`fb_clear`）连历史一起清空，和终端行为一致；
+- 笔记本上 PgUp/PgDn 常要按 `Fn`，所以额外收 `Shift/Ctrl + ↑/↓`。
+
+#### ACPI 表发现 / MCFG-ECAM / 64 位地址映射（M38）
+
+M38 解决的是"真机上配置空间根本读不出来"这一类问题。
+
+**`acpi.c` 只读解析**：`acpi_init()` 先吃 Multiboot2 的 ACPI 标签（type 14/15），拿不到就
+在 `0xE0000..0xFFFFF` 里按 16 字节步进扫 `"RSD PTR "`；RSDP 校验 20 字节和，rev>=2 再校验
+36 字节扩展和。rev>=2 走 XSDT（64 位项），否则 RSDT（32 位项）。每张表都要过表头 36 字节
+校验和 + 整表 checksum，最多缓存 40 张。
+
+这里有个坑值得记：**Multiboot2 的 ACPI 标签不是"指向 RSDP 的指针"，而是把 RSDP 本体整份
+复制在标签里**（spec 原话 "contains a copy of RSDP"）。按指针解引用会读出一串 ASCII
+（`0x20445352` = `"RSD "`），一直报 `no RSDP found`。把 `tag+8` 当作 RSDP 地址本身去校验
+就对了。
+
+**MCFG → ECAM**：`pci.c` 的 `ecam_probe()` 从 MCFG 取第 0 段（基址 / segment / bus 范围），
+把这一段按 2MB 大页映进内核，之后 `pci_config_read32/write32` 优先走
+`base + (bus-lo)<<20 | slot<<15 | func<<12 | off`，只有 bus 不在 `lo..hi` 或没有 MCFG 时
+才退回 `0xCF8/0xCFC`。`pci` 命令第一行会打印当前用的是哪个后端。
+
+**任意 64 位物理地址的 2MB 映射**：`paging_map_2mb_range()` 以前只允许 PML4[0] 覆盖的
+低 512GB。真机的 64 位 BAR 常被固件丢到很上面（QEMU/OVMF 给的 NVMe BAR 是
+`0xC000000000` = 768GB），这条限制直接把驱动挡死。现在按 PML4 索引动态分配 PDPT
+（静态池 8 张，覆盖 4TB），PD 池也从 8 张扩到 32 张。
+
+**结果**：q35 + OVMF 下 `acpi` 能列出 FACP/APIC/HPET/MCFG/WAET/BGRT 六张表，
+`pci` 显示 `via ECAM @ 0xe0000000`；接一颗 `-device nvme` 后，`pci` 认到
+`0:3.0 1b36:0010 class 0x01/0x08 [NVME]`，`nvme` 直接跑通：`nsid 1 / block 512 /
+sectors 32768`，`nvme` 命令打印的是完整 64 位 BAR（`0x000000c0:0x00000000`）。
+
+**新命令**：
+
+| 命令 | 作用 |
+| --- | --- |
+| `acpi` | 打印 RSDP 地址/版本/OEM、逐表 `签名 len @ 地址`、MCFG 各段 `ecam/seg/bus`、PCI 配置空间后端 |
+
+#### SMP 第一步：MADT 解析（M39）
+
+M39 只做"把参数先拿到"，不急着启动 AP。
+
+`smp_init()` 在 ACPI 表里找 `"APIC"`（MADT，表长在偏移 4），头部 44 字节
+（36 通用 + LAPIC 地址 4 + flags 4），然后逐条条目解析：
+
+- type 0（Processor Local APIC）：`apic_id` 在 +2，enabled 看 +4 的 bit0；
+- type 9（Processor Local x2APIC）：16 字节，32 位 `x2apic_id`；
+- type 1（I/O APIC）：id / MMIO 地址 / gsi_base；
+- type 2（Interrupt Source Override）：ISA IRQ → GSI + flags；
+- type 5（LAPIC 地址覆盖）。
+
+条目长度字段一旦对不上就立刻停，不猜。末尾再用 CPUID.1H 的 `EBX[23:16]` 取
+"最大逻辑处理器数"做交叉校验；本核的 APIC ID 从 MSR `0x1B`（APIC_BASE）拿基址，
+再加 `0x20`（LAPIC ID 寄存器）读出来。
+
+q35 + `-smp 4` 实测：`4 usable CPU(s)`，`cpu0..cpu3 apic_id 0..3`，
+`lapic base 0xfee00000`，`ioapic0 id 0 @ 0xfec00000 gsi_base 0`，
+5 条 ISA IRQ→GSI 覆盖（`IRQ0→GSI2`，flags `0x000d`），
+`this cpu: apic id 0`，`cpuid max logical processors 4`。
+
+**还没做**：AP trampoline、INIT-SIPI-SIPI、每核栈、每核 runqueue，以及
+把 8259A 换成 LAPIC/IOAPIC 接管中断。这一阶段先把 CPU/APIC/IOAPIC/ISO 的
+全部参数落进 `drivers/smp.c` 的静态表，后面真要起 AP 时直接取。
+
+| 命令 | 作用 |
+| --- | --- |
+| `smp` | 打印可用 CPU 数/条目数、逐核 apic_id（含 disabled / x2APIC 标记）、LAPIC 基址、I/O APIC 的 id/地址/gsi_base、ISA IRQ→GSI 覆盖、本核 apic id 与 apic_base_msr、CPUID 最大逻辑处理器数 |
+
+#### e1000 网卡 + ARP/ICMP ping（M40）
+
+`drivers/e1000.c` 只认 Intel 的以太网卡：QEMU 的 `-device e1000` 报 82540EM
+（PCI `8086:100e`），e1000e 报 `8086:10d3`，本驱动用到的寄存器部分两者一致
+（`-nic user,model=e1000` 和 `model=e1000e` 都实测过：link up，ping 4/4 回包）。
+
+- BAR0 走 2MB 映射 + bus master，CTRL.RST 复位后等它自清；
+- MAC 先读 `RAL/RAH`，为 0 就走 `EERD` 读 EEPROM 前三个字；
+- 8 个 TX / 8 个 RX 描述符，纯轮询收发，一个中断都不开；
+- `RCTL = EN|BAM|BSIZE_2048|SECRC`，`TCTL = EN|PSP|CT=0x10|COLD=0x40`；
+- 以太网类型字段按小端写（ARP 是 `0x0608`、IPv4 是 `0x0008`）。
+
+**两个坑都值得记**：
+
+1. **校验和要按网络序写**。`csum16()` 算出来的是"网络序数值"，直接塞进小端
+   `uint16_t` 字段会写成字节反的，slirp 直接丢包。现象很迷惑：ARP 通（ARP 没有
+   校验和），ping 全超时。加一层 `csum16_be()` 交换字节后 4/4 回包。
+2. **`STATUS.LU` 是 bit1（0x2），不是 bit2**。`status 0x7d` 里 LU 明明是 1，
+   代码按 `0x4` 判就一直打印 link down。
+
+默认网络参数按 QEMU user-mode（slirp）的固定约定：本机 `10.0.2.15/24`，
+网关 `10.0.2.2`，`net ip a.b.c.d` 可以改本机地址。
+
+实测（q35 + OVMF + `-nic user,model=e1000`）：
+
+```
+[zh@zh_OS ~]$ net
+net: e1000 8086:100e, link up
+  mac 52:54:00:12:34:56
+  ip 10.0.2.15  mask 255.255.255.0  gw 10.0.2.2
+  status 0x0000007d
+  tx 0  rx 0
+[zh@zh_OS ~]$ ping
+PING 10.0.2.2 via e1000
+  arp reply: 52:55:0a:00:02:02
+  reply from 10.0.2.2  seq 1 rtt <10 ms
+  reply from 10.0.2.2  seq 2 rtt <10 ms
+  reply from 10.0.2.2  seq 3 rtt <10 ms
+  reply from 10.0.2.2  seq 4 rtt <10 ms
+```
+
+| 命令 | 作用 |
+| --- | --- |
+| `net` | 网卡型号/MAC/链路 + 本机 IP、掩码、网关 + 收发计数；`net ip a.b.c.d` 改本机地址 |
+| `ping [a.b.c.d \| hostname]` | 先 ARP（外网地址先 ARP 网关），再发 4 个 ICMP echo，逐个打印回包与 RTT（100Hz 的 tick，`<10 ms` 表示不足一个 tick）；域名先走 M45 的 DNS 客户端 |
+
+#### 域名 ping：最小 DNS 客户端（M45）
+
+`ping www.baidu.com` 以前直接报 `bad IPv4 address`：`cmd_ping` 只认点分十进制，内核里没有 DNS。
+
+`drivers/e1000.c` 里加了一个够用就行的 DNS 客户端：
+
+- UDP 53 端口，手工拼 RFC 1035 查询（一个 QNAME、QTYPE=A、QCLASS=IN），不压缩、不做 EDNS；
+- 先问 `10.0.2.3`（QEMU slirp / VirtualBox NAT 的 DNS），失败再问 `8.8.8.8`，各 800ms 超时；
+- 回包按事务 ID 配对，跳过问题区，遍历 answer 找 `TYPE=1 / CLASS=1 / RDLENGTH=4` 的 A 记录；
+- 顺带补了"下一跳"：目标不在 `10.0.2.0/24` 时先 ARP 网关，以太帧发给网关 MAC，
+  IP 头里的目的地址仍是最终目标。以前 `net_ping` 直接 ARP 目标地址，外网地址永远 `arp: no reply`。
+
+`cmd_ping` 的行为：
+
+```
+root@zh_OS /root]# ping www.baidu.com
+  dns: www.baidu.com -> 180.101.49.44
+PING 180.101.49.44 via e1000
+  arp reply: 52:55:0a:00:02:02        <- 网关 10.0.2.2 的 MAC
+  reply from 180.101.49.44  seq 1 rtt 10 ms
+  reply from 180.101.49.44  seq 2 rtt 10 ms
+  reply from 180.101.49.44  seq 3 rtt 10 ms
+  reply from 180.101.49.44  seq 4 rtt 10 ms
+```
+
+实测：QEMU（`-nic user,model=e1000`）和 VirtualBox VM `1`（NAT + 82540EM）都是 4/4 回包；
+`ping 10.0.2.2` 这种纯 IP 的老用法没变。
+
+> 说明：只做 A 记录、不缓存、不做 TCP 回退（答案超过 512 字节才需要）。IPv6 / AAAA 不在范围内。
+
+
+> **VirtualBox 里网卡要改成 Intel PRO/1000。** 新建 VM 默认网卡是 Am79C973（PCnet），
+> `e1000.c` 不认，`ping` 会直接报 `no e1000 controller`。两种改法等价：
+> GUI 里"设置 -> 网络 -> 高级 -> 适配器类型"选 **Intel PRO/1000 MT Desktop (82540EM)**，
+> 或者命令行 `VBoxManage modifyvm "1" --nic1 nat --nictype1 82540EM`。
+> 实测（VM `1`，NAT）：`ping 10.0.2.2` -> `PING 10.0.2.2 via e1000`，4/4 回包。
+>
+> 另外 `ping www.baidu.com` 会报 `bad IPv4 address`：`ping` 只接受点分十进制 IP，
+> 内核还没有 DNS 解析，这不是网卡的问题。
+
+
+#### 修正：删除键（Del）在两条键盘路径上都能用
+
+行内删除早就实现了，但两条输入路径各漏了一种编码，所以"Del 按下去没反应"：
+
+- **PS/2**：带 E0 前缀的 `0xE0 0x53` 一直是对的；小键盘 / 部分笔记本只发裸 `0x53`
+  （没有 E0），以前落到 `keymap[0x53] == 0` 被丢掉。现在裸 `0x53` 单独判成 `KEY_DEL`。
+- **USB HID**：`xhci.c` 只给 Home / PgUp / End / PgDn / 方向键（`0x4A/0x4B/0x4D..0x52`）
+  做了特殊键映射，**HID usage `0x4C`（Delete）漏了**，所以在 USB 键盘上按 Del 完全没有
+  事件。补上 `0x4C -> KEY_DEL`。
+
+验证：`abcdef` + ←← + Del，PS/2 与 `-device qemu-xhci -device usb-kbd` 两条路径
+都得到 `abcdf`，光标停在原被删字符的位置。顺带记一笔：行编辑器里 `Home` 目前仍是
+"没实现"（只支持 Ctrl-A 回行首），所以按 Home 不会动光标。
+
+#### 同名删除后重建：本来就通，两个文件系统都实测过
+
+`rm` 之后再用 `touch` / `mkdir` 建同名条目，两条实现路径都不留残留：
+
+- **ramfs**：`ramfs_rm()` 先把节点从父链摘掉（`node_detach`），再 `kfree(data)`、`kfree(node)`；
+  `ramfs_create()` / `ramfs_write_file()` 建之前都会 `node_find_child()` 查名，摘干净之后
+  同名随便建，连类型翻转也行（文件 → 目录、目录 → 文件）。只删空目录，非空返回 `not empty`。
+- **ext2**：`ext2_unlink()` 把目录项 inode 置 0、`rec_len` 并给前一项，同时释放数据块和 inode；
+  `ext2_create()` 再建时位图和目录项都是干净的，所以同名会**复用同一个 inode**。
+
+QEMU 实测（同一份 ISO）：
+
+```
+[zh@zh_OS ~]$ touch a
+created: a
+[zh@zh_OS ~]$ rm a
+removed: a
+[zh@zh_OS ~]$ mkdir a        <- 同名换成目录
+created: a
+[zh@zh_OS ~]$ ls
+a/
+...
+[zh@zh_OS ~]$ mkdir d
+created: d
+[zh@zh_OS ~]$ rm d
+removed: d
+[zh@zh_OS ~]$ touch d        <- 同名换成文件
+created: d
+[zh@zh_OS ~]$ ls
+d 0
+```
+
+ext2 侧（`ext2mount` 之后，镜像 `build/ext2img/ext2_rw24.img`）：
+
+```
+[zh@zh_OS ~]$ ext2create /same.txt hello1
+created /same.txt  inode 18  7 bytes written to disk
+[zh@zh_OS ~]$ ext2rm /same.txt
+removed /same.txt  inode 18  1 blocks freed
+[zh@zh_OS ~]$ ext2create /same.txt hello2
+created /same.txt  inode 18  7 bytes written to disk
+[zh@zh_OS ~]$ ext2cat /same.txt
+hello2
+```
+
+inode 18 被回收复用，`ext2ls /` 里只有一个 `same.txt`，没有残留的第二条目录项。
+
+复现脚本：`build/qemu_rm.sh`（ramfs 文件/目录同名）、`build/qemu_reuse.sh`（类型翻转）、
+`build/qemu_ext2rm.sh`（ext2 同名重建）。
+
+### 图形模式下的光标：从"整格反色"改成下划线
+
+真机上第 1 项（text mode 80x25）里 Del 看得见效果，第 2 项（framebuffer）里却像"没反应"。
+根子不在按键：图形模式的光标原来是**整格反色**，它会把光标所在的那个字符整个盖住。
+按 `<-` 之后光标压住的字符看不见，再按 Del 只是把后面一个字符搬到这个格子里（还是被盖住），
+肉眼看就像什么都没发生。真机 2880x1800 + `fontscale 3` 一格 24x48 像素，这个错觉更明显。
+
+改法：
+
+- `fb_cursor_show()` 不再反色整格，改成在格子底部画一条 **2x g_scale 像素的下划线**，
+  字符始终可读，光标位置一眼能看到；
+- `fb_move_cursor()` 移动前先 `fb_cursor_hide()` 擦掉旧下划线，不再留残影。
+
+QEMU 实测（第 2 项 framebuffer，1280x800）：`abcdef` + `<-` `<-` + Del → `abcdf`，
+下划线停在原被删字符的位置；`fontscale 3`（53x16 格）同样正常。
+
+### `keys`：按键到底有没有进内核
+
+真机上再遇到"某个键没反应"，先别猜，敲 `keys`：
+
+```
+[zh@zh_OS ~]$ keys
+keys: ps/2 codes 57, last 0x1c | special 3, del 1 | chars 23 | usb ready 0 last usage 0x00
+```
+
+- `ps/2 codes` 是 IRQ1 收到的扫描码总数，`last` 是最后一次的原始码；
+- `special` 是特殊键（方向键 / PgUp/PgDn / Home/End / Del）事件数，`del` 单独计 Del；
+- `chars` 是进输入缓冲的普通字符数；
+- `usb ready` / `last usage` 是 USB HID 那条路的（`last usage` 就是 HID 用法码，Del 是 `0x4c`）。
+
+用法：先 `keys` 记一组数，按几下键，再 `keys` 比差值。计数涨了说明键到了内核，
+问题在行编辑/渲染；不涨说明键根本没到驱动（要查键盘接线/IRQ/路径）。
+
+顺带记一笔**偶发渲染问题**：`ext2ls` 偶尔会有一行最左边的第一个字符没画出来（`lost+found`
+显示成 `ost+found`），数据是对的，重跑同一条命令就正常。暂按帧缓冲重画/光标时序的偶发问题记着，
+没定论。
 
 ### 真机还差什么（现状）
 
@@ -2814,10 +3895,21 @@ fontscale 2  grid 50x18 cells          # 800x600 屏上（M34 首测）
 | PCI 枚举 | 已实现 |
 | SATA（AHCI）读写 | 已实现，QEMU 实测 |
 | NVMe | 已实现，QEMU 实测读 + 写 |
-| USB 键盘（xHCI + HID） | 已实现，QEMU 实测登录/输入/方向键；真机 xHCI 控制器已识别（`0:13.0` / `0:13.2`，BAR0 `0x19400000`），未插键盘时 `usb` 报 err 5 = 端口无设备，属正常
-| 运行时改分辨率（`res`） | 真机不可用：Bochs VBE dispi 私有接口不存在，改用 GRUB 分辨率菜单项 + `fontscale`（M34）
-| 软件字体缩放（`fontscale`） | 已实现，QEMU 实测（`grid 50x18`）
-| ACPI 关机/重启 | 未实现 |
+| USB 键盘（xHCI + HID） | 已实现，QEMU 实测登录/输入/方向键。真机枚举到三个 xHCI（`0:13.0` / `0:13.2` / `0:20.0`），驱动已改为逐个尝试，不再只认第一个（旧版因此报 err 5）
+| 运行时改分辨率（`res`） | 真机不可用：Bochs VBE dispi 私有接口不存在；现在靠 GRUB 自动挑原生模式 + `fontscale` 调字号（M41）
+| 软件字体缩放（`fontscale`） | 已实现，真机原生 2880x1800 自动 3x（120x37），`bench 0.33 cycles/byte`
+| 帧缓冲滚屏 | 已改为"字符缓冲上滚 + 整屏重画"，不再读显存
+| 命令行编辑 | Tab 补全 / ←→ / Ctrl-A,E / Del / `help <cmd>`（M36） |
+| 删除键（Del） | PS/2 的 `0xE0 0x53` 与裸 `0x53`、USB HID 的 `0x4C` 三条路都映射到行内删除 |
+| 同名删除后重建 | ramfs 文件/目录都支持（含文件 <-> 目录类型翻转）；ext2 同名复用同一 inode，QEMU 实测 |
+| 控制台翻历史 | 已实现（M35），PgUp/PgDn 或 Shift+↑/↓ 翻 512 行环形缓冲
+| 图形原语 + PS/2 鼠标 | 已实现（M37），QEMU 实测指针移动、按键、`draw demo` |
+| ACPI 表 + MCFG/ECAM | 已实现（M38），q35 实测 6 张表、ECAM 配置空间可用 |
+| NVMe over ECAM（64 位 BAR） | 已实现（M38），QEMU 实测 768GB BAR 也能正常 Identify/读扇区 |
+| SMP 信息（MADT） | 已实现（M39），`smp` 报 4 核 / APIC ID / I/O APIC / IRQ 覆盖；真起 AP 未做 |
+| 网卡 + ARP/ICMP | 已实现（M40），QEMU `-device e1000` 实测 ping 通网关 10.0.2.2（4/4 回包） |
+| ACPI 关机 | 已实现：`shutdown` 走 FADT PM1a_CNT + DSDT `_S5_`，QEMU / VirtualBox 实测断电退出；无 FADT 时回退停机 |
+| ACPI 重启 | 未实现 |
 
 ## 八、实现说明（摘要）
 
@@ -2861,23 +3953,25 @@ fontscale 2  grid 50x18 cells          # 800x600 屏上（M34 首测）
 | `kernel/idt.c` `interrupt.asm` `isr.c` `pic.c` | 中断门、stub、分发、8259A 重映射 |
 | `kernel/console.c` | 行编辑器（共享静态缓冲） |
 | `drivers/vga.c` `keyboard.c` | 彩色文本输出、PS/2 键盘 IRQ1 |
+| `drivers/vmx.c` `vmx.h` | M47：Intel VT-x 能力探测 + VMXON/VMXOFF 试运行 |
 | `drivers/pit.c` | PIT 100Hz 计数器（uptime / date / 日志 tick） |
 | `drivers/ata.c` `ata.h` | ATA PIO 读写扇区、主/从盘探测、`diskinfo` |
 | `users/users.c` `login.c` | 内存态账户表、FNV-1a 哈希、登录界面与 3 次失败重来 |
 | `users/users_persist.c` | 账户表序列化到 LBA 200-207（8 扇区 / 4KB） |
-| `shell/shell.c` `commands.c` | 彩色提示符、统一输出宏、64 条命令表 |
+| `shell/shell.c` `commands.c` | 彩色提示符、统一输出宏、76 条命令表 |
 | `shell/cmd_ramfs.c` | `ls/cd/pwd/cat/mkdir/touch/rm`（ramfs） |
 | `shell/cmd_disk.c` | `diskinfo`（ATA 磁盘与持久化扇区） |
 | `shell/cmd_fat.c` | `fatmount/fatls/fatcat`（FAT16 只读） |
-| `fs/ramfs.c` `ramfs.h` | 内存文件系统：inode 树、路径解析、home 子树权限 |
+| `fs/ramfs.c` `ramfs.h` | 内存文件系统：inode 树、路径解析、home 写权限；`/bin`、`/lib` 公开只读 |
 | `fs/fat16.c` `fat16.h` | FAT16 只读：BPB 解析、8.3 名、簇链跟随 |
 | `mm/heap.c` `heap.h` | 2MB 静态池 first-fit 堆（合并、越界/重复 free 报错） |
 | `arch/cpuinfo.c` | CPUID 采集（vendor / brand / family-model-stepping / 特性） |
 | `kernel/klog.c` `history.c` | 内核日志环（128 槽）、Shell 历史召回 |
 | `kernel/task.c` `task.h` | M4 进程与调度：TCB、引导帧、时钟抢占、环形轮转、异常杀任务 |
 | `kernel/task_switch.asm` | M4 `zh_sched_enter` / `zh_sched_leave` / `zh_resume_frame`（按中断帧换人） |
-| `kernel/vmm.c` `vmm.h` | M5 进程地址空间：每进程 PML4/PDPT/PD/PT、4KB 页映射、CR3 切换、M7 整页克隆（fork 用） |
-| `kernel/elf.c` `elf.h` | M6 ELF64 装载器：头校验、PT_LOAD 逐段映射拷贝、.bss 清零、取 e_entry |
+| `kernel/vmm.c` `vmm.h` | 进程地址空间：每进程 PML4/PDPT/PD/32×PT、64MB 低窗口 + 64MB 堆、4KB 页映射、CR3 切换、fork 整页克隆 |
+| `kernel/string.c` | freestanding `memcpy` / `memset`，供编译器生成的结构体拷贝和大块清零使用 |
+| `kernel/elf.c` `elf.h` | M6 ELF64 装载器：头校验、PT_LOAD 逐段映射拷贝、.bss 清零、取 e_entry；N4 ET_DYN + AT_PHDR/PT_INTERP 记录 |
 | `kernel/tss.c` `tss.h` | M1 7 项 GDT + 64 位 TSS（RSP0 每任务重写） |
 | `kernel/ring3.asm` `ring3.h` | M2 进 ring3 保存内核现场 / `usermode_resume` 回内核 |
 | `kernel/usermode.c` | M1 ring3 自检：拼机器码、页表 U/S 置位、iretq 降权 |
@@ -2886,7 +3980,4 @@ fontscale 2  grid 50x18 cells          # 800x600 屏上（M34 首测）
 | `shell/cmd_user.c` `cmd_syscall.c` `cmd_memmap.c` `cmd_task.c` `cmd_vmm.c` `cmd_elf.c` | `ring3` / `syscall` / `memmap` / `tasks,taskrun` / `vmspace` / `elf` |
 | `kernel/kernel.c` | 初始化各子系统，最后进入登录 + Shell 循环 |
 | `build.sh` / `setup.sh` / `check.sh` | 构建 ISO / 配置环境 / 环境体检 |
-| `linker.ld` | 段布局与 0x100000 加载地址 |
-
-每个源文件顶部现在只有一行（最多两三行）注释，写明这个文件是干什么的；注释里不再有版本号
-和模板横幅。
+| `启动虚拟机.cmd` / `build/vbox_start.ps1` | Windows 一键启动 VirtualBox 测试机：重挂最新 ISO 到 IDE 的 DVD 位再 `startvm`（`-DryRun` 只打印命令） |

@@ -1,4 +1,4 @@
-/* console_hist.c - 带上下键历史的行编辑器，console.c 一行没动 */
+/* console_hist.c - 带历史、Tab 补全和行内编辑的行编辑器 */
 
 #include "console_hist.h"
 
@@ -6,62 +6,141 @@
 
 #include "history.h"
 #include "keyboard.h"
+#include "mouse.h"   /* [ADD] M46：滚轮翻页 */
 #include "vga.h"
+#include "fb.h"   /* [ADD] M35：翻历史 */
 
 /*
- * 处理方式跟 kernel/console.c 的 read_line() 对齐：静态行缓冲 128 字节，只收可打印 ASCII
- * (0x20..0x7E)，退格就地擦除，回车换行返回。提示符、回显、擦除用的颜色也跟 console.c 的
- * read_line 完全一样，本项目是 Linux 红黄绿配色，read_line 的 prompt 是亮绿，这里跟着用同一
- * 个颜色，不额外引青色，观感跟原行编辑器一致。
+ * M35/M36：原先的行编辑器只能"末尾追加、退格删末尾、上下来调历史"。现在补三样，
+ * 全部只动本文件，不碰 shell/命令实现：
  *
- * 新加的行为：上箭头 history_prev()，先擦掉当前行，再把历史命令填进缓冲并回显；下箭头
- * history_next()，返回 NULL 时恢复空行；左右箭头这一版忽略，光标始终在行尾，不做行内编辑，
- * 以后实现行内光标时再扩展。等待时同时轮询 keyboard_haschar() 和 keyboard_has_special()，
- * 两者都空才 sti; hlt，所以不会卡死在原 keyboard_getchar() 的阻塞里。回车返回前
- * history_add(缓冲内容) + history_reset_cursor()，空行和连续重复的命令由 history_add 内部过滤。
+ * 1) 行内光标：←/→、Ctrl-A/Ctrl-E、Del 移动和删除插入点处字符。插入/删除都靠
+ *    "从光标处重画剩余字符 + 退格把光标退回来"实现，不改控制台底层。
+ * 2) Tab 补全：补全逻辑由 shell 注册的回调提供（它知道命令表），本文件只负责回显。
+ * 3) 翻控制台历史（M35）：PgUp/PgDn、Shift/Ctrl+↑/↓、Home/End，只在"这一行还没打字"时生效。
  *
- * 本文件用自己独立的静态行缓冲，不复用 console.c 的 line_buffer，免得两个行编辑器互相覆盖。
- * 返回值语义跟 read_line 一致，指向静态缓冲。
+ * 缓冲区仍是 128 字节静态行缓冲，只收可打印 ASCII，等待时 sti; hlt，不忙等。
  */
 
 #define LINE_BUFFER_SIZE HIST_LINE_MAX
 
 static char hist_line_buffer[LINE_BUFFER_SIZE];
+static uint32_t g_len;                     /* 当前行长度 */
+static uint32_t g_pos;                     /* 光标（插入点）位置 */
+static console_completer_t g_completer;    /* 由 shell 注册 */
 
-static void echo_backspace(void)
+void console_hist_set_completer(console_completer_t fn)
 {
-    vga_putchar('\b', VGA_LIGHT_GREY, VGA_BLACK);
+    g_completer = fn;
 }
 
-/* 把当前已回显的 length 个字符逐个擦掉，光标退回提示符末尾。 */
-static void erase_current_line(uint32_t length)
+/* 从 from 开始把剩余字符重画出来，最后把光标退回 at */
+static void redraw_tail(uint32_t from, uint32_t at)
 {
-    for (uint32_t i = 0; i < length; ++i) {
-        echo_backspace();
+    uint32_t i;
+
+    for (i = from; i < g_len; ++i) {
+        vga_putchar(hist_line_buffer[i], VGA_LIGHT_GREY, VGA_BLACK);
     }
+    if (g_len > at) {
+        vga_move_cursor(-(int)(g_len - at));
+    }
+    fb_cursor_show();
 }
 
-/* 把 src 拷进本地行缓冲并逐字符回显，返回新长度；src 为 NULL 时得到空行。 */
-static uint32_t load_and_echo(char *buf, const char *src)
+/* 删掉一个字符后重画：多打一个空格把残留在屏幕上的最后一个字擦掉 */
+static void redraw_tail_erase(uint32_t from, uint32_t at)
+{
+    uint32_t i;
+
+    for (i = from; i < g_len; ++i) {
+        vga_putchar(hist_line_buffer[i], VGA_LIGHT_GREY, VGA_BLACK);
+    }
+    vga_putchar(' ', VGA_LIGHT_GREY, VGA_BLACK);
+    vga_move_cursor(-(int)(g_len - at + 1u));
+    fb_cursor_show();
+}
+
+static void insert_char(char ch)
+{
+    uint32_t i;
+
+    if (g_len + 1u >= LINE_BUFFER_SIZE) {
+        return;                            /* 满了就忽略，不写穿缓冲 */
+    }
+    for (i = g_len; i > g_pos; --i) {
+        hist_line_buffer[i] = hist_line_buffer[i - 1u];
+    }
+    hist_line_buffer[g_pos] = ch;
+    ++g_len;
+    ++g_pos;
+    redraw_tail(g_pos - 1u, g_pos);
+}
+
+static void backspace_at_cursor(void);   /* [ADD] M44：Del 在行尾时借用它 */
+
+static void delete_at_cursor(void)
+{
+    uint32_t i;
+
+    if (g_pos >= g_len) {
+        /* [ADD] M44：在行尾按 Del，右边本来就没有字符，以前直接 return，
+         * 手感就是"登录能用、敲命令时按 Del 没反应"。现在退一步删光标左边那个字符，
+         * 和退格一致，保证 Del 在任何位置都能删掉一个字。 */
+        if (g_pos > 0u) {
+            backspace_at_cursor();
+        }
+        return;
+    }
+    for (i = g_pos; i + 1u < g_len; ++i) {
+        hist_line_buffer[i] = hist_line_buffer[i + 1u];
+    }
+    --g_len;
+    redraw_tail_erase(g_pos, g_pos);
+}
+
+static void backspace_at_cursor(void)
+{
+    uint32_t i;
+
+    if (g_pos == 0u) {
+        return;
+    }
+    for (i = g_pos - 1u; i + 1u < g_len; ++i) {
+        hist_line_buffer[i] = hist_line_buffer[i + 1u];
+    }
+    --g_len;
+    --g_pos;
+    /* [FIX] M44：和 kernel/console.c 一样，先让屏幕光标退回被删掉的那一格再重画。
+     * 少了这一步，那个空格会打在行尾外面（光标本来就在 g_pos+1），被删的字留在屏幕上，
+     * 看起来就是"命令里已经删了，显示还在"。 */
+    vga_move_cursor(-1);
+    redraw_tail_erase(g_pos, g_pos);
+}
+
+static void load_and_echo(const char *src)
 {
     uint32_t n = 0;
 
     if (src != 0) {
         while (src[n] != '\0' && n + 1u < LINE_BUFFER_SIZE) {
-            buf[n] = src[n];
+            hist_line_buffer[n] = src[n];
             ++n;
         }
     }
-    buf[n] = '\0';
+    hist_line_buffer[n] = '\0';
+    g_len = n;
+    g_pos = n;
     for (uint32_t i = 0; i < n; ++i) {
-        vga_putchar(buf[i], VGA_LIGHT_GREY, VGA_BLACK);
+        vga_putchar(hist_line_buffer[i], VGA_LIGHT_GREY, VGA_BLACK);
     }
-    return n;
 }
 
 char *read_line_with_history(const char *prompt)
 {
-    uint32_t length = 0;
+    g_len = 0u;
+    g_pos = 0u;
+    hist_line_buffer[0] = '\0';
 
     if (prompt != 0) {
         vga_print(prompt, VGA_LIGHT_GREEN, VGA_BLACK);
@@ -71,33 +150,117 @@ char *read_line_with_history(const char *prompt)
     history_reset_cursor();
 
     for (;;) {
-        /* 1) 优先消费方向键等特殊事件（只处理上下，左右忽略） */
+        /* [ADD] M46：滚轮上下翻控制台（正 = 上滚），和 PgUp/PgDn 同一套视图偏移 */
+        if (fb_active()) {
+            int32_t wheel = mouse_wheel_take();
+            if (wheel != 0) {
+                (void)fb_view_scroll(wheel * 3);   /* 一格滚 3 行 */
+                fb_cursor_show();
+            }
+        }
+
+        /* 1) 特殊键 */
         if (keyboard_has_special()) {
             const uint8_t key = keyboard_get_special();
 
+            /* 1a) 翻控制台历史：只在"这一行还没打字"时生效 */
+            if (g_len == 0u &&
+                (key == KEY_PGUP || key == KEY_PGDN ||
+                 ((key == KEY_UP || key == KEY_DOWN) &&
+                  (keyboard_shift_down() || keyboard_ctrl_down())))) {
+                int32_t step = (int32_t)fb_rows() - 1;
+                if (key == KEY_PGDN || key == KEY_DOWN) {
+                    step = -step;
+                }
+                (void)fb_view_scroll(step);
+                continue;
+            }
+
+            /* 1b) 光标移动与删除 */
+            if (key == KEY_LEFT) {
+                if (g_pos > 0u) {
+                    --g_pos;
+                    vga_move_cursor(-1);           /* 只挪光标，不擦字 */
+                    fb_cursor_show();
+                }
+                continue;
+            }
+            if (key == KEY_RIGHT) {
+                if (g_pos < g_len) {
+                    vga_putchar(hist_line_buffer[g_pos], VGA_LIGHT_GREY, VGA_BLACK);
+                    ++g_pos;
+                }
+                continue;
+            }
+            if (key == KEY_DEL) {
+                delete_at_cursor();
+                continue;
+            }
+            if (key == KEY_CTRL_A) {
+                vga_move_cursor(-(int)g_pos);
+                g_pos = 0u;
+                fb_cursor_show();
+                continue;
+            }
+            if (key == KEY_CTRL_E) {
+                while (g_pos < g_len) {
+                    vga_putchar(hist_line_buffer[g_pos], VGA_LIGHT_GREY, VGA_BLACK);
+                    ++g_pos;
+                }
+                continue;
+            }
+
+            /* 1c) 上下键调历史命令（Ctrl/Shift+↑↓ 已在 1a 拦掉） */
             if (key == KEY_UP || key == KEY_DOWN) {
                 const char *entry = (key == KEY_UP)
                                         ? history_prev() : history_next();
-                erase_current_line(length);
-                length = load_and_echo(hist_line_buffer, entry);
+                for (uint32_t i = 0; i < g_pos; ++i) {
+                    vga_putchar('\b', VGA_LIGHT_GREY, VGA_BLACK);   /* 这里要擦掉旧行 */
+                }
+                load_and_echo(entry);
             }
-            /* KEY_LEFT / KEY_RIGHT / KEY_NONE：本次忽略，光标保持在行尾 */
             continue;
         }
 
-        /* 2) 普通字符，处理逻辑与 console.c 的 read_line 完全一致 */
+        /* 2) 普通字符 */
         if (keyboard_haschar()) {
             const char ch = keyboard_getchar();
 
             if (ch == '\n') {
+                while (g_pos < g_len) {
+                    vga_putchar(hist_line_buffer[g_pos], VGA_LIGHT_GREY, VGA_BLACK);
+                    ++g_pos;
+                }
                 vga_putchar('\n', VGA_LIGHT_GREY, VGA_BLACK);
                 break;
             }
 
             if (ch == '\b') {
-                if (length > 0) {
-                    --length;
-                    echo_backspace();
+                backspace_at_cursor();
+                continue;
+            }
+
+            if (ch == '\t') {
+                /* [ADD] M36：Tab 补全（只在光标行尾时） */
+                if (g_completer != 0 && g_pos == g_len) {
+                    char out[LINE_BUFFER_SIZE];
+                    int ambiguous = 0;
+
+                    if (g_completer(hist_line_buffer, g_len, out,
+                                    (uint32_t)LINE_BUFFER_SIZE, &ambiguous)) {
+                        uint32_t n = 0u;
+                        while (out[n] != '\0' && n + 1u < LINE_BUFFER_SIZE) {
+                            if (n >= g_len) {
+                                insert_char(out[n]);
+                            }
+                            ++n;
+                        }
+                    } else if (ambiguous) {
+                        if (prompt != 0) {
+                            vga_print(prompt, VGA_LIGHT_GREEN, VGA_BLACK);
+                        }
+                        redraw_tail(0u, g_pos);
+                    }
                 }
                 continue;
             }
@@ -106,13 +269,7 @@ char *read_line_with_history(const char *prompt)
                 continue;
             }
 
-            if (length + 1u >= LINE_BUFFER_SIZE) {
-                /* 缓冲区已满：忽略后续字符（保留一份 '\0' 的空间） */
-                continue;
-            }
-
-            hist_line_buffer[length++] = ch;
-            vga_putchar(ch, VGA_LIGHT_GREY, VGA_BLACK);
+            insert_char(ch);
             continue;
         }
 
@@ -120,7 +277,7 @@ char *read_line_with_history(const char *prompt)
         __asm__ volatile("sti; hlt");
     }
 
-    hist_line_buffer[length] = '\0';
+    hist_line_buffer[g_len] = '\0';
     history_add(hist_line_buffer);
     history_reset_cursor();
     return hist_line_buffer;
