@@ -50,6 +50,8 @@ extern const uint8_t _binary_sigtest_elf_start[];      /* [ADD] N5.4d */
 extern const uint8_t _binary_sigtest_elf_end[];
 extern const uint8_t _binary_minitest_elf_start[];     /* [ADD] N5.5 */
 extern const uint8_t _binary_minitest_elf_end[];
+extern const uint8_t _binary_n6sys_elf_start[];        /* [ADD] N6 */
+extern const uint8_t _binary_n6sys_elf_end[];
 extern const uint8_t _binary_ptest_elf_start[];       /* [ADD] N5.5b */
 extern const uint8_t _binary_ptest_elf_end[];
 extern void socket_debug(int on);                     /* [ADD] N5.4b */
@@ -1097,6 +1099,73 @@ static int run_minitest(void)
     return SHELL_CONTINUE;
 }
 
+/* [N6] `elf n6sys`：Chromium 启动面的第二批 syscall。
+ * readv / ioctl / fcntl / dup / getcwd / statfs / mincore / capget / rlimit / time，
+ * 全部走 syscall(NR_xxx) 直调，确保命中内核新加的那条路径。 */
+static int run_n6sys(void)
+{
+    const uint8_t *blob = _binary_n6sys_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_n6sys_elf_end - _binary_n6sys_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N6 batch2: readv/ioctl/fcntl/getcwd/statfs/mincore/cap/rlimit/time");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf n6sys: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf n6sys: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("n6sys", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf n6sys: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf n6sys: startup batch 2 did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N6 PASS: Chromium startup syscall surface batch 2");
+    return SHELL_CONTINUE;
+}
+
 /* [N5.5b] `elf ptest`：pthread 栈尺寸诊断（glibc 默认栈 vs mmap 实际）。 */
 static int run_ptest(void)
 {
@@ -1226,6 +1295,9 @@ int cmd_elf(int argc, char **argv)
      * 完整流程的输出会把"解析"那一段滚出屏幕，单独跑一次才看得见。 */
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'f') {
         return run_forkdemo();      /* [ADD] M7：elf fork */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'n' && argv[1][1] == '6') {
+        return run_n6sys();         /* [ADD] N6：elf n6sys */
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'n') {
         return run_nettest();       /* [ADD] N5.4a：elf nettest */

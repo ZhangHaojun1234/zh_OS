@@ -604,19 +604,22 @@ static int task_create_elf_common(const char *name, const uint8_t *blob, uint64_
         }
 
         /* [N4.2b2a] 静态 glibc 的启动栈比裸 _start 用得多：给它 64KB。
-         * 只对 glibcdemo 放宽，其他 ELF 仍是一页，避免改变 M7 的 fork 计数。 */
-        if (name != (const char *)0 &&
-            ((name[0] == 'g' && name[1] == 'l') ||
-             (name[0] == 'd' && name[1] == 'y') ||
-             (name[0] == 'p' && name[1] == 't') ||
-             (name[0] == 'e' && name[1] == 'x') ||   /* [N5.3] execdyn */
-             (name[0] == 'n' && name[1] == 'e') ||   /* [N5.4a] nettest */
-             (name[0] == 'd' && name[1] == 'n') ||   /* [N5.4b] dnstest */
-             (name[0] == 'e' && name[1] == 'v') ||   /* [N5.4c] eventtest */
-             (name[0] == 't' && name[1] == 'i') ||   /* [N5.4d] timerfdtest */
-             (name[0] == 's' && name[1] == 'i') ||   /* [N5.4d] sigtest */
-             (name[0] == 'm' && name[1] == 'i') ||   /* [N5.5] minitest */
-             (name[0] == 'm' && name[1] == 'm'))) {   /* [N5.2d] mmapbig */
+         * [N6] 判定改成"动态链接就给"：原来按程序名前缀白名单，新程序忘了登记
+         * 就只分一页栈——n6sys 正是栽在这，4KB 连 glibc 的 printf 都跑不完。
+         * 静态 glibcdemo 没有 PT_INTERP，单独保留原来的名字分支。 */
+        if ((interp_blob != (const uint8_t *)0 && interp_size != 0u) ||
+            (name != (const char *)0 &&
+             ((name[0] == 'g' && name[1] == 'l') ||
+              (name[0] == 'd' && name[1] == 'y') ||
+              (name[0] == 'p' && name[1] == 't') ||
+              (name[0] == 'e' && name[1] == 'x') ||   /* [N5.3] execdyn */
+              (name[0] == 'n' && name[1] == 'e') ||   /* [N5.4a] nettest */
+              (name[0] == 'd' && name[1] == 'n') ||   /* [N5.4b] dnstest */
+              (name[0] == 'e' && name[1] == 'v') ||   /* [N5.4c] eventtest */
+              (name[0] == 't' && name[1] == 'i') ||   /* [N5.4d] timerfdtest */
+              (name[0] == 's' && name[1] == 'i') ||   /* [N5.4d] sigtest */
+              (name[0] == 'm' && name[1] == 'i') ||   /* [N5.5] minitest */
+              (name[0] == 'm' && name[1] == 'm')))) {  /* [N5.2d] mmapbig */
             uint64_t k;
             for (k = 1u; k <= 15u; ++k) {
                 uint64_t extra = (uint64_t)(uintptr_t)phys_alloc_frame();

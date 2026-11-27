@@ -508,6 +508,13 @@ shell/commands.c 的 shell_command_table 对齐（当前 78 条）。它不参�
                          getrandom/prctl/sched_getaffinity/sysinfo/clock_getres/nanosleep/
                          faccessat/dup3/ppoll/pipe2 + epoll 等 pipe 可读；期望
                          "N5.5 PASS: startup syscalls + pipe2 + epoll pipe wakeup"
+      用法19：elf n6sys N6 批次2：Chromium 启动面的第二批 syscall，全部走
+                         syscall(NR_xxx) 直调——readv/ioctl(TIOCGWINSZ)/fcntl(F_DUPFD)/
+                         dup/dup2/getcwd/statfs+2/mincore/capget/sched_getparam/
+                         getrlimit(RLIMIT_STACK 8MB)/time/gettimeofday/personality/membarrier/
+                         msync/flock/ftruncate/fallocate，mremap 故意回 ENOSYS 让 glibc
+                         realloc 退回 malloc+copy；期望
+                         "N6 PASS: readv/ioctl/fcntl/getcwd/statfs/mincore/cap/rlimit/time"
 
     elf parse 打出来的东西：
       blob size : 4744 bytes, embedded in the kernel image (no file system yet)

@@ -4044,3 +4044,22 @@ keys: ps/2 codes 57, last 0x1c | special 3, del 1 | chars 23 | usb ready 0 last 
 | `kernel/kernel.c` | 初始化各子系统，最后进入登录 + Shell 循环 |
 | `build.sh` / `setup.sh` / `check.sh` | 构建 ISO / 配置环境 / 环境体检 |
 | `启动虚拟机.cmd` / `build/vbox_start.ps1` | Windows 一键启动 VirtualBox 测试机：重挂最新 ISO 到 IDE 的 DVD 位再 `startvm`（`-DryRun` 只打印命令） |
+
+---
+
+## 最近更新：N6 批次 2（2026-11-28）
+
+- 新增 26 个 syscall：`readv` / `ioctl` / `fcntl` / `dup` / `dup2` / `getcwd` / `statfs` /
+  `fstatfs` / `mincore` / `capget` / `capset` / `getppid` / `getrlimit` / `setrlimit` /
+  `sched_getparam` / `sched_get/setscheduler` / `personality` / `time` / `gettimeofday` /
+  `membarrier` / `msync` / `flock` / `ftruncate` / `truncate` / `fallocate` / `mremap`。
+  `mremap` 故意回 `ENOSYS`，让 glibc 的 `realloc` 走 malloc+copy 退路。
+- 验收命令 `elf n6sys`（`user/n6sys.c`，全部走 `syscall(NR_xxx)` 直调）：
+  QEMU 与 VirtualBox 双环境同一份输出，`N6 PASS: readv/ioctl/fcntl/getcwd/statfs/mincore/cap/rlimit/time`。
+- 修掉"4KB 栈装不下 glibc"的老问题：`task_create_elf_common()` 原来按程序名前缀白名单给 64KB 栈，
+  新程序忘了登记就只分一页，崩在 ld.so 的 `rip=0x4030a82a`、`cr2=0x43fffecf`。判定改成
+  "只要带 `PT_INTERP` 就给 64KB"，静态 `glibcdemo` 走原来的名字分支。
+- `dup` / `F_DUPFD` 现在从 fd 3 起分配，不再把 0/1/2 的隐式控制台抢掉。
+- 本版 ISO：**22,188,032 字节，MD5 `4432b56a0c4be389b5b5195f2dde5adc`**。
+- N6 剩余的大头写在 `docs/Chromium原生路线.md` 末尾：文件页按需映射、1GB → 48-bit 用户空间、
+  可写文件系统 / `/dev/shm` / `/proc`、fd 表扩容、多进程沙箱。

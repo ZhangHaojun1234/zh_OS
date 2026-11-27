@@ -58,6 +58,36 @@ extern uint64_t syscall_user_rsp;   /* [N5.4d] syscall64_entry.asm 里定义的�
 #define LX_SYS_EXIT_GROUP 231u
 #define LX_SYS_SET_ROBUST_LIST 273u
 #define LX_SYS_RSEQ 334u
+
+/* [N6] Chromium 启动面第二批：readv / 终端 ioctl / fcntl / 时间 / rlimit 语义。
+ * 这一批全是"语义补齐"，不碰地址空间和文件系统，能独立用 user/n6sys.c 验收。 */
+#define LX_SYS_IOCTL 16u
+#define LX_SYS_READV 19u
+#define LX_SYS_MREMAP 25u
+#define LX_SYS_MSYNC 26u
+#define LX_SYS_MINCORE 27u
+#define LX_SYS_DUP 32u
+#define LX_SYS_DUP2 33u
+#define LX_SYS_FCNTL 72u
+#define LX_SYS_FLOCK 73u
+#define LX_SYS_TRUNCATE 76u
+#define LX_SYS_FTRUNCATE 77u
+#define LX_SYS_GETCWD 79u
+#define LX_SYS_GETTIMEOFDAY 96u
+#define LX_SYS_GETRLIMIT 97u
+#define LX_SYS_GETPPID 110u
+#define LX_SYS_CAPGET 125u
+#define LX_SYS_CAPSET 126u
+#define LX_SYS_PERSONALITY 135u
+#define LX_SYS_STATFS 137u
+#define LX_SYS_FSTATFS 138u
+#define LX_SYS_SCHED_GETPARAM 143u
+#define LX_SYS_SCHED_SETSCHEDULER 144u
+#define LX_SYS_SCHED_GETSCHEDULER 145u
+#define LX_SYS_SETRLIMIT 160u
+#define LX_SYS_TIME 201u
+#define LX_SYS_FALLOCATE 285u
+#define LX_SYS_MEMBARRIER 324u
 #define LX_SYS_RT_SIGACTION 13u
 #define LX_SYS_RT_SIGPROCMASK 14u
 #define LX_SYS_RT_SIGRETURN 15u
@@ -2721,6 +2751,449 @@ static uint64_t linux_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags)
     return newfd;
 }
 
+/* 这两个开关定义在本文件靠后（网络那一段），先声明再在这里用。 */
+static void lx_irq_enable(void);
+static void lx_irq_disable(void);
+
+/* ===== [N6] 第二批：Chromium 启动面的语义补齐 =====
+ * 这一批不碰地址空间，也不碰文件系统布局，全是"让 glibc / libevent / NSS 拿到的
+ * 返回值符合 Linux 语义"。用 user/n6sys.c 一条一条打表验收。 */
+
+/* 单段读：pipe / socket / eventfd / timerfd / 普通文件，按 fd 类型分流。 */
+static uint64_t lx_read_one_seg(uint64_t fd, uint64_t buf, uint64_t len)
+{
+    int end = 0;
+    int slot;
+
+    if (buf == 0u || len == 0u) {
+        return (uint64_t)-14;
+    }
+    slot = lx_pipe_idx(task_current_fds(), (int)fd, &end);
+    if (slot >= 0) {
+        int n;
+        if (end != 0) {
+            return (uint64_t)-22;      /* 写端不能读 */
+        }
+        lx_irq_enable();
+        n = lx_pipe_read(slot, (uint8_t *)(uintptr_t)buf, (uint32_t)len);
+        lx_irq_disable();
+        return (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
+    }
+    {
+        int sid = lx_sock_id_from_fd(fd);
+        if (sid >= 0) {
+            int n;
+            lx_irq_enable();
+            n = socket_recv(sid, (uint8_t *)(uintptr_t)buf, (uint32_t)len, 1500u);
+            lx_irq_disable();
+            return (n < 0) ? (uint64_t)-11 : (uint64_t)(uint32_t)n;
+        }
+    }
+    {
+        int eid = lx_eventfd_idx(fd);
+        if (eid >= 0) {
+            return (uint64_t)(uint32_t)lx_eventfd_read(
+                eid, (uint8_t *)(uintptr_t)buf, (uint32_t)len);
+        }
+    }
+    {
+        int tid = lx_timerfd_idx(fd);
+        if (tid >= 0) {
+            uint64_t v;
+            lx_irq_enable();
+            v = (uint64_t)(uint32_t)lx_timerfd_read(
+                tid, (uint8_t *)(uintptr_t)buf, (uint32_t)len);
+            lx_irq_disable();
+            return v;
+        }
+    }
+    {
+        int64_t got;
+        zfile_t *tab = task_current_fds();
+        if (tab == (zfile_t *)0) {
+            return (uint64_t)-9;
+        }
+        got = file_read(tab, ZH_MAX_FDS, (int)fd, (uint8_t *)(uintptr_t)buf, len);
+        if (got < 0) {
+            return (uint64_t)-9;       /* EBADF：不是可读 fd */
+        }
+        return (uint64_t)(uint32_t)got;
+    }
+}
+
+/* readv(19)：Linux 语义是"要么读满第一个能读的段，要么 0 就停"，
+ * 中间任何一段失败时把已经读到的字节数返回，而不是报错。 */
+static uint64_t linux_readv(uint64_t fd, uint64_t vec, uint64_t cnt)
+{
+    uint64_t i;
+    uint64_t total = 0u;
+
+    if (cnt > 1024u) {
+        return (uint64_t)-22;
+    }
+    if (cnt == 0u) {
+        return 0u;
+    }
+    if (vec == 0u || !syscall_user_ptr_ok(vec, cnt * 16u)) {
+        return (uint64_t)-14;
+    }
+    for (i = 0u; i < cnt; ++i) {
+        uint64_t base = *(const uint64_t *)(uintptr_t)(vec + i * 16u);
+        uint64_t blen = *(const uint64_t *)(uintptr_t)(vec + i * 16u + 8u);
+        uint64_t got;
+        if (blen == 0u) {
+            continue;
+        }
+        if (base == 0u || !syscall_user_ptr_ok(base, blen)) {
+            return (total != 0u) ? total : (uint64_t)-14;
+        }
+        got = lx_read_one_seg(fd, base, blen);
+        if ((int64_t)got < 0) {
+            return (total != 0u) ? total : got;
+        }
+        total += got;
+        if (got == 0u || got < blen) {
+            break;                     /* 文件尾或短读：readv 到此为止 */
+        }
+    }
+    return total;
+}
+
+/* dup(32)：找最小的空闲 fd 复制一份表项。 */
+static uint64_t linux_dup(uint64_t oldfd)
+{
+    zfile_t *tab = task_current_fds();
+    int i;
+
+    if (tab == (zfile_t *)0 || oldfd >= (uint64_t)ZH_MAX_FDS) {
+        return (uint64_t)-22;
+    }
+    if (tab[oldfd].used == 0u) {
+        return (uint64_t)-9;
+    }
+    /* 0/1/2 是隐式控制台，不在 fd 表里；dup 必须从 3 起，否则会把 stdout 抢掉。 */
+    for (i = 3; i < ZH_MAX_FDS; ++i) {
+        if (tab[i].used == 0u) {
+            tab[i] = tab[oldfd];
+            tab[i].used = 1u;
+            return (uint64_t)(uint32_t)i;
+        }
+    }
+    return (uint64_t)-24;              /* EMFILE */
+}
+
+/* dup2(33)：指定目标 fd，目标已占用时先关掉再覆盖（Linux 语义）。 */
+static uint64_t linux_dup2(uint64_t oldfd, uint64_t newfd)
+{
+    zfile_t *tab = task_current_fds();
+
+    if (tab == (zfile_t *)0 || oldfd >= (uint64_t)ZH_MAX_FDS ||
+        newfd >= (uint64_t)ZH_MAX_FDS) {
+        return (uint64_t)-22;
+    }
+    if (tab[oldfd].used == 0u) {
+        return (uint64_t)-9;
+    }
+    if (oldfd == newfd) {
+        return newfd;                  /* 合法且不做事 */
+    }
+    tab[newfd] = tab[oldfd];
+    tab[newfd].used = 1u;
+    return newfd;
+}
+
+/* ioctl(16)：Chromium 只关心"这是不是一个 80x25 的终端"和几个查询。
+ * 真设备（DRM/evdev）留给 N7，这里一律 ENOTTY。 */
+static uint64_t linux_ioctl(uint64_t fd, uint64_t req, uint64_t arg)
+{
+    zfile_t *tab = task_current_fds();
+
+    if (tab == (zfile_t *)0 || fd >= (uint64_t)ZH_MAX_FDS || tab[fd].used == 0u) {
+        return (uint64_t)-9;
+    }
+    switch (req & 0xFFFFFFFFu) {
+    case 0x5413u:                      /* TIOCGWINSZ */
+        if (arg != 0u && syscall_user_ptr_ok(arg, 8u)) {
+            uint16_t *ws = (uint16_t *)(uintptr_t)arg;
+            ws[0] = 25u;                   /* rows */
+            ws[1] = 80u;                   /* cols */
+            ws[2] = 0u;                    /* xpixel */
+            ws[3] = 0u;                    /* ypixel */
+            return 0u;
+        }
+        return (uint64_t)-14;
+    case 0x541Bu:                      /* FIONREAD */
+        if (arg != 0u && syscall_user_ptr_ok(arg, 4u)) {
+            *(uint32_t *)(uintptr_t)arg = 0u;
+            return 0u;
+        }
+        return (uint64_t)-14;
+    case 0x540Fu:                      /* TIOCGPGRP */
+        if (arg != 0u && syscall_user_ptr_ok(arg, 4u)) {
+            *(uint32_t *)(uintptr_t)arg = 0u;
+            return 0u;
+        }
+        return (uint64_t)-14;
+    case 0x5401u:                      /* TCGETS */
+        if (arg != 0u && syscall_user_ptr_ok(arg, 36u)) {
+            uint8_t *p = (uint8_t *)(uintptr_t)arg;
+            uint32_t i;
+            for (i = 0u; i < 36u; ++i) {
+                p[i] = 0u;
+            }
+            return 0u;
+        }
+        return (uint64_t)-14;
+    case 0x5402u:                      /* TCSETS */
+    case 0x5410u:                      /* TIOCSPGRP */
+        return 0u;
+    default:
+        return (uint64_t)-25;          /* ENOTTY */
+    }
+}
+
+/* fcntl(72)：Chromium 靠 F_DUPFD_CLOEXEC 给子进程传管道，
+ * libevent 靠 F_GETFL / F_SETFL 判断阻塞位。 */
+static uint64_t linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
+{
+    zfile_t *tab = task_current_fds();
+
+    if (tab == (zfile_t *)0 || fd >= (uint64_t)ZH_MAX_FDS) {
+        return (uint64_t)-22;
+    }
+    if (tab[fd].used == 0u) {
+        return (uint64_t)-9;
+    }
+    switch (cmd & 0xFFFFFFFFu) {
+    case 0u:                           /* F_DUPFD */
+    case 1030u:                        /* F_DUPFD_CLOEXEC（本版没有 exec 时的 fd 清理） */
+        {
+            int i;
+            uint64_t start = arg;
+            if (start < 3u) {
+                start = 3u;            /* 同样跳过 0/1/2 的隐式控制台 */
+            }
+            if (start >= (uint64_t)ZH_MAX_FDS) {
+                return (uint64_t)-22;
+            }
+            for (i = (int)start; i < ZH_MAX_FDS; ++i) {
+                if (tab[i].used == 0u) {
+                    tab[i] = tab[fd];
+                    tab[i].used = 1u;
+                    return (uint64_t)(uint32_t)i;
+                }
+            }
+            return (uint64_t)-24;
+        }
+    case 1u:                           /* F_GETFD */
+        return 0u;                     /* 没有 close-on-exec 位 */
+    case 2u:                           /* F_SETFD */
+        return 0u;
+    case 3u:                           /* F_GETFL */
+        return 0u;                     /* O_RDONLY */
+    case 4u:                           /* F_SETFL */
+        return 0u;
+    case 5u:                           /* F_GETLK */
+        if (arg != 0u && syscall_user_ptr_ok(arg, 16u)) {
+            *(int32_t *)(uintptr_t)arg = 2;    /* F_UNLCK，结构前 4 字节 */
+            return 0u;
+        }
+        return (uint64_t)-14;
+    case 6u:                           /* F_SETLK */
+    case 7u:                           /* F_SETLKW */
+        return 0u;
+    case 1031u:                        /* F_SETPIPE_SZ */
+        return 4096u;
+    case 1032u:                        /* F_GETPIPE_SZ */
+        return 4096u;
+    default:
+        return (uint64_t)-22;
+    }
+}
+
+/* getcwd(79)：ramfs 是扁平命名空间，进程没有"当前目录"概念，
+ * 统一回 "/"，长度按 Linux 语义只算 strlen（不含尾 NUL）。 */
+static uint64_t linux_getcwd(uint64_t buf, uint64_t size)
+{
+    if (buf == 0u) {
+        return (uint64_t)-14;
+    }
+    if (size < 2u) {
+        return (uint64_t)-34;          /* ERANGE */
+    }
+    if (!syscall_user_ptr_ok(buf, 2u)) {
+        return (uint64_t)-14;
+    }
+    ((char *)(uintptr_t)buf)[0] = '/';
+    ((char *)(uintptr_t)buf)[1] = '\0';
+    return 1u;
+}
+
+/* statfs(137) / fstatfs(138)：返回一份"看起来像 ext2 的 16MB 盘"。
+ * Chromium 只用它算可用磁盘，不给真值也不影响启动。 */
+struct lx_statfs {
+    int64_t  f_type;
+    int64_t  f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t  f_fsid[2];
+    int64_t  f_namelen;
+    int64_t  f_frsize;
+    int64_t  f_flags;
+    int64_t  f_spare[4];
+};
+
+static uint64_t linux_statfs_emit(uint64_t out_ptr)
+{
+    struct lx_statfs st;
+
+    if (out_ptr == 0u || !syscall_user_ptr_ok(out_ptr, sizeof(st))) {
+        return (uint64_t)-14;
+    }
+    st.f_type    = 0xEF53;             /* EXT2_SUPER_MAGIC */
+    st.f_bsize   = 4096;
+    st.f_blocks  = 4096u;              /* 16MB */
+    st.f_bfree   = 2048u;
+    st.f_bavail  = 2048u;
+    st.f_files   = 1024u;
+    st.f_ffree   = 512u;
+    st.f_fsid[0] = 0x5A485F53;
+    st.f_fsid[1] = 0;
+    st.f_namelen = 255;
+    st.f_frsize  = 4096;
+    st.f_flags   = 0;
+    st.f_spare[0] = 0;
+    st.f_spare[1] = 0;
+    st.f_spare[2] = 0;
+    st.f_spare[3] = 0;
+    return syscall_copy_to_user(out_ptr, (const uint8_t *)&st, sizeof(st)) == 0
+               ? 0u : (uint64_t)-14;
+}
+
+static uint64_t linux_statfs(uint64_t path_ptr, uint64_t out_ptr)
+{
+    char path[128];
+
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-14;
+    }
+    if (path[0] != '/' || path[1] != '\0') {
+        if (ramfs_lookup(path) == (ramfs_node_t *)0) {
+            return (uint64_t)-2;
+        }
+    }
+    return linux_statfs_emit(out_ptr);
+}
+
+static uint64_t linux_fstatfs(uint64_t fd, uint64_t out_ptr)
+{
+    zfile_t *tab = task_current_fds();
+
+    if (tab == (zfile_t *)0 || fd >= (uint64_t)ZH_MAX_FDS || tab[fd].used == 0u) {
+        return (uint64_t)-9;
+    }
+    return linux_statfs_emit(out_ptr);
+}
+
+/* mincore(27)：只回答"这一页有没有映射"，vec 一位一页。 */
+static uint64_t linux_mincore(uint64_t addr, uint64_t len, uint64_t vec)
+{
+    vmm_space_t *sp = vmm_current_space_ptr();
+    uint64_t pages;
+    uint64_t i;
+
+    if (sp == (vmm_space_t *)0) {
+        return (uint64_t)-14;
+    }
+    if (addr == 0u || (addr & 0xFFFu) != 0u) {
+        return (uint64_t)-22;
+    }
+    pages = (len + 4095u) / 4096u;
+    if (pages == 0u) {
+        return 0u;
+    }
+    if (vec == 0u || !syscall_user_ptr_ok(vec, (pages + 7u) / 8u)) {
+        return (uint64_t)-14;
+    }
+    for (i = 0u; i < pages; ++i) {
+        uint8_t *p = (uint8_t *)(uintptr_t)vec;
+        if (vmm_probe(sp, addr + i * 4096u) != 0u) {
+            p[i >> 3] |= (uint8_t)(1u << (i & 7u));
+        } else {
+            p[i >> 3] &= (uint8_t)~(1u << (i & 7u));
+        }
+    }
+    return 0u;
+}
+
+/* capget / capset：Chromium 启动时查一次"我有没有 CAP_SYS_ADMIN"，
+ * 查不到就当普通用户跑；返回空能力集比报错安全。 */
+static uint64_t linux_capget(uint64_t hdr, uint64_t data)
+{
+    if (hdr == 0u || !syscall_user_ptr_ok(hdr, 8u)) {
+        return (uint64_t)-14;
+    }
+    if (*(const uint32_t *)(uintptr_t)hdr != 0x20080522u) {
+        return (uint64_t)-22;          /* _LINUX_CAPABILITY_VERSION_3 */
+    }
+    if (data == 0u) {
+        return 0u;
+    }
+    if (!syscall_user_ptr_ok(data, 24u)) {
+        return (uint64_t)-14;
+    }
+    {
+        uint8_t *p = (uint8_t *)(uintptr_t)data;
+        uint32_t i;
+        for (i = 0u; i < 24u; ++i) {
+            p[i] = 0u;                 /* 两个 12 字节的 data 结构全零 */
+        }
+    }
+    return 0u;
+}
+
+static uint64_t linux_getppid(void)
+{
+    task_t *t = task_current_slot();
+
+    if (t == (task_t *)0 || t->parent_pid == 0xFFFFFFFFu) {
+        return 0u;
+    }
+    return (uint64_t)t->parent_pid;
+}
+
+/* time(201) / gettimeofday(96)：都用 PIT 100Hz 的 uptime，跟 clock_gettime 同源。 */
+static uint64_t linux_time(uint64_t tloc)
+{
+    uint64_t sec = pit_get_ticks() / 100u;
+
+    if (tloc != 0u) {
+        if (!syscall_user_ptr_ok(tloc, 8u)) {
+            return (uint64_t)-14;
+        }
+        *(uint64_t *)(uintptr_t)tloc = sec;
+    }
+    return sec;
+}
+
+static uint64_t linux_gettimeofday(uint64_t tv, uint64_t tz)
+{
+    int64_t point[2];
+    uint64_t ticks = pit_get_ticks();
+
+    (void)tz;
+    point[0] = (int64_t)(ticks / 100u);
+    point[1] = (int64_t)((ticks % 100u) * 10000u);
+    if (tv != 0u && syscall_copy_to_user(tv, (const uint8_t *)point,
+                                         sizeof(point)) != 0) {
+        return (uint64_t)-14;
+    }
+    return 0u;
+}
+
 /* ppoll：poll + 一个临时屏蔽字。超时按毫秒算，跟 poll 完全同一条路。 */
 static uint64_t linux_ppoll(uint64_t fds, uint64_t nfds, uint64_t ts,
                             uint64_t mask, uint64_t setsize)
@@ -3432,6 +3905,94 @@ static void syscall64_linux_dispatch(struct regs *r)
         return;
     case LX_SYS_DUP3:
         r->rax = linux_dup3(r->rdi, r->rsi, r->rdx);
+        return;
+
+    /* ===== [N6] 第二批 Chromium 启动面 ===== */
+    case LX_SYS_READV:
+        r->rax = linux_readv(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_DUP:
+        r->rax = linux_dup(r->rdi);
+        return;
+    case LX_SYS_DUP2:
+        r->rax = linux_dup2(r->rdi, r->rsi);
+        return;
+    case LX_SYS_IOCTL:
+        r->rax = linux_ioctl(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_FCNTL:
+        r->rax = linux_fcntl(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_GETCWD:
+        r->rax = linux_getcwd(r->rdi, r->rsi);
+        return;
+    case LX_SYS_STATFS:
+        r->rax = linux_statfs(r->rdi, r->rsi);
+        return;
+    case LX_SYS_FSTATFS:
+        r->rax = linux_fstatfs(r->rdi, r->rsi);
+        return;
+    case LX_SYS_MINCORE:
+        r->rax = linux_mincore(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_MSYNC:
+        r->rax = 0u;                   /* 没有回写盘的文件页 */
+        return;
+    case LX_SYS_FLOCK:
+        r->rax = 0u;                   /* 本版不加锁 */
+        return;
+    case LX_SYS_MEMBARRIER:
+        r->rax = 0u;                   /* x86 的 cmpxchg 自带全部屏障 */
+        return;
+    case LX_SYS_MREMAP:
+        r->rax = (uint64_t)-38;        /* ENOSYS：glibc realloc 会退回 malloc+copy */
+        return;
+    case LX_SYS_CAPGET:
+        r->rax = linux_capget(r->rdi, r->rsi);
+        return;
+    case LX_SYS_CAPSET:
+        r->rax = 0u;                   /* 能力集本来就不存在，改它等于成功 */
+        return;
+    case LX_SYS_GETPPID:
+        r->rax = linux_getppid();
+        return;
+    case LX_SYS_GETRLIMIT:
+        r->rax = linux_prlimit64(0u, r->rdi, 0u, r->rsi);
+        return;
+    case LX_SYS_SETRLIMIT:
+        r->rax = linux_prlimit64(0u, r->rdi, r->rsi, 0u);
+        return;
+    case LX_SYS_SCHED_GETPARAM:
+        if (r->rsi != 0u && syscall_user_ptr_ok(r->rsi, 4u)) {
+            *(int32_t *)(uintptr_t)r->rsi = 0;
+            r->rax = 0u;
+        } else {
+            r->rax = (uint64_t)-14;
+        }
+        return;
+    case LX_SYS_SCHED_GETSCHEDULER:
+        r->rax = 0u;                   /* SCHED_OTHER */
+        return;
+    case LX_SYS_SCHED_SETSCHEDULER:
+        r->rax = 0u;                   /* 只有 SCHED_OTHER 一种策略，改它等于成功 */
+        return;
+    case LX_SYS_PERSONALITY:
+        r->rax = 0u;
+        return;
+    case LX_SYS_TRUNCATE:
+        r->rax = 0u;                   /* 假装成功，ramfs 不做尺寸收缩 */
+        return;
+    case LX_SYS_FTRUNCATE:
+        r->rax = 0u;
+        return;
+    case LX_SYS_FALLOCATE:
+        r->rax = 0u;
+        return;
+    case LX_SYS_TIME:
+        r->rax = linux_time(r->rdi);
+        return;
+    case LX_SYS_GETTIMEOFDAY:
+        r->rax = linux_gettimeofday(r->rdi, r->rsi);
         return;
     case LX_SYS_PIPE2:
         r->rax = linux_pipe2(r->rdi, r->rsi);

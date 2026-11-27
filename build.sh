@@ -194,7 +194,7 @@ compile_sources() {
 build_user_programs() {
   # [ADD] M7：用户程序清单。每加一个 user/*.c，这里加一个名字即可
   #              （hello = M6 的回归例子；forkdemo = M7 的 fork/wait 演示）。
-  local progs=(hello forkdemo execdemo fddemo wrdemo spawndemo argvdemo reexec zhsh3 ls cat cowdemo demanddemo spin sigdemo sigcatch jobdemo piedemo auxdemo dyndemo interp glibcdemo dynglibc pthreaddemo pthreadbig mmapbig execdyn nettest dnstest eventtest timerfdtest sigtest minitest ptest ldso libc)
+  local progs=(hello forkdemo execdemo fddemo wrdemo spawndemo argvdemo reexec zhsh3 ls cat cowdemo demanddemo spin sigdemo sigcatch jobdemo piedemo auxdemo dyndemo interp glibcdemo dynglibc pthreaddemo pthreadbig mmapbig execdyn nettest dnstest eventtest timerfdtest sigtest minitest ptest n6sys ldso libc)
   local prog
 
   mkdir -p "$BUILD_DIR/user"
@@ -241,7 +241,7 @@ build_user_programs() {
       run_cmd "$CC" -m64 -O2 -no-pie -pthread \
         -Wl,-Ttext-segment=0x40000000 -Wl,-z,noexecstack \
         -o "$BUILD_DIR/$prog.elf" "$ROOT/user/$prog.c"
-    elif [[ "$prog" == "execdyn" || "$prog" == "nettest" || "$prog" == "dnstest" || "$prog" == "eventtest" || "$prog" == "timerfdtest" || "$prog" == "sigtest" || "$prog" == "minitest" || "$prog" == "ptest" ]]; then
+    elif [[ "$prog" == "execdyn" || "$prog" == "nettest" || "$prog" == "dnstest" || "$prog" == "eventtest" || "$prog" == "timerfdtest" || "$prog" == "sigtest" || "$prog" == "minitest" || "$prog" == "ptest" || "$prog" == "n6sys" ]]; then
       # N5.3/N5.4：正常动态 glibc 程序（走 crt0 + __libc_start_main）。
       info "链接用户程序 $prog（dynamic glibc，0x40000000）..."
       run_cmd "$CC" -m64 -O2 -no-pie \

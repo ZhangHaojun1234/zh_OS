@@ -1082,3 +1082,83 @@ pthread 仍然崩，但 `mmap` 日志（现在覆盖匿名映射和 `mprotect`�
 栈请求是 `len=0x41000, flags=0x83, fd=-1`，之后没有任何针对这段栈的 `mprotect`
 （说明 glibc 算出的 guardsize 是 0），崩点在 `pthread_create+0xB36` 的
 `mem + size - 0x9c0` 计算之后。下一步拿这份日志对着本机的 libc 走一遍就行。
+
+---
+
+## N6 批次 2：Chromium 启动面的第二批 syscall（2026-11-28）
+
+N6 的第一刀不是把 216MB 的 `chrome-headless-shell` 塞进来，而是先把"glibc 之外那层
+C 库 / 事件库 / NSS 会调、但 zh_OS 还没有"的调用补齐。这一批共 26 个号，全部是语义层，
+不碰地址空间、也不碰文件系统布局，所以能单独验收。
+
+新增（`kernel/syscall64.c`）：
+
+| 调用 | 号 | zh_OS 的语义 |
+|---|---|---|
+| `readv` | 19 | 按 iovec 逐段读，短读/文件尾即停，已读字节数优先返回 |
+| `ioctl` | 16 | `TIOCGWINSZ` 回 25×80、`FIONREAD` 回 0、`TCGETS` 回零、其余 `ENOTTY` |
+| `fcntl` | 72 | `F_DUPFD`/`F_DUPFD_CLOEXEC`（从 3 起）、`F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`、`F_GETLK` 回 `F_UNLCK`、`F_GET/SETPIPE_SZ` 回 4096 |
+| `dup` / `dup2` | 32 / 33 | 复制 fd 表项；`dup` 从 3 起找空位，不抢 0/1/2 |
+| `getcwd` | 79 | 扁平 ramfs，统一回 `/`，返回值只算 `strlen` |
+| `statfs` / `fstatfs` | 137 / 138 | 一份 120 字节的 ext2 幻象：`f_type=0xEF53`、bsize 4096、16MB |
+| `mincore` | 27 | 按页用 `vmm_probe` 填位图，映射过就是 1 |
+| `capget` / `capset` | 125 / 126 | 版本号 `0x20080522`，能力集一律空 |
+| `getppid` | 110 | 读 TCB 的 `parent_pid`，内核造的任务回 0 |
+| `getrlimit` / `setrlimit` | 97 / 160 | 转 `prlimit64`，`RLIMIT_STACK=8MB` |
+| `sched_getparam` / `get/setscheduler` | 143 / 145 / 144 | 只有 `SCHED_OTHER`，param 回 0 |
+| `personality` | 135 | 回 0 |
+| `time` / `gettimeofday` | 201 / 96 | 同源 PIT 100Hz uptime |
+| `membarrier` | 324 | 回 0（x86 的 `cmpxchg` 自带全屏障） |
+| `msync` / `flock` | 26 / 73 | 回 0（没有回写盘的文件页、也不加锁） |
+| `ftruncate` / `truncate` / `fallocate` | 77 / 76 / 285 | 回 0，ramfs 不做尺寸收缩 |
+| `mremap` | 25 | **故意 `ENOSYS`**，让 glibc 的 `realloc` 走 malloc+copy 的退路 |
+
+验收程序 `user/n6sys.c`，全部走 `syscall(NR_xxx)` 直调（避免被 glibc 在内部换成别的调用），
+QEMU 与 VirtualBox 双环境同一份输出：
+
+```
+N6 n6sys: ok   getcwd                 "/" len=1
+N6 n6sys: ok   getppid                pid=0
+N6 n6sys: ok   time                   sec=127
+N6 n6sys: ok   gettimeofday           127.170000
+N6 n6sys: ok   getrlimit(stack)       cur=8388608
+N6 n6sys: ok   statfs                 type=0xef53 bsize=4096 blocks=4096
+N6 n6sys: ok   fstatfs                rc=0
+N6 n6sys: ok   ioctl(TIOCGWINSZ)      80x25
+N6 n6sys: ok   fcntl(F_DUPFD)         fd=10
+N6 n6sys: ok   dup                    fd=3
+N6 n6sys: ok   readv                  200 bytes, head=7f45 mid=0000
+N6 n6sys: ok   mincore(mapped)=1
+N6 n6sys: ok   mincore(unmapped)=0
+N6 n6sys: ok   capget                 empty set
+N6 n6sys: ok   mremap                 ENOSYS (realloc falls back)
+N6 PASS: readv/ioctl/fcntl/getcwd/statfs/mincore/cap/rlimit/time
+```
+
+`head=7f45` 是 libc 的 ELF magic（`\x7fELF`），说明 `readv` 真的把文件数据跨段拼对了。
+
+### N6 批次 2 的两个坑
+
+1. **`elf n6sys` 一开始跑成了 nettest**：`cmd_elf.c` 的历史分派是按**首字母**匹配的
+   （`argv[1][0]=='n'` 就是 nettest），新名字 `n6sys` 撞进了 nettest 分支。改成先匹配
+   `'n'+'6'` 再落到 `'n'`，并把 `run_n6sys()` 单独写一份（照 `run_minitest()` 的模板）。
+2. **4KB 栈装不下 glibc**：`task_create_elf_common()` 里"给 64KB 栈"是一张**程序名前缀白名单**，
+   `n6sys` 没登记，只分到一页。第一次跑直接 `vector=14 cr2=0x43fffecf`，崩在 ld.so 里
+   （`rip=0x4030a82a`，`VMM_USER_BASE+0x300000` 的 interpreter 段）。判定条件改成
+   "只要带 `PT_INTERP` 就给 64KB"，静态 `glibcdemo` 仍走原来的名字分支。
+
+### 这一批之后的缺口（N6 剩余部分，按阻塞程度排）
+
+1. **文件页按需映射**：现在 `mmap` 文件是逐页预拷贝，216MB 的 `chrome-headless-shell`
+   会一次性吃掉 216MB 物理内存 —— QEMU 256MB 必死，先要改成"缺页时从 ramfs/盘读一页"。
+2. **用户虚拟地址空间 1GB**：V8 的 pointer cage / sandbox 保留区是 GB 级，
+   `VMM_USER_ARENA_SPAN=1GB` 要扩到 48-bit 通用空间（4 级页表按需分配），
+   现有 `VMM_ENTRIES=262144` 的静态表撑不住。
+3. **可写文件系统**：Chromium 要写 profile、`/tmp`、`/dev/shm`；现在 ramfs 只在内存里，
+   且没有 `/dev/shm`、`/proc` 的真实内容。
+4. **fd 表 32 项**：Chromium 启动就要 100+，`ZH_MAX_FDS` 要扩。
+5. **多进程 / 沙箱**：`--no-sandbox` 起步，但 zygote/fork+exec 的 fd 继承语义要再验。
+6. **`/dev/urandom`、`/dev/null`、`/dev/zero`**：现在只有 getrandom 系统调用，
+   没有设备节点；libevent/NSS 会尝试打开。
+
+一句话：**这一批把"syscall 语义"这条线清干净了，剩下的是地址空间和文件系统两条大改。**
