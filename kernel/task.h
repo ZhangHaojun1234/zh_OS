@@ -124,10 +124,16 @@ typedef struct {
      * CLONE_SIGHAND 的线程共享同一张 handler 表。 */
     uint64_t sig_handler_storage[ZH_SIG_MAX];
     uint64_t *sig_handler;      /* 用户 handler 地址；0 = 默认动作 */
+    uint64_t sig_flags[ZH_SIG_MAX];    /* [N5.4d] rt_sigaction 的 sa_flags */
+    uint64_t sig_restorer[ZH_SIG_MAX]; /* [N5.4d] SA_RESTORER 的返回蹦床地址 */
+    uint32_t sig_linux_frame;   /* [N5.4d] 1 = 这套 handler 由 glibc 装，用 Linux rt_sigframe */
     uint64_t sig_frame[TASK_FRAME_QWORDS]; /* 进 handler 之前那一整帧（22 个 qword） */
     uint32_t sig_in_handler;    /* 1 = 正在 handler 里（防嵌套覆盖 sig_frame） */
     uint32_t sig_handling;      /* 正在处理的信号号（sigreturn 时用它解屏蔽） */
     uint64_t tramp_pa;          /* 信号蹦床页物理地址（VA 在栈页下面一页） */
+    uint64_t sigalt_sp;         /* [N5.4d] sigaltstack 的 ss_sp；0 = 没设备用栈 */
+    uint64_t sigalt_size;       /* [N5.4d] ss_size */
+    uint32_t sigalt_flags;      /* [N5.4d] ss_flags（SS_ONSTACK/SS_DISABLE） */
 } task_t;
 
 /* 内核侧接口                                                         */

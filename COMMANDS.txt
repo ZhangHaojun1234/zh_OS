@@ -493,6 +493,21 @@ shell/commands.c 的 shell_command_table 对齐（当前 78 条）。它不参�
                          再把 UDP socket 挂进去等 DNS 回包；期望
                          "N5.4c PASS: epoll + eventfd for Chromium message loop"
                          测试前宿主需起 DNS 服务（同 dnstest；UDP 那一项没有服务会自动 SKIP）
+      用法15：elf timerfdtest N5.4d：装载动态 glibc 的 build/timerfdtest.elf，ring3 用
+                         timerfd_create/settime/gettime + epoll——单次 100ms 到点可读、
+                         read 出 expirations=1；周期 100ms 睡 350ms 后 read >=3；解除布防后
+                         epoll 干净超时 0；期望 "N5.4d PASS: timerfd for Chromium base::Timer"
+      用法16：elf sigtest N5.4d：装载动态 glibc 的 build/sigtest.elf，ring3 用
+                         sigaction(SIGUSR1)/kill/sigprocmask/sigaltstack/SA_SIGINFO——
+                         handler 进入并 ret 回 __restore_rt、rt_sigreturn 恢复现场；
+                         屏蔽期间不投递、解除后补送；备用栈上跑三参 handler；期望
+                         "N5.4d PASS: glibc signal delivery and rt_sigreturn round trip"
+      用法18：elf ptest N5.5b：pthread 栈尺寸诊断（attr 默认栈 / pagesize / rlimit /
+                         8MB mmap 两端）—— 云构建上 pthread 崩时的取证工具
+      用法17：elf minitest N5.5：装载动态 glibc 的 build/minitest.elf，ring3 用
+                         getrandom/prctl/sched_getaffinity/sysinfo/clock_getres/nanosleep/
+                         faccessat/dup3/ppoll/pipe2 + epoll 等 pipe 可读；期望
+                         "N5.5 PASS: startup syscalls + pipe2 + epoll pipe wakeup"
 
     elf parse 打出来的东西：
       blob size : 4744 bytes, embedded in the kernel image (no file system yet)

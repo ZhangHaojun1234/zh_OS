@@ -457,10 +457,16 @@ int task_create_va(const char *name)
     t->sig_mask = 0u;      /* [ADD] M17 */
     t->foreground = 0u;    /* [ADD] M17 */
     t->sig_in_handler = 0u;                /* [ADD] M18 */
+    t->sig_linux_frame = 0u;               /* [N5.4d] */
     t->sig_handling = 0u;                  /* [ADD] M18 */
     t->tramp_pa = 0u;                      /* [ADD] M18：蹦床页延迟到第一次送达时才建 */
+    t->sigalt_sp = 0u;                     /* [N5.4d] 没设备用栈 */
+    t->sigalt_size = 0u;
+    t->sigalt_flags = 0u;
     for (i = 0u; i < ZH_SIG_MAX; ++i) {     /* [ADD] M18：新进程没有任何 handler */
         t->sig_handler[i] = 0u;
+        t->sig_flags[i] = 0u;
+        t->sig_restorer[i] = 0u;
     }
     t->frame = make_boot_frame(t, t->entry, t->user_sp);
 
@@ -607,6 +613,9 @@ static int task_create_elf_common(const char *name, const uint8_t *blob, uint64_
              (name[0] == 'n' && name[1] == 'e') ||   /* [N5.4a] nettest */
              (name[0] == 'd' && name[1] == 'n') ||   /* [N5.4b] dnstest */
              (name[0] == 'e' && name[1] == 'v') ||   /* [N5.4c] eventtest */
+             (name[0] == 't' && name[1] == 'i') ||   /* [N5.4d] timerfdtest */
+             (name[0] == 's' && name[1] == 'i') ||   /* [N5.4d] sigtest */
+             (name[0] == 'm' && name[1] == 'i') ||   /* [N5.5] minitest */
              (name[0] == 'm' && name[1] == 'm'))) {   /* [N5.2d] mmapbig */
             uint64_t k;
             for (k = 1u; k <= 15u; ++k) {
@@ -684,10 +693,16 @@ static int task_create_elf_common(const char *name, const uint8_t *blob, uint64_
     t->sig_mask = 0u;      /* [ADD] M17 */
     t->foreground = 0u;    /* [ADD] M17 */
     t->sig_in_handler = 0u;                /* [ADD] M18 */
+    t->sig_linux_frame = 0u;               /* [N5.4d] */
     t->sig_handling = 0u;                  /* [ADD] M18 */
     t->tramp_pa = 0u;                      /* [ADD] M18：蹦床页延迟到第一次送达时才建 */
+    t->sigalt_sp = 0u;                     /* [N5.4d] 没设备用栈 */
+    t->sigalt_size = 0u;
+    t->sigalt_flags = 0u;
     for (i = 0u; i < ZH_SIG_MAX; ++i) {     /* [ADD] M18：新进程没有任何 handler */
         t->sig_handler[i] = 0u;
+        t->sig_flags[i] = 0u;
+        t->sig_restorer[i] = 0u;
     }
     t->frame = make_boot_frame(t, t->entry, t->user_sp);
 
@@ -876,6 +891,8 @@ int task_fork_current(struct regs *r)
      * sig_frame / in_handler 清零，子进程此刻不在 handler 里。 */
     for (i = 0u; i < ZH_SIG_MAX; ++i) {
         child->sig_handler[i] = parent->sig_handler[i];
+        child->sig_flags[i] = parent->sig_flags[i];
+        child->sig_restorer[i] = parent->sig_restorer[i];
     }
     i = (uint32_t)child->pid;             /* 上面那个循环用掉了 i，这里必须还原成子进程 pid */
     child->sig_pending = 0u;
@@ -886,6 +903,10 @@ int task_fork_current(struct regs *r)
     child->sig_handling = 0u;
     child->tramp_pa = vmm_probe(&child->space,
                                 VMM_USER_BASE + VMM_USER_SPAN - 2u * VMM_PAGE_SIZE);
+    child->sigalt_sp = parent->sigalt_sp;       /* [N5.4d] fork 继承备用栈设置 */
+    child->sigalt_size = parent->sigalt_size;
+    child->sigalt_flags = 0u;
+    child->sig_linux_frame = parent->sig_linux_frame;
 
     ++g_created;
     ++g_fork_count;
@@ -1003,6 +1024,13 @@ int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
      * 不复制表；这样 open/close 和 signal() 对所有线程立刻可见。 */
     child->fds = parent->fds;
     child->sig_handler = parent->sig_handler;
+    {
+        uint32_t k;                       /* [N5.4d] 线程共享 handler，但 flags/restorer 是值表 */
+        for (k = 0u; k < ZH_SIG_MAX; ++k) {
+            child->sig_flags[k] = parent->sig_flags[k];
+            child->sig_restorer[k] = parent->sig_restorer[k];
+        }
+    }
 
     /* CLONE_CHILD_SETTID：把线程 id 写进用户给的 ctid，pthread_join 靠它判断线程
      * 有没有退出；退出时 CLONE_CHILD_CLEARTID 再清零并 futex_wake。 */
@@ -1019,6 +1047,10 @@ int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
     child->sig_in_handler = 0u;
     child->sig_handling = 0u;
     child->tramp_pa = parent->tramp_pa;
+    child->sigalt_sp = parent->sigalt_sp;
+    child->sigalt_size = parent->sigalt_size;
+    child->sigalt_flags = 0u;
+    child->sig_linux_frame = parent->sig_linux_frame;
 
     ++g_created;
     ++g_thread_count;
@@ -1958,13 +1990,21 @@ void task_fault(struct regs *r)
     show_hex64(r->rsp);
     sh_print(SH_ERR, " rbp=");
     show_hex64(r->rbp);
-    if (r->rbp >= VMM_USER_BASE && r->rbp + 16u < VMM_USER_BASE + VMM_USER_TOTAL_SPAN) {
+    /*
+     * [N5.5 修] 这两处曾经只按"地址落在用户区"就解引用，用户区里并没有全映射，
+     * 8MB 线程栈的崩溃点就能把 rbp 指到没映射的页上，于是内核自己 #PF、整机 panic。
+     * 打印诊断信息不值得把机器打死：先查页表，映射了才读。
+     */
+    if (r->rbp >= VMM_USER_BASE && r->rbp + 16u < VMM_USER_BASE + VMM_USER_SPAN &&
+        vmm_probe(&cur->space, r->rbp) != 0u &&
+        vmm_probe(&cur->space, r->rbp + 8u) != 0u) {
         sh_print(SH_ERR, " [rbp]=");
         show_hex64(*(uint64_t *)(uintptr_t)r->rbp);
         sh_print(SH_ERR, " [rbp+8]=");
         show_hex64(*(uint64_t *)(uintptr_t)(r->rbp + 8u));
     }
-    if (r->rsp >= VMM_USER_BASE && r->rsp < VMM_USER_BASE + VMM_USER_TOTAL_SPAN) {
+    if (r->rsp >= VMM_USER_BASE && r->rsp < VMM_USER_BASE + VMM_USER_SPAN &&
+        vmm_probe(&cur->space, r->rsp) != 0u) {
         sh_print(SH_ERR, " ret=");
         show_hex64(*(uint64_t *)(uintptr_t)r->rsp);
     }
@@ -2638,7 +2678,7 @@ int task_sigreturn(struct regs *r)
     for (i = 0u; i < TASK_FRAME_QWORDS; ++i) {
         ((uint64_t *)(void *)r)[i] = cur->sig_frame[i];
     }
-    cur->sig_mask &= ~(1u << cur->sig_handling);   /* 解掉 handler 期间的屏蔽 */
+    cur->sig_mask &= ~(1u << (cur->sig_handling - 1u));   /* 解掉 handler 期间的屏蔽 */
     cur->sig_handling = 0u;
     cur->sig_in_handler = 0u;
     ++g_sigreturn_count;

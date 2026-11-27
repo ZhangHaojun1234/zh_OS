@@ -87,7 +87,7 @@ A2 不是“远程浏览器”，也不是“虚拟机里跑 Linux”；Chromium
 | N2 | 任务与线程 | 64+ 任务/线程；`clone`、`futex`、每线程 TLS、`arch_prctl`；pthread 创建/join 测试通过 | 核心已完成：N2.1-N2.4；真实 glibc pthread 留到 N4 验证 |
 | N3 | 内存与文件 | `mmap` 匿名/文件映射、`munmap`、`mprotect`、`brk`；`openat`、`read`、`write`、`statx`、`getdents64`、`memfd_create`、`/proc/self/maps` | 已完成：N3.1 内存 + N3.2 文件核心；细节限制见 N3 记录 |
 | N4 | 动态用户态 | `ET_DYN`、`ld.so` 类加载、GOT/PLT 重定位、TLS、构造函数；静态 musl 程序和动态 glibc 程序都能跑 | N4.1 已完成：ET_DYN static PIE + `R_X86_64_RELATIVE`；N4.2a 已完成：Linux 初始栈；N4.2b1 已完成：`PT_INTERP` 装载/交棒（测试 interp）；N4.2b2a 已完成：真实静态 glibc 程序跑进 `main()` 并返回 0；N4.2b2b1 已完成：用户窗口扩到 4MB + 4MB 堆；N4.2b2b2 已完成：真 `ld.so` 装载真 `libc.so.6`，动态 glibc 程序 `main()` 返回并干净退出 |
-| N5 | 运行时与网络 | 动态 glibc 多线程/信号/`execve` 闭环；BSD socket、TCP/UDP、IPv6、`epoll`、DNS、TLS 1.3；能取 `https://example.com` | N5.1 已完成：动态 glibc `pthread_create/join`；N5.2a 已完成：64MB+64MB 固定窗口 + 默认 8MB 线程栈；N5.2b 已完成：PTE 页表惰性分配；N5.2c 已完成：1GB arena（低 64MB + 960MB 堆）+ 2bit/页位图；N5.2d 已完成：16TB 起 2TB 高区 + VMA 链表 + 1GB/2GB PROT_NONE 保留；**N5.3 已完成：Linux `execve` 把动态 glibc 程序经 `ld.so` 送进 `main()`，`fork`+`wait4` 收尸闭环**；**N5.4a 已完成：ring3 BSD socket + 真实客户端 TCP 收发**；**N5.4b 已完成：UDP + DNS，glibc `getaddrinfo` 能解析域名**；**N5.4c 已完成：epoll + eventfd，Chromium 的 message loop 有底座了**（TLS 改由 Chromium 自带的 BoringSSL 负责，不再自研；自研 TLS 降级为可选） |
+| N5 | 运行时与网络 | 动态 glibc 多线程/信号/`execve` 闭环；BSD socket、TCP/UDP、IPv6、`epoll`、DNS、TLS 1.3；能取 `https://example.com` | N5.1 已完成：动态 glibc `pthread_create/join`；N5.2a 已完成：64MB+64MB 固定窗口 + 默认 8MB 线程栈；N5.2b 已完成：PTE 页表惰性分配；N5.2c 已完成：1GB arena（低 64MB + 960MB 堆）+ 2bit/页位图；N5.2d 已完成：16TB 起 2TB 高区 + VMA 链表 + 1GB/2GB PROT_NONE 保留；**N5.3 已完成：Linux `execve` 把动态 glibc 程序经 `ld.so` 送进 `main()`，`fork`+`wait4` 收尸闭环**；**N5.4a 已完成：ring3 BSD socket + 真实客户端 TCP 收发**；**N5.4b 已完成：UDP + DNS，glibc `getaddrinfo` 能解析域名**；**N5.4c 已完成：epoll + eventfd，Chromium 的 message loop 有底座了**；**N5.4d 已完成：timerfd + 真信号投递（rt_sigframe/rt_sigreturn），定时器与崩溃处理有底座了**；**N5.5 已完成：getrandom/prctl/affinity/sysinfo/getres/sleep/faccessat/dup3/ppoll + pipe2，Chromium 启动前置面齐了**（TLS 改由 Chromium 自带的 BoringSSL 负责，不再自研；自研 TLS 降级为可选） |
 | N6 | headless Chromium | 上游 `chrome-headless-shell` 在 zh_OS 内启动，`--dump-dom https://example.com` 输出正确 DOM，`--screenshot` 生成 PNG | 未开始 |
 | N7 | 有界面 Chromium | Chromium Ozone/Wayland 连接 zh_OS compositor；地址栏、标签页、滚动、键鼠、中文显示可用 | 未开始 |
 | N8 | 日常可用 | 多进程/沙箱、下载、Cookie、书签、历史、设置、崩溃恢复；10 个固定 URL 全部通过 | 未开始 |
@@ -850,6 +850,139 @@ N5.4c 当前限制：
 
 ISO 备份：`build/zh_OS-1.0-n5.4c-epoll.iso`，MD5 `E87E4C4A4E15D05133049A1F6EBB9B63`，22,077,440 字节。
 
+### N5.4d 验收记录：timerfd + 真信号投递，Chromium 的定时器与崩溃处理（2026-11-27）
+
+Chromium 有两件事绕不开信号：定时器（`base::Timer` 用 `timerfd` 挂进 epoll）和
+崩溃处理（`SIGSEGV`/`SIGILL`/`SIGSYS` handler 必须真的能进、能返回）。
+只“假接受”`rt_sigaction` 是不够的——glibc 在 x86_64 上装 handler 一定带
+`SA_RESTORER`，handler 一 `ret` 就落到 `__restore_rt` 的 `mov $15,%rax; syscall`，
+内核必须按 Linux 的 `rt_sigframe` 布局把 `ucontext` 摆好，再由 `rt_sigreturn`
+把 22 个寄存器还回去。
+
+实现：
+
+- `timerfd_create(283)` / `timerfd_settime(286)` / `timerfd_gettime(287)`：
+  fd 基址 `0x5d000000`，支持 `CLOCK_MONOTONIC`/`CLOCK_REALTIME`，单次与周期两种布防，
+  到期累加 `expirations`，`read` 取走计数；`lx_fd_revents()` 里接入，epoll 能唤醒；
+- `rt_sigaction(13)`：按内核布局读 `handler/flags/restorer/mask`（32 字节），
+  存进 TCB 的 `sig_handler[] / sig_flags[] / sig_restorer[]`，有 `SA_RESTORER` 就标记
+  `sig_linux_frame = 1`；
+- `rt_sigprocmask(14)`：`sig_mask` 按 glibc 位图（信号 n 在 bit n-1）保存与恢复；
+- `kill(62)` / `tgkill(234)`：置 pending 位，`pending` 仍用内核位图（bit = 信号号）；
+- `sigaltstack(131)`：`SA_ONSTACK` 时把 sigframe 摆到备用栈；
+- `rt_sigreturn(15)`：从 `rsp-8` 找回帧起点，按 `ucontext` 的 `sigcontext` 恢复全部寄存器；
+  必须同步 `syscall_user_rsp`，否则 `syscall64_entry` 回程会把 `rsp` 强写回入口值；
+- `syscall64_entry.asm` 在 dispatch 返回后、`iretq` 前调用 `task_check_signals(r)`：
+  glibc 的 `kill`/`tgkill` 走 `syscall` 指令，不经过 int 0x80 和 IRQ，漏了这里永远送不到。
+
+验收程序 `user/sigtest.c`（动态 glibc）：`sigaction(SIGUSR1)` → `kill(getpid(), SIGUSR1)`
+→ handler 计数 → 回 main；`sigprocmask(SIG_BLOCK)` 后 kill 不投递、`SETMASK` 解除后补送；
+`SA_SIGINFO | SA_ONSTACK` 三参 handler + 备用栈。
+
+```
+N5.4d sigtest: rt_sigaction + rt_sigreturn
+N5.4d sigtest: kill(0, SIGUSR1) -> 0 errno=0 count=1
+N5.4d sigtest: handler ran once, back in main
+N5.4d sigtest: blocked -> raise -> unblock -> delivered (count=2)
+N5.4d sigtest: SA_SIGINFO + SA_ONSTACK handler ok
+N5.4d sigtest: PASS sigaction + sigprocmask + sigaltstack + sigreturn
+N5.4d PASS: glibc signal delivery and rt_sigreturn round trip
+```
+
+timerfd 验收 `user/timerfdtest.c`：
+
+```
+N5.4d timerfdtest: timerfd = 1560281088
+N5.4d timerfdtest: one-shot 100ms -> readable, expirations=1
+N5.4d timerfdtest: periodic 100ms -> expirations=3 after 350ms
+N5.4d timerfdtest: disarm -> epoll timeout 0
+N5.4d PASS: timerfd for Chromium base::Timer
+```
+
+| 环境 | 结果 | 截图 |
+|---|---|---|
+| QEMU（云主机，TCG，headless） | timerfd 全 PASS，sigtest 全 PASS | `build/m25_verify/vm_n5_4d.png`、`vm_n5_4d_sigtest.png` |
+| VirtualBox | 待本机补跑（云主机无嵌套虚拟化） | — |
+
+N5.4d 踩过的五个坑：
+
+1. **glibc 的 sigset 位图是 bit n-1**：`sigaddset(SIGUSR1=10)` 置的是 `1<<9`（512），
+   内核若按 `1<<sig` 存 mask，屏蔽永远不生效，`pending` 会在每个 syscall 上重复检查。
+2. **`pending` 与 `sig_mask` 可以用两套位图**：前者内核内部（bit = 信号号），
+   后者要和 glibc 对齐（bit = 信号号-1）。混用表现为“信号投递了但屏蔽没生效”。
+3. **sigframe 的栈对齐是 `(sp & ~0xF) - 440`**，不是 `(sp - 440) & ~0xF`。
+   440 % 16 == 8，前者给出 `rsp % 16 == 8`（SysV ABI），后者给 0，handler 里 `movaps` 立刻 #GP。
+4. **`syscall64_entry` 会用 `syscall_user_rsp` 强写 iret 帧的 rsp**（execve 换栈的补丁）。
+   `rt_sigreturn` 恢复的 rsp 必须同步回这个全局，否则 iretq 落回 sigframe，
+   main 的 canary 被踩，报 `*** stack smashing detected ***`。
+5. **信号检查点必须加在 syscall 返回路径**：glibc 的 `raise()` → `tgkill` 全是 `syscall` 指令，
+   只挂 int 0x80 / IRQ 的检查点永远等不到 handler。
+
+N5.4d 当前限制：
+
+- `sigaction` 的 `sa_mask` 字段只存不生效，handler 期间只屏蔽被送的信号本身；
+- `SIGSEGV`/`SIGILL` 等同步异常走 `task_check_signals` 前已被 `fault_vector` 判死，
+  真正的崩溃捕获（`SA_SIGINFO` 带 `si_addr`）要在 N6 崩溃调试时再补；
+- `timerfd` 只有 100Hz 精度（10ms），`TFD_NONBLOCK` 忽略；
+- sigframe 不保存 `xmm`/`fpstate`，handler 里做浮点要自己存。
+
+ISO 备份：云主机临时构建 `zh_OS-1.0.iso`，10,344,448 字节（仅验证用，不发布）。
+
+### N5.5 验收记录：Chromium 启动前置的小 syscall 面 + pipe2（2026-11-27 深夜）
+
+Chromium 真正起来之前，glibc/V8/Chromium 会先用一批"小调用"决定行为：
+`getrandom` 拿熵、`sysinfo` 判断内存、`sched_getaffinity` 算线程池、`prctl` 设线程名、
+`faccessat` 检查资源文件、`dup3/pipe2` 搭 zygote 的 IPC 管道。任何一个返回假值，
+不是崩就是永远阻塞。
+
+实现：
+
+- `getrandom(318)`：RDTSC 时序熵 + xorshift64*，逐字节填满用户缓冲；
+- `prctl(157)`：`PR_GET_NAME` 返回 `zh_os`，其余接受；
+- `sched_getaffinity(204)` / `sched_setaffinity(203)`：报 1 个 CPU；
+- `sysinfo(99)`：填 `totalram`（不低于 256MB）、`freeram`、`uptime`、`procs`、`mem_unit=1`；
+- `clock_getres(229)`：10ms；`nanosleep(35)` / `clock_nanosleep(230)` 按 tick 真睡；
+- `faccessat(269)` / `faccessat2(439)`：ramfs 里查得到就 0，否则 -ENOENT；
+- `dup3(292)`：复制 fd 表项（pipe 端也能复制，Chromium 的 dup2 重定向靠它）；
+- `ppoll(271)`：timespec 转毫秒后复用 `poll`；
+- `pipe2(293)`：4 个管道槽、各 4KB 环形缓冲、读写端引用计数、写满/读空时 `sti; hlt` 等；
+  fd 从 3 起分配（0/1/2 是控制台隐式 fd），`lx_fd_revents()` 给出正确 `POLLIN/POLLOUT`。
+
+验收程序 `user/minitest.c`（动态 glibc）：
+
+```
+N5.5 minitest: getrandom 16 bytes, 16 non-zero
+N5.5 minitest: prctl name back as "zh_os"
+N5.5 minitest: affinity cpus=1
+N5.5 minitest: sysinfo totalram=256 MB uptime=51 s
+N5.5 minitest: clock_getres 0.010000000 s
+N5.5 minitest: nanosleep 50ms ok
+N5.5 minitest: faccessat existing=0 ghost=-1
+N5.5 minitest: dup3 -> fd 20, same bytes
+N5.5 minitest: ppoll 50ms timeout -> 0
+N5.5 minitest: pipe2 -> rfd=3 wfd=4, 10 bytes roundtrip
+N5.5 minitest: epoll sees pipe readable
+N5.5 PASS: startup syscalls + pipe2 + epoll pipe wakeup
+```
+
+N5.5 三个坑：
+
+1. **不能用 `RDRAND`**：默认 `qemu64` CPU 没开这个特性，一条 `rdrand` 就让内核
+   `KERNEL PANIC: Invalid Opcode`（vector 6）。改用 `RDTSC` + xorshift64*。
+2. **glibc 2.35 的 `faccessat` 先试 `faccessat2(439)`**，只实现 269 会先吃一个
+   `unknown syscall: 439` 再回退；两条都接才干净。
+3. **`pipe2` 不能抢 0/1/2**：zh_OS 的控制台 fd 是隐式的，不在 fd 表里；
+   pipe 占了 1/2 之后 `write(1)` 会突然写进管道。从 3 起分配，重定向交给 `dup3`。
+
+N5.5 当前限制：
+
+- 管道固定 4 个、每个 4KB，没有 `O_NONBLOCK`、没有 `splice`/`tee`；
+- `sysinfo` 的 `totalram` 是按物理帧估的，`freeram` 只是"一半"的近似值；
+- `ppoll` 的 `sigmask` 参数被忽略（信号屏蔽仍按任务表）；
+- `clock_nanosleep` 只支持相对时间。
+
+ISO：云主机 `zh_OS-1.0.iso`，10,385,408 字节（验证用）。
+
 ---
 
 | 项目 | 估算 |
@@ -899,3 +1032,40 @@ ISO 备份：`build/zh_OS-1.0-n5.4c-epoll.iso`，MD5 `E87E4C4A4E15D05133049A1F6E
 
 **原生 Chromium 路线从“Linux x86_64 系统调用门 + 任务/线程 + 动态 ELF + mmap”开始，不从 Chromium 源码开始。**
 第一个可交付物是 N1.1 的 `syscall` 指令自检；第一个能看到 Chromium 的节点是 N6 的 headless `--dump-dom`。
+
+## N5.5b 云构建环境上的 pthread 问题（2026-11-28 凌晨）
+
+目标：查"N5.5 之后 `elf pthread` 崩溃"是不是回归。
+
+结论：**不是回归**。拿 N5.4c 的源码树，只打 stat/AT_EMPTY_PATH 那个补丁，重编出基线 ISO，
+`elf pthread` 在同样的地方 #PF：
+
+```
+[task] killed: pid=0 name=pthreaddemo vector=14 rip=0x44095696
+               rsp=0x43fffaf0 rbp=0x4428c640 cr2=0x4428c640
+```
+
+`rip` 是 libc 里 `pthread_create` 的偏移 `0x95696`，`cr2` 落在 `mmap` 给线程栈划的区间之外一页。
+`elf mmapbig` / `elf so` / `elf minitest` / `elf eventtest` / `elf timerfdtest` / `elf sigtest` 全部 PASS，
+所以不是 mmap 机制整体坏了。
+
+取证工具 `elf ptest`（N5.5b 新增）打印：
+
+```
+attr_init rc=0
+attr_getstacksize rc=0 size=2097152 pagesize=4096     <- glibc 默认栈 2MB
+getrlimit failed                                      <- rlimit 这条 syscall 还没接
+after set 8M: size=8388608
+mmap 8M returned 0x4424c000
+touch both ends ok                                    <- 8MB mmap + 两端触碰都正常
+```
+
+所以 mmap 本身能给 8MB、能按需长页；崩的是 glibc 自己对"栈顶在哪"的账。
+最可能是 `getrlimit` / `prlimit64` 缺失让 glibc 走了别的默认值路径（待本机复验）。
+
+顺带修掉一个更严重的问题：`task_fault()` 打印 `[rbp]` / `ret` 时只按"地址在用户区"就解引用，
+用户区并不是全映射的，于是**内核自己 #PF → KERNEL PANIC，整机 halt**。pthread 崩溃就这样把
+机器打死过一次。现在解引用前先 `vmm_probe()` 查页表，崩的只是那一个任务。
+
+下一步（本机）：`elf pthread` 复验；若本机正常，则把 `getrlimit(RLIMIT_STACK)` / `prlimit64`
+补上，让云构建也一致。

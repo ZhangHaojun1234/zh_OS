@@ -17,6 +17,7 @@ syscall64_kstack:      resq 1
 
 section .text
 extern syscall64_dispatch
+extern task_check_signals
 global syscall64_entry:function
 
 ; 进入条件：CPL=3 执行 syscall。
@@ -64,6 +65,13 @@ syscall64_entry:
     ; execve 会改写 syscall_user_rsp；强制把新栈顶写回 iret 帧。
     mov rax, [rel syscall_user_rsp]
     mov [rbx + 160], rax
+
+    ; [N5.4d] syscall 返回点也要查信号：glibc 的 raise() 走 tgkill，
+    ; 不在 int 0x80 / IRQ 路径上，漏了这里 handler 永远进不去。
+    mov rdi, rbx
+    and rsp, 0xFFFFFFFFFFFFFFF0
+    call task_check_signals
+    mov rsp, rbx
 
     pop r15
     pop r14

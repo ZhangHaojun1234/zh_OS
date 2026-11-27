@@ -152,7 +152,115 @@ static void deliver_to_handler(task_t *cur, struct regs *r, uint32_t sig)
 
     cur->sig_in_handler = 1u;
     cur->sig_handling = sig;
-    cur->sig_mask |= (1u << sig);    /* handler 期间先屏蔽自己（Linux 的 sa_mask） */
+    cur->sig_mask |= (1u << (sig - 1u));   /* handler 期间屏蔽自己（glibc 位图：信号 n 在 bit n-1） */
+}
+
+/*
+ * [N5.4d] Linux 风格送达：glibc 在 x86_64 上装 handler 时会给 SA_RESTORER，
+ * 并把 restorer 填成 __restore_rt（mov $15,%rax; syscall）。所以帧必须按 Linux
+ * 的 rt_sigframe 摆：
+ *   [rsp]      pretcode (restorer)
+ *   [rsp+8]    ucontext { uc_flags, uc_link, uc_stack, uc_mcontext, uc_sigmask }
+ *   [rsp+312]  siginfo (128 字节)
+ * 少了 ucontext，glibc 的 handler 一进门读 uc_mcontext 就崩。
+ */
+#define LX_FRAME_BYTES   440u
+#define LX_UC_OFF        8u
+#define LX_MC_OFF        48u      /* 8 + 40 */
+#define LX_MASK_OFF      304u     /* 8 + 40 + 256 */
+#define LX_INFO_OFF      312u     /* 8 + 304 */
+
+static void put64(uint8_t *p, uint64_t v)
+{
+    *(uint64_t *)(void *)p = v;
+}
+
+static void deliver_linux_frame(task_t *cur, struct regs *r, uint32_t sig)
+{
+    const uint64_t flags = cur->sig_flags[sig];
+    const uint64_t restorer = cur->sig_restorer[sig];
+    uint64_t sp = r->rsp;
+    uint64_t frame;
+    uint8_t *f;
+    uint8_t *mc;
+
+    if (restorer == 0u) {
+        return;
+    }
+    if ((flags & 0x08000000u) != 0u && cur->sigalt_sp != 0u &&
+        cur->sig_in_handler == 0u) {
+        sp = cur->sigalt_sp + cur->sigalt_size;   /* SA_ONSTACK：切到备用栈顶 */
+    }
+    if (sp < VMM_USER_BASE + LX_FRAME_BYTES ||
+        sp > VMM_USER_BASE + VMM_USER_SPAN) {
+        return;                                   /* 栈坏了就不送，留在 pending */
+    }
+    /* 与 Linux 的 get_sigframe 一致：先把原栈 16 对齐，再减 440。
+     * 440 % 16 == 8，所以 handler 入口 rsp % 16 == 8，正好符合 SysV ABI；
+     * 直接 (sp - 440) & ~0xF 会给出 rsp % 16 == 0，handler 里的 movaps 立刻 #GP。 */
+    frame = (sp & ~0xFULL) - LX_FRAME_BYTES;
+    if (frame < VMM_USER_BASE) {
+        return;
+    }
+    f = (uint8_t *)(uintptr_t)frame;
+    mc = f + LX_MC_OFF;
+
+    put64(f + 0u, restorer);           /* pretcode：handler 的 ret 落到 __restore_rt */
+    put64(f + LX_UC_OFF + 0u, 0u);     /* uc_flags */
+    put64(f + LX_UC_OFF + 8u, 0u);     /* uc_link */
+    put64(f + LX_UC_OFF + 16u, 0u);    /* uc_stack.ss_sp */
+    *(uint32_t *)(void *)(f + LX_UC_OFF + 24u) = 2u;   /* SS_DISABLE */
+    put64(f + LX_UC_OFF + 32u, 0u);    /* uc_stack.ss_size */
+
+    put64(mc + 0u,   r->r8);
+    put64(mc + 8u,   r->r9);
+    put64(mc + 16u,  r->r10);
+    put64(mc + 24u,  r->r11);
+    put64(mc + 32u,  r->r12);
+    put64(mc + 40u,  r->r13);
+    put64(mc + 48u,  r->r14);
+    put64(mc + 56u,  r->r15);
+    put64(mc + 64u,  r->rdi);
+    put64(mc + 72u,  r->rsi);
+    put64(mc + 80u,  r->rbp);
+    put64(mc + 88u,  r->rbx);
+    put64(mc + 96u,  r->rdx);
+    put64(mc + 104u, r->rax);
+    put64(mc + 112u, r->rcx);
+    put64(mc + 120u, r->rsp);
+    put64(mc + 128u, r->rip);
+    put64(mc + 136u, r->rflags);
+    *(uint16_t *)(void *)(mc + 144u) = (uint16_t)(r->cs & 0xFFFFu);
+    *(uint16_t *)(void *)(mc + 146u) = 0u;    /* gs */
+    *(uint16_t *)(void *)(mc + 148u) = 0u;    /* fs */
+    *(uint16_t *)(void *)(mc + 150u) = (uint16_t)(r->ss & 0xFFFFu);
+    put64(mc + 152u, 0u);              /* err */
+    put64(mc + 160u, 0u);              /* trapno */
+    put64(mc + 168u, 0u);              /* oldmask */
+    put64(mc + 176u, 0u);              /* cr2 */
+    put64(mc + 184u, 0u);              /* fpstate */
+    put64(mc + 192u, 0u);              /* __reserved1 */
+    put64(mc + 200u, 0u);
+
+    put64(f + LX_MASK_OFF, (uint64_t)cur->sig_mask);
+
+    put64(f + LX_INFO_OFF + 0u, (uint64_t)sig);   /* si_signo */
+    put64(f + LX_INFO_OFF + 8u, 0u);              /* si_errno + si_code */
+    put64(f + LX_INFO_OFF + 16u, 0u);
+
+    r->rsp = frame;
+    r->rip = cur->sig_handler[sig];
+    r->rax = 0u;
+    if ((flags & 0x00000004u) != 0u) {  /* SA_SIGINFO */
+        r->rdi = (uint64_t)sig;
+        r->rsi = frame + LX_INFO_OFF;
+        r->rdx = frame + LX_UC_OFF;
+    } else {
+        r->rdi = (uint64_t)sig;
+    }
+    cur->sig_in_handler = 1u;
+    cur->sig_handling = sig;
+    cur->sig_mask |= (1u << (sig - 1u));
 }
 
 /*
@@ -197,20 +305,32 @@ void task_check_signals(struct regs *r)
     }
 
     for (sig = 1u; sig < ZH_SIG_MAX; ++sig) {
-        uint32_t bit = 1u << sig;
+        uint32_t bit = 1u << sig;                 /* pending 内部位图：bit = 信号号 */
+        uint32_t mbit = 1u << (sig - 1u);         /* sig_mask 是 glibc 布局：bit n-1 */
         if ((pending & bit) == 0u) {
             continue;
         }
-        if ((cur->sig_mask & bit) != 0u) {
+        if ((cur->sig_mask & mbit) != 0u) {
             continue;                  /* 被屏蔽：留着，等放开再送 */
         }
 
-        /* [M18] 1) 用户装了 handler（SIGKILL 不可捕获）：改帧去跑 handler */
+        /* [N5.4d] SIG_IGN：handler == 1 时把信号直接丢掉（Linux 的 SIG_IGN 语义） */
+        if (sig != ZH_SIGKILL && cur->sig_handler[sig] == 1u) {
+            cur->sig_pending &= ~bit;
+            ++g_sig_delivered;
+            continue;
+        }
+
+        /* [M18/N5.4d] 1) 用户装了 handler（SIGKILL 不可捕获）：改帧去跑 handler */
         if (sig != ZH_SIGKILL && cur->sig_handler[sig] != 0u) {
             uint32_t before = cur->sig_pending;
             cur->sig_pending &= ~bit;
             ++g_sig_delivered;
-            deliver_to_handler(cur, r, sig);
+            if (cur->sig_linux_frame != 0u && cur->sig_restorer[sig] != 0u) {
+                deliver_linux_frame(cur, r, sig);
+            } else {
+                deliver_to_handler(cur, r, sig);
+            }
             if (cur->sig_pending != before) {
                 sh_print(SH_WARN, "[kernel] ");
                 sh_print(SH_WARN, task_signal_name(sig));

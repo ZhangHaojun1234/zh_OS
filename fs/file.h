@@ -16,6 +16,7 @@
 #define ZH_FD_FILE   1u
 #define ZH_FD_DIR    2u
 #define ZH_FD_SOCKET 3u
+#define ZH_FD_PIPE   4u   /* [N5.5] node 指向 lx_pipe_t，off 0=读端 1=写端 */
 
 typedef struct {
     uint32_t used;        /* 0 = 这个 fd 空闲 */

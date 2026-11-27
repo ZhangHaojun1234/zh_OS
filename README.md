@@ -716,6 +716,52 @@ cp zh_OS-1.0.iso /mnt/c/Users/你的用户名/Desktop/
   `EFD_SEMAPHORE/NONBLOCK`、单核无真调度（`hlt` 最多让别的线程晚 10ms）、
   无 `timerfd/signalfd/inotify`。**TLS 不再自研**：Chromium 自带 BoringSSL，
   zh_OS 只需把 socket 面做对。
+- N5.4d 补 timerfd + 真信号投递，Chromium 的定时器与崩溃处理有底座：
+  `timerfd_create(283)/settime(286)/gettime(287)`（fd 基址 `0x5d000000`，单次/周期、
+  `expirations` 计数、接入 `lx_fd_revents()` 供 epoll 唤醒）；
+  `rt_sigaction(13)` 存 `handler/flags/restorer`、`rt_sigprocmask(14)`、
+  `kill(62)/tgkill(234)`、`sigaltstack(131)`、`rt_sigreturn(15)` 按 Linux
+  `rt_sigframe`（ucontext + sigcontext 256 字节）恢复全部寄存器；
+  `syscall64_entry.asm` 在 `iretq` 前调 `task_check_signals(r)`。
+  验收 `elf timerfdtest` 与 `elf sigtest`（QEMU PASS）。
+- N5.4d 五个必须记住的坑：
+  1. **glibc 的 sigset 位图是 bit n-1**：`sigaddset(SIGUSR1=10)` 置 `1<<9`，
+     内核按 `1<<sig` 存 mask 会导致屏蔽完全不生效。
+  2. **pending 与 sig_mask 是两套位图**：pending 用 bit=信号号，mask 要跟 glibc 对齐。
+  3. **sigframe 栈对齐 `(sp & ~0xF) - 440`**：440%16==8，这样 handler 入口 `rsp%16==8`；
+     `(sp-440) & ~0xF` 会给 0，handler 里 `movaps` 直接 #GP。
+  4. **`rt_sigreturn` 要同步 `syscall_user_rsp`**：`syscall64_entry` 会用这个全局强写
+     iret 帧的 `rsp`（execve 换栈补丁），不同步就落回 sigframe、踩掉 main canary，
+     报 `*** stack smashing detected ***`。
+  5. **信号检查点必须在 syscall 返回路径**：glibc 的 `kill/tgkill` 走 `syscall` 指令，
+     只挂 int 0x80 / IRQ 路径永远送不到 handler。
+- N5.4d 当前限制：`sa_mask` 只存不生效；同步异常（`SIGSEGV`）还不是真信号，
+  崩溃捕获留到 N6；timerfd 只有 10ms 精度（`TFD_NONBLOCK` 忽略）；sigframe 不存 `xmm/fpstate`。
+- N5.5 补 Chromium 启动前置的小 syscall 面 + pipe2：
+  `getrandom(318)`（RDTSC 熵 + xorshift64*）、`prctl(157)`、`sched_getaffinity(204)`、
+  `sysinfo(99)`、`clock_getres(229)`、`nanosleep(35)/clock_nanosleep(230)`、
+  `faccessat(269)/faccessat2(439)`、`dup3(292)`、`ppoll(271)`；
+  `pipe2(293)`：4 个管道槽 × 4KB 环形缓冲，读写端引用计数，`lx_fd_revents()` 里给
+  `POLLIN/POLLOUT`，epoll 能等 pipe。fd 从 3 起分配（0/1/2 是控制台隐式 fd）。
+  验收 `elf minitest`（云主机 QEMU PASS，含 `pipe2 -> rfd=3 wfd=4` 与 `epoll sees pipe readable`）。
+- N5.5 三个必须记住的坑：
+  1. **`RDRAND` 会把内核打死**：默认 `qemu64` CPU 没这个特性，`rdrand` 直接
+     `KERNEL PANIC: Invalid Opcode`（vector 6）。用 `RDTSC` + xorshift64*。
+  2. **`faccessat2(439)` 要一起接**：glibc 2.35 先试 439，只做 269 会先吃一次
+     `unknown syscall: 439`。
+  3. **`pipe2` 不能抢 0/1/2**：控制台 fd 是隐式的、不在 fd 表里，抢走后 `write(1)`
+     会写进管道；从 3 起分配，重定向交给 `dup3`。
+- N5.5 当前限制：管道固定 4 × 4KB、无 `O_NONBLOCK`/`splice`；`sysinfo.freeram` 是近似值；
+  `ppoll` 的 `sigmask` 被忽略；`clock_nanosleep` 只支持相对时间。
+- **[N5.5 已知问题] 云构建环境上 glibc pthread 起不来**：`elf pthread` / `elf pthreadbig`
+  都在 `pthread_create` 里 #PF（`rip=libc+0x95696`，`cr2` 落在 mmap 出来的线程栈边界外），
+  进程被 kill。已经用 N5.4c 基线 ISO（只加 stat 修复）复现，**同样的崩法**，所以不是
+  N5.4d / N5.5 的回归，而是这台 Ubuntu 22.04 构建机上的 libc 行为。`elf mmapbig`、
+  `elf so`、`elf minitest` 都正常，`elf ptest` 打印 `attr size=2MB`、8MB mmap 两端都能写。
+  本机 WSL 上 N5.2 是 PASS 的，回本机后第一件事就是重编再跑 `elf pthread` 复验。
+- N5.5 附带加固：`task_fault()` 打印 `[rbp]` / `ret` 之前先用 `vmm_probe()` 查页表，
+  以前用户区里没映射的地址会让**内核自己**#PF 打成 `KERNEL PANIC`（pthread 崩溃就这么
+  把机器打死过一次），现在只杀那一个任务、机器继续跑。
 
   ISO 备份 `build/zh_OS-1.0-n5.3-execdyn.iso`（MD5 `CE5EF2BB7481CC43DDFE7C934B8C870B`，22,005,760 字节）、
   `build/zh_OS-1.0-n5.4a-socket.iso`（MD5 `9BB5586E9DB17643FCF6AB08808C5D7F`，22,030,336 字节）、

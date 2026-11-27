@@ -41,6 +41,7 @@ static uint32_t g_demand_pages;     /* 一共让多少页在第一次访问时�
 uint32_t vmm_demand_fault_count(void) { return g_demand_faults; }
 uint32_t vmm_demand_page_count(void)  { return g_demand_pages; }
 
+
 uint32_t vmm_cow_shared_count(void) { return g_cow_shared; }
 uint32_t vmm_cow_copy_count(void)   { return g_cow_copied; }
 uint32_t vmm_cow_fault_count(void)  { return g_cow_faults; }

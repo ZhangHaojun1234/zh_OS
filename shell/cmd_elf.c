@@ -44,6 +44,14 @@ extern const uint8_t _binary_dnstest_elf_start[];     /* [ADD] N5.4b */
 extern const uint8_t _binary_dnstest_elf_end[];
 extern const uint8_t _binary_eventtest_elf_start[];   /* [ADD] N5.4c */
 extern const uint8_t _binary_eventtest_elf_end[];
+extern const uint8_t _binary_timerfdtest_elf_start[]; /* [ADD] N5.4d */
+extern const uint8_t _binary_timerfdtest_elf_end[];
+extern const uint8_t _binary_sigtest_elf_start[];      /* [ADD] N5.4d */
+extern const uint8_t _binary_sigtest_elf_end[];
+extern const uint8_t _binary_minitest_elf_start[];     /* [ADD] N5.5 */
+extern const uint8_t _binary_minitest_elf_end[];
+extern const uint8_t _binary_ptest_elf_start[];       /* [ADD] N5.5b */
+extern const uint8_t _binary_ptest_elf_end[];
 extern void socket_debug(int on);                     /* [ADD] N5.4b */
 extern const uint8_t _binary_ldso_elf_start[];      /* [ADD] N4.2b2b2 */
 extern const uint8_t _binary_ldso_elf_end[];
@@ -891,6 +899,253 @@ static int run_eventtest(void)
     return SHELL_CONTINUE;
 }
 
+/* [N5.4d] `elf timerfdtest`：Chromium 的 base::Timer 底座。 */
+static int run_timerfdtest(void)
+{
+    const uint8_t *blob = _binary_timerfdtest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_timerfdtest_elf_end - _binary_timerfdtest_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.4d timerfd: create -> settime(one-shot/periodic) -> epoll -> read -> disarm");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf timerfdtest: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf timerfdtest: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("timerfdtest", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf timerfdtest: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf timerfdtest: timerfd test did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.4d PASS: timerfd ready for Chromium base::Timer");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.4d] `elf sigtest`：glibc sigaction / sigprocmask / sigaltstack / rt_sigreturn。 */
+static int run_sigtest(void)
+{
+    const uint8_t *blob = _binary_sigtest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_sigtest_elf_end - _binary_sigtest_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.4d signal: sigaction -> raise -> handler -> __restore_rt -> rt_sigreturn");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf sigtest: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf sigtest: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("sigtest", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf sigtest: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_print(SH_PLAIN, "  fault_rip=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_rip : 0u));
+        sh_newline();
+        err("elf sigtest: signal test did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.4d PASS: glibc signal delivery ready");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.5] `elf minitest`：Chromium 启动前置的小 syscall 面。 */
+static int run_minitest(void)
+{
+    const uint8_t *blob = _binary_minitest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_minitest_elf_end - _binary_minitest_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.5 startup: getrandom/prctl/affinity/sysinfo/getres/sleep/faccessat/dup3/ppoll");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf minitest: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf minitest: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("minitest", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf minitest: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf minitest: startup syscall test did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    ok("N5.5 PASS: Chromium startup syscall surface");
+    return SHELL_CONTINUE;
+}
+
+/* [N5.5b] `elf ptest`：pthread 栈尺寸诊断（glibc 默认栈 vs mmap 实际）。 */
+static int run_ptest(void)
+{
+    const uint8_t *blob = _binary_ptest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_ptest_elf_end - _binary_ptest_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N5.5b pthread stack probe: attr size / pagesize / rlimit / mmap");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf ptest: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf ptest: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("ptest", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf ptest: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+    ok("N5.5b ptest finished (see lines above)");
+    return SHELL_CONTINUE;
+}
+
 /* [N5.3] `elf execdyn`：fork -> 子进程 Linux execve 动态 ELF -> wait4。 */
 static int run_execdyn(void)
 {
@@ -977,6 +1232,9 @@ int cmd_elf(int argc, char **argv)
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'e' && argv[1][1] == 'v') {
         return run_eventtest();     /* [ADD] N5.4c：elf eventtest */
     }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 't' && argv[1][1] == 'i') {
+        return run_timerfdtest();   /* [ADD] N5.4d：elf timerfdtest */
+    }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'd' && argv[1][1] == 'n') {
         return run_dnstest();       /* [ADD] N5.4b：elf dnstest */
     }
@@ -993,14 +1251,24 @@ int cmd_elf(int argc, char **argv)
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'd') {
         return run_dyndemo();       /* [ADD] N4.2b：elf dyn */
     }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 's' && argv[1][1] == 'i') {
+        return run_sigtest();       /* [ADD] N5.4d：elf sigtest */
+    }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 's') {
         return run_dynso();         /* [ADD] N4.2b2b2：elf so */
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'g') {
         return run_glibcdemo();     /* [ADD] N4.2b2a：elf glibc */
     }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'm' && argv[1][1] == 'i') {
+        return run_minitest();      /* [ADD] N5.5：elf minitest */
+    }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'm') {
         return run_mmapbig();       /* [ADD] N5.2d：elf mmapbig */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 't' &&
+        argv[1][2] == 'e') {
+        return run_ptest();         /* [ADD] N5.5b：elf ptest */
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 't' &&
         argv[1][2] == 'h' && argv[1][3] == 'r' && argv[1][6] == 'd' &&

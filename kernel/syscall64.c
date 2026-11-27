@@ -16,6 +16,8 @@
 #include "../shell/shell.h"
 #include "socket.h"
 
+extern uint64_t syscall_user_rsp;   /* [N5.4d] syscall64_entry.asm 里定义的入口栈 */
+
 #define USER_MSG_OFF   0x200u
 #define USER_MSG_MAX   256u
 #define USER_RES_OFF   0x300u
@@ -58,6 +60,22 @@
 #define LX_SYS_RSEQ 334u
 #define LX_SYS_RT_SIGACTION 13u
 #define LX_SYS_RT_SIGPROCMASK 14u
+#define LX_SYS_RT_SIGRETURN 15u
+#define LX_SYS_KILL 62u
+#define LX_SYS_SIGALTSTACK 131u
+/* [N5.5] Chromium/glibc 启动早期会碰的一批小调用 */
+#define LX_SYS_PRCTL 157u
+#define LX_SYS_SYSINFO 99u
+#define LX_SYS_SCHED_GETAFFINITY 204u
+#define LX_SYS_SCHED_SETAFFINITY 203u
+#define LX_SYS_CLOCK_GETRES 229u
+#define LX_SYS_NANOSLEEP 35u
+#define LX_SYS_CLOCK_NANOSLEEP 230u
+#define LX_SYS_FACCESSAT 269u
+#define LX_SYS_DUP3 292u
+#define LX_SYS_PPOLL 271u
+#define LX_SYS_FACCESSAT2 439u
+#define LX_SYS_PIPE2 293u
 #define LX_SYS_GETTID 186u
 /* [N5.4a] BSD socket 调用号（Linux x86_64） */
 #define LX_SYS_SOCKET     41u
@@ -93,6 +111,9 @@
 #define LX_SYS_EPOLL_PWAIT 281u
 #define LX_SYS_EPOLL_CREATE1 291u
 #define LX_SYS_EVENTFD2   290u
+#define LX_SYS_TIMERFD_CREATE 283u
+#define LX_SYS_TIMERFD_SETTIME 286u
+#define LX_SYS_TIMERFD_GETTIME 287u
 
 extern uint64_t syscall64_kstack;
 
@@ -942,6 +963,8 @@ static uint64_t linux_pread64(uint64_t fd_arg, uint64_t buf_ptr, uint64_t len,
 
 /* [N4.2b2b2] ld.so 会先 newfstatat 检查 libc/ld.so 路径，再 openat+mmap。
  * 这一版按 Linux x86_64 的 struct stat 偏移填最小字段。 */
+static uint64_t linux_fstat_fd(uint64_t fd, uint64_t st_ptr);
+
 static uint64_t linux_newfstatat(uint64_t dirfd, uint64_t path_ptr,
                                  uint64_t st_ptr, uint64_t flags)
 {
@@ -949,10 +972,20 @@ static uint64_t linux_newfstatat(uint64_t dirfd, uint64_t path_ptr,
     ramfs_node_t *node;
     struct lx_stat st;
     uint64_t i;
-    (void)flags;
-
-    if ((uint32_t)dirfd != LX_AT_FDCWD32 || path_ptr == 0u || st_ptr == 0u) {
+    if (st_ptr == 0u) {
+        return (uint64_t)-14;
+    }
+    /* glibc 2.35 的 ld.so 用 newfstatat(fd, "", &st, AT_EMPTY_PATH) 取库文件属性，
+     * 这里必须按 fd 填，否则它拿到的 errno 是 EPERM（表现为
+     * "cannot stat shared object: Operation not permitted"）。 */
+    if ((uint32_t)dirfd != LX_AT_FDCWD32) {
+        if ((flags & 0x1000u) != 0u) {
+            return linux_fstat_fd((uint64_t)(uint32_t)dirfd, st_ptr);
+        }
         return (uint64_t)-1;
+    }
+    if (path_ptr == 0u) {
+        return (uint64_t)-14;
     }
     if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
         return (uint64_t)-1;
@@ -978,6 +1011,81 @@ static uint64_t linux_newfstatat(uint64_t dirfd, uint64_t path_ptr,
     if (syscall_copy_to_user(st_ptr, (const uint8_t *)(const void *)&st,
                              sizeof(st)) != 0) {
         return (uint64_t)-1;
+    }
+    return 0u;
+}
+
+/* [cloud] stat(4)/lstat(6)/fstat(5)：旧版 glibc 的 ld.so 用 stat 而不是 statx，
+ * 不补这三个，动态程序会在 "cannot stat shared object" 处直接退出（errno EPERM）。 */
+static void lx_stat_fill(struct lx_stat *st, ramfs_node_t *node)
+{
+    uint64_t i;
+
+    for (i = 0u; i < sizeof(*st); ++i) {
+        ((uint8_t *)(void *)st)[i] = 0u;
+    }
+    st->st_dev = 1u;
+    st->st_ino = (uint64_t)(uintptr_t)node;
+    st->st_nlink = (node->type == RAMFS_DIR) ? 2u : 1u;
+    st->st_mode = (node->type == RAMFS_FILE) ? 0100644u : 0040755u;
+    st->st_size = (node->type == RAMFS_FILE) ? node->size : 0u;
+    st->st_blksize = 4096u;
+    st->st_blocks = (st->st_size + 511u) / 512u;
+}
+
+static uint64_t linux_stat_path(uint64_t path_ptr, uint64_t st_ptr)
+{
+    char path[128];
+    ramfs_node_t *node;
+    struct lx_stat st;
+
+    if (path_ptr == 0u || st_ptr == 0u) {
+        return (uint64_t)-14;
+    }
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-14;
+    }
+    node = ramfs_lookup(path);
+    if (node == (ramfs_node_t *)0) {
+        return (uint64_t)-2;
+    }
+    lx_stat_fill(&st, node);
+    if (syscall_copy_to_user(st_ptr, (const uint8_t *)(const void *)&st,
+                             sizeof(st)) != 0) {
+        return (uint64_t)-14;
+    }
+    return 0u;
+}
+
+static uint64_t linux_fstat_fd(uint64_t fd, uint64_t st_ptr)
+{
+    zfile_t *tab = task_current_fds();
+    void *node = (void *)0;
+    struct lx_stat st;
+    uint32_t kind = file_fd_kind(tab, ZH_MAX_FDS, (int)fd, &node);
+    uint64_t i;
+
+    if (kind == ZH_FD_FREE) {
+        return (uint64_t)-9;
+    }
+    if (st_ptr == 0u) {
+        return (uint64_t)-14;
+    }
+    if (kind == ZH_FD_SOCKET) {
+        for (i = 0u; i < sizeof(st); ++i) {
+            ((uint8_t *)(void *)&st)[i] = 0u;
+        }
+        st.st_dev = 1u;
+        st.st_ino = (uint64_t)(uintptr_t)node;
+        st.st_mode = 0140777u;
+        st.st_nlink = 1u;
+        st.st_blksize = 4096u;
+    } else {
+        lx_stat_fill(&st, (ramfs_node_t *)node);
+    }
+    if (syscall_copy_to_user(st_ptr, (const uint8_t *)(const void *)&st,
+                             sizeof(st)) != 0) {
+        return (uint64_t)-14;
     }
     return 0u;
 }
@@ -1439,6 +1547,59 @@ typedef struct {
 
 static lx_eventfd_t g_efds[LX_MAX_EVENTFD];
 
+/* [N5.4d] timerfd：Chromium 的 base::Timer / DeadlineTimer 靠它在 epoll 里等超时。
+ * 语义按 Linux：settime 布防，到点累加 expirations，read 取走计数。 */
+#define LX_TIMERFD_FD_BASE 0x5d000000u
+#define LX_MAX_TIMERFD     8
+
+typedef struct {
+    int used;
+    uint64_t expire_tick;    /* 0 = 已解除 */
+    uint64_t interval_tick;  /* 0 = 单次 */
+    uint64_t expirations;
+} lx_timerfd_t;
+
+static lx_timerfd_t g_tfds[LX_MAX_TIMERFD];
+
+static int lx_timerfd_idx(uint64_t fd)
+{
+    uint64_t off;
+
+    if (fd < (uint64_t)LX_TIMERFD_FD_BASE) {
+        return -1;
+    }
+    off = fd - (uint64_t)LX_TIMERFD_FD_BASE;
+    if (off >= (uint64_t)LX_MAX_TIMERFD || g_tfds[off].used == 0) {
+        return -1;
+    }
+    return (int)off;
+}
+
+/* 把已经到点的次数折算进 expirations；单次定时器到点后自动解除。 */
+static void lx_timerfd_refresh(int idx)
+{
+    lx_timerfd_t *t = &g_tfds[idx];
+    uint64_t now;
+
+    if (t->used == 0 || t->expire_tick == 0u) {
+        return;
+    }
+    now = pit_get_ticks();
+    if (now < t->expire_tick) {
+        return;
+    }
+    if (t->interval_tick == 0u) {
+        t->expirations += 1u;
+        t->expire_tick = 0u;
+        return;
+    }
+    {
+        uint64_t n = (now - t->expire_tick) / t->interval_tick + 1u;
+        t->expirations += n;
+        t->expire_tick += n * t->interval_tick;
+    }
+}
+
 static int lx_epoll_idx(uint64_t fd)
 {
     uint64_t off;
@@ -1467,6 +1628,170 @@ static int lx_eventfd_idx(uint64_t fd)
     return (int)off;
 }
 
+static void lx_idle_tick(void);   /* [N5.5] 定义在 revents 之后，pipe 等它 */
+
+/* [N5.5] pipe：Chromium 的 zygote/IPC 全靠它；epoll 里也必须给出正确的
+ * "可读/可写"，否则 4KB 小管道会把消息循环变成忙等。 */
+#define LX_MAX_PIPE    4
+#define LX_PIPE_BYTES  4096u
+
+typedef struct {
+    int used;
+    int readers;
+    int writers;
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    uint8_t buf[LX_PIPE_BYTES];
+} lx_pipe_t;
+
+static lx_pipe_t g_pipes[LX_MAX_PIPE];
+
+static int lx_pipe_idx(zfile_t *tab, int fd, int *end)
+{
+    int slot;
+
+    if (tab == (zfile_t *)0 || fd < 0 || fd >= ZH_MAX_FDS) {
+        return -1;
+    }
+    if (tab[fd].used == 0u || tab[fd].kind != ZH_FD_PIPE) {
+        return -1;
+    }
+    slot = (int)(uintptr_t)tab[fd].node;
+    if (slot < 0 || slot >= LX_MAX_PIPE || g_pipes[slot].used == 0) {
+        return -1;
+    }
+    if (end != (int *)0) {
+        *end = (tab[fd].off == 0u) ? 0 : 1;
+    }
+    return slot;
+}
+
+static int lx_pipe_read(int slot, uint8_t *buf, uint32_t len)
+{
+    lx_pipe_t *p = &g_pipes[slot];
+
+    for (;;) {
+        if (p->used == 0 || p->readers == 0) {
+            return -9;
+        }
+        if (p->count > 0u) {
+            uint32_t n = (len < p->count) ? len : p->count;
+            uint32_t i;
+            for (i = 0u; i < n; ++i) {
+                buf[i] = p->buf[p->tail];
+                p->tail = (p->tail + 1u) % LX_PIPE_BYTES;
+            }
+            p->count -= n;
+            return (int)n;
+        }
+        if (p->writers == 0) {
+            return 0;          /* 写端全关：EOF */
+        }
+        lx_idle_tick();
+    }
+}
+
+static int lx_pipe_write(int slot, const uint8_t *buf, uint32_t len)
+{
+    lx_pipe_t *p = &g_pipes[slot];
+
+    for (;;) {
+        if (p->used == 0 || p->writers == 0) {
+            return -32;        /* EPIPE */
+        }
+        if (p->count < LX_PIPE_BYTES) {
+            uint32_t space = LX_PIPE_BYTES - p->count;
+            uint32_t n = (len < space) ? len : space;
+            uint32_t i;
+            for (i = 0u; i < n; ++i) {
+                p->buf[p->head] = buf[i];
+                p->head = (p->head + 1u) % LX_PIPE_BYTES;
+            }
+            p->count += n;
+            return (int)n;
+        }
+        lx_idle_tick();
+    }
+}
+
+static void lx_pipe_close_one(int slot, int end)
+{
+    lx_pipe_t *p = &g_pipes[slot];
+
+    if (end == 0) {
+        p->readers = 0;
+    } else {
+        p->writers = 0;
+    }
+    if (p->readers == 0 && p->writers == 0) {
+        p->used = 0;
+        p->count = 0u;
+    }
+}
+
+static uint64_t linux_pipe2(uint64_t fds_ptr, uint64_t flags)
+{
+    zfile_t *tab = task_current_fds();
+    int slot = -1;
+    int rfd = -1;
+    int wfd = -1;
+    int i;
+
+    (void)flags;
+    if (tab == (zfile_t *)0 || fds_ptr == 0u ||
+        !syscall_user_ptr_ok(fds_ptr, 8u)) {
+        return (uint64_t)-14;
+    }
+    for (i = 0; i < LX_MAX_PIPE; ++i) {
+        if (g_pipes[i].used == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return (uint64_t)-24;
+    }
+    /* 从 3 起找：zh_OS 的 0/1/2 是控制台/键盘的隐式 fd，不在表里；
+     * 被 pipe 抢走后 write(1) 会突然写进管道。真要重定向（Chromium 的 dup2）
+     * 走 dup3 复制表项，console 语义自然被覆盖。 */
+    for (i = 3; i < ZH_MAX_FDS; ++i) {
+        if (tab[i].used == 0u) {
+            rfd = i;
+            break;
+        }
+    }
+    if (rfd < 0) {
+        return (uint64_t)-24;
+    }
+    for (i = rfd + 1; i < ZH_MAX_FDS; ++i) {
+        if (tab[i].used == 0u) {
+            wfd = i;
+            break;
+        }
+    }
+    if (wfd < 0) {
+        return (uint64_t)-24;
+    }
+    g_pipes[slot].used = 1;
+    g_pipes[slot].readers = 1;
+    g_pipes[slot].writers = 1;
+    g_pipes[slot].head = 0u;
+    g_pipes[slot].tail = 0u;
+    g_pipes[slot].count = 0u;
+    tab[rfd].used = 1u;
+    tab[rfd].kind = ZH_FD_PIPE;
+    tab[rfd].node = (void *)(uintptr_t)slot;
+    tab[rfd].off = 0u;
+    tab[wfd].used = 1u;
+    tab[wfd].kind = ZH_FD_PIPE;
+    tab[wfd].node = (void *)(uintptr_t)slot;
+    tab[wfd].off = 1u;
+    *(uint32_t *)(uintptr_t)fds_ptr = (uint32_t)rfd;
+    *(uint32_t *)(uintptr_t)(fds_ptr + 4u) = (uint32_t)wfd;
+    return 0u;
+}
+
 /* 给一个 fd 算 poll 语义的 revents（poll / select / epoll 共用）。 */
 static uint16_t lx_fd_revents(int fd, uint16_t events)
 {
@@ -1488,12 +1813,42 @@ static uint16_t lx_fd_revents(int fd, uint16_t events)
         }
         return revents;
     }
+    {
+        int tid = lx_timerfd_idx((uint64_t)(uint32_t)fd);
+        if (tid >= 0) {
+            lx_timerfd_refresh(tid);
+            if ((events & LX_POLLIN) != 0u && g_tfds[tid].expirations != 0u) {
+                revents |= LX_POLLIN;
+            }
+            return revents;
+        }
+    }
     epid = lx_epoll_idx((uint64_t)(uint32_t)fd);
     if (epid >= 0) {
         if ((events & LX_POLLIN) != 0u && g_epolls[epid].n > 0) {
             revents |= LX_POLLIN;
         }
         return revents;
+    }
+    {
+        zfile_t *tab = task_current_fds();
+        int end = 0;
+        int slot = lx_pipe_idx(tab, fd, &end);
+        if (slot >= 0) {
+            lx_pipe_t *p = &g_pipes[slot];
+            if (end == 0) {
+                if ((events & LX_POLLIN) != 0u &&
+                    (p->count > 0u || p->writers == 0)) {
+                    revents |= LX_POLLIN;
+                }
+            } else {
+                if ((events & LX_POLLOUT) != 0u &&
+                    (p->count < LX_PIPE_BYTES || p->readers == 0)) {
+                    revents |= LX_POLLOUT;
+                }
+            }
+            return revents;
+        }
     }
     sid = lx_sock_id_from_fd((uint64_t)(uint32_t)fd);
     if (sid >= 0) {
@@ -1765,6 +2120,550 @@ static int lx_eventfd_write(int idx, const uint8_t *buf, uint32_t len)
     return 8;
 }
 
+/* [N5.4d] timerfd_create / settime / gettime。
+ * 时间基是 pit 的 100Hz tick：1 tick = 10ms，所以 nsec 按 10^7 折算。 */
+static uint64_t linux_timerfd_create(uint64_t clockid, uint64_t flags)
+{
+    int i;
+
+    (void)flags;
+    if (clockid != 0u && clockid != 1u) {   /* CLOCK_REALTIME / CLOCK_MONOTONIC */
+        return (uint64_t)-22;
+    }
+    for (i = 0; i < LX_MAX_TIMERFD; ++i) {
+        if (g_tfds[i].used == 0) {
+            g_tfds[i].used = 1;
+            g_tfds[i].expire_tick = 0u;
+            g_tfds[i].interval_tick = 0u;
+            g_tfds[i].expirations = 0u;
+            return (uint64_t)(LX_TIMERFD_FD_BASE + (uint32_t)i);
+        }
+    }
+    return (uint64_t)-24;
+}
+
+static uint64_t lx_ns_to_ticks(uint64_t sec, uint64_t nsec)
+{
+    uint64_t t = sec * 100u + (nsec + 9999999u) / 10000000u;
+
+    return t;
+}
+
+/* 往 itimerspec（32 字节：it_interval{sec,nsec} + it_value{sec,nsec}）里填值。 */
+static void lx_fill_itimerspec(uint8_t *p, uint64_t interval_tick, uint64_t value_tick)
+{
+    *(uint64_t *)(p + 0u) = interval_tick / 100u;
+    *(uint64_t *)(p + 8u) = (interval_tick % 100u) * 10000000u;
+    *(uint64_t *)(p + 16u) = value_tick / 100u;
+    *(uint64_t *)(p + 24u) = (value_tick % 100u) * 10000000u;
+}
+
+static uint64_t linux_timerfd_settime(uint64_t fd, uint64_t flags,
+                                      uint64_t new_ptr, uint64_t old_ptr)
+{
+    int idx = lx_timerfd_idx(fd);
+    lx_timerfd_t *t;
+    const uint8_t *np;
+    uint64_t now;
+
+    (void)flags;
+    if (idx < 0) {
+        return (uint64_t)-9;
+    }
+    if (new_ptr == 0u || !syscall_user_ptr_ok(new_ptr, 32u)) {
+        return (uint64_t)-14;
+    }
+    t = &g_tfds[idx];
+    now = pit_get_ticks();
+    if (old_ptr != 0u) {
+        uint64_t left;
+        if (!syscall_user_ptr_ok(old_ptr, 32u)) {
+            return (uint64_t)-14;
+        }
+        lx_timerfd_refresh(idx);
+        left = (t->expire_tick > now) ? (t->expire_tick - now) : 0u;
+        lx_fill_itimerspec((uint8_t *)(uintptr_t)old_ptr, t->interval_tick, left);
+    }
+    np = (const uint8_t *)(uintptr_t)new_ptr;
+    {
+        uint64_t isec = *(const uint64_t *)(np + 0u);
+        uint64_t insec = *(const uint64_t *)(np + 8u);
+        uint64_t vsec = *(const uint64_t *)(np + 16u);
+        uint64_t vnsec = *(const uint64_t *)(np + 24u);
+        uint64_t it = lx_ns_to_ticks(isec, insec);
+        uint64_t vt = lx_ns_to_ticks(vsec, vnsec);
+
+        t->expirations = 0u;
+        t->interval_tick = it;
+        if (vt == 0u) {
+            t->expire_tick = 0u;
+        } else {
+            if (vt == 0u) {
+                vt = 1u;
+            }
+            t->expire_tick = now + vt;
+        }
+    }
+    return 0u;
+}
+
+static uint64_t linux_timerfd_gettime(uint64_t fd, uint64_t cur_ptr)
+{
+    int idx = lx_timerfd_idx(fd);
+    uint64_t now;
+    uint64_t left;
+
+    if (idx < 0) {
+        return (uint64_t)-9;
+    }
+    if (cur_ptr == 0u || !syscall_user_ptr_ok(cur_ptr, 32u)) {
+        return (uint64_t)-14;
+    }
+    lx_timerfd_refresh(idx);
+    now = pit_get_ticks();
+    left = (g_tfds[idx].expire_tick > now) ? (g_tfds[idx].expire_tick - now) : 0u;
+    lx_fill_itimerspec((uint8_t *)(uintptr_t)cur_ptr, g_tfds[idx].interval_tick, left);
+    return 0u;
+}
+
+/* read(timerfd) 会阻塞到有到期计数为止（和 Linux 一样返回 uint64 次数）。 */
+static int lx_timerfd_read(int idx, uint8_t *buf, uint32_t len)
+{
+    lx_timerfd_t *t = &g_tfds[idx];
+
+    if (len < 8u) {
+        return -22;
+    }
+    for (;;) {
+        lx_timerfd_refresh(idx);
+        if (t->expirations != 0u) {
+            uint64_t n = t->expirations;
+            t->expirations = 0u;
+            *(uint64_t *)buf = n;
+            return 8;
+        }
+        if (t->expire_tick == 0u) {
+            return 0;
+        }
+        lx_idle_tick();
+    }
+}
+
+/* [N5.4d] 信号：glibc 的 handler 走 Linux rt_sigframe。
+ * 内核只存 handler/flags/restorer（task_t 里那张表），帧在 signal.c 的送达点构造；
+ * 这里负责 rt_sigaction / rt_sigprocmask / kill / tgkill / sigaltstack / rt_sigreturn。
+ * rt_sigreturn 必须按 Linux 的 ucontext+sigcontext 布局解析，glibc 的 __restore_rt
+ * 只做 "mov $15,%rax; syscall"，剩下全在这。 */
+
+#define LX_SIG_MAX        64u
+#define LX_SA_RESTORER    0x04000000u
+#define LX_SA_SIGINFO     0x00000004u
+#define LX_SA_ONSTACK     0x08000000u
+#define LX_SIG_BLOCK      0u
+#define LX_SIG_UNBLOCK    1u
+#define LX_SIG_SETMASK    2u
+
+/* rt_sigframe 里 ucontext 的 mcontext（sigcontext）偏移，相对帧起点：
+ * 8(pretcode) + 40(uc_flags/uc_link/uc_stack) = 48。 */
+#define LX_SC_OFFSET      48u
+#define LX_SC_R8          0u
+#define LX_SC_R9          8u
+#define LX_SC_R10         16u
+#define LX_SC_R11         24u
+#define LX_SC_R12         32u
+#define LX_SC_R13         40u
+#define LX_SC_R14         48u
+#define LX_SC_R15         56u
+#define LX_SC_RDI         64u
+#define LX_SC_RSI         72u
+#define LX_SC_RBP         80u
+#define LX_SC_RBX         88u
+#define LX_SC_RDX         96u
+#define LX_SC_RAX         104u
+#define LX_SC_RCX         112u
+#define LX_SC_RSP         120u
+#define LX_SC_RIP         128u
+#define LX_SC_EFLAGS      136u
+#define LX_SC_CS          144u
+#define LX_SIGMASK_OFFSET 304u     /* 8 + 40 + 256 */
+
+static uint64_t linux_rt_sigaction(uint64_t sig, uint64_t act, uint64_t oldact,
+                                   uint64_t setsize)
+{
+    task_t *cur = task_current_slot();
+    uint32_t s = (uint32_t)sig;
+
+    if (cur == (task_t *)0) {
+        return (uint64_t)-1;
+    }
+    if (s == 0u || s >= ZH_SIG_MAX || setsize != 8u) {
+        return (uint64_t)-22;          /* EINVAL */
+    }
+    if (oldact != 0u) {
+        uint64_t *o;
+        if (!syscall_user_ptr_ok(oldact, 32u)) {
+            return (uint64_t)-14;
+        }
+        o = (uint64_t *)(uintptr_t)oldact;
+        o[0] = cur->sig_handler[s];
+        o[1] = cur->sig_flags[s];
+        o[2] = cur->sig_restorer[s];
+        o[3] = 0u;
+    }
+    if (act != 0u) {
+        const uint64_t *a;
+        if (!syscall_user_ptr_ok(act, 32u)) {
+            return (uint64_t)-14;
+        }
+        a = (const uint64_t *)(uintptr_t)act;
+        cur->sig_handler[s] = a[0];
+        cur->sig_flags[s] = a[1];
+        cur->sig_restorer[s] = a[2];
+        if ((a[1] & LX_SA_RESTORER) != 0u && a[2] != 0u) {
+            cur->sig_linux_frame = 1u;
+        }
+    }
+    return 0u;
+}
+
+static uint64_t linux_rt_sigprocmask(uint64_t how, uint64_t set, uint64_t oldset,
+                                     uint64_t setsize)
+{
+    task_t *cur = task_current_slot();
+
+    if (cur == (task_t *)0) {
+        return (uint64_t)-1;
+    }
+    if (setsize != 8u) {
+        return (uint64_t)-22;
+    }
+    if (oldset != 0u) {
+        if (!syscall_user_ptr_ok(oldset, 8u)) {
+            return (uint64_t)-14;
+        }
+        *(uint64_t *)(uintptr_t)oldset =
+            (uint64_t)(cur->sig_mask & ((1u << (ZH_SIG_MAX - 1u)) - 1u));
+    }
+    if (set != 0u) {
+        uint64_t v;
+        if (!syscall_user_ptr_ok(set, 8u)) {
+            return (uint64_t)-14;
+        }
+        v = *(const uint64_t *)(uintptr_t)set;
+        if (how == LX_SIG_BLOCK) {
+            cur->sig_mask |= (uint32_t)v;
+        } else if (how == LX_SIG_UNBLOCK) {
+            cur->sig_mask &= ~(uint32_t)v;
+        } else if (how == LX_SIG_SETMASK) {
+            cur->sig_mask = (uint32_t)v;
+        } else {
+            return (uint64_t)-22;
+        }
+    }
+    return 0u;
+}
+
+static uint64_t linux_kill(uint64_t pid, uint64_t sig)
+{
+    int64_t p = (int64_t)pid;
+
+    if (sig >= (uint64_t)ZH_SIG_MAX) {
+        return (uint64_t)-22;
+    }
+    if (p > 0) {
+        return (task_signal((uint32_t)p, (uint32_t)sig) == 0) ? 0u : (uint64_t)-3;
+    }
+    /* pid == 0 / 负值（进程组）：单进程模型里等价于给自己发 */
+    return (task_signal(task_current_pid(), (uint32_t)sig) == 0)
+               ? 0u : (uint64_t)-3;
+}
+
+static uint64_t linux_tgkill(uint64_t tgid, uint64_t tid, uint64_t sig)
+{
+    (void)tgid;
+
+    if (sig >= (uint64_t)ZH_SIG_MAX) {
+        return (uint64_t)-22;
+    }
+    if (tid == 0u) {
+        tid = (uint64_t)task_current_pid();
+    }
+    return (task_signal((uint32_t)tid, (uint32_t)sig) == 0) ? 0u : (uint64_t)-3;
+}
+
+/* stack_t {void *ss_sp; int ss_flags; size_t ss_size;} 在 x86_64 上是 24 字节。 */
+static uint64_t linux_sigaltstack(uint64_t ss, uint64_t old_ss)
+{
+    task_t *cur = task_current_slot();
+
+    if (cur == (task_t *)0) {
+        return (uint64_t)-1;
+    }
+    if (old_ss != 0u) {
+        if (!syscall_user_ptr_ok(old_ss, 24u)) {
+            return (uint64_t)-14;
+        }
+        *(uint64_t *)(uintptr_t)(old_ss + 0u) = cur->sigalt_sp;
+        *(uint32_t *)(uintptr_t)(old_ss + 8u) = cur->sigalt_flags;
+        *(uint64_t *)(uintptr_t)(old_ss + 16u) = cur->sigalt_size;
+    }
+    if (ss != 0u) {
+        if (!syscall_user_ptr_ok(ss, 24u)) {
+            return (uint64_t)-14;
+        }
+        cur->sigalt_sp = *(const uint64_t *)(uintptr_t)(ss + 0u);
+        cur->sigalt_flags = *(const uint32_t *)(uintptr_t)(ss + 8u);
+        cur->sigalt_size = *(const uint64_t *)(uintptr_t)(ss + 16u);
+    }
+    return 0u;
+}
+
+/* rt_sigreturn：恢复 rip/rsp/rflags 和全部通用寄存器，顺带还原信号屏蔽字。
+ * 之后 dispatch 直接返回，让 iretq 把用户现场接回去。 */
+static void linux_rt_sigreturn(struct regs *r)
+{
+    uint8_t *f;
+    task_t *cur = task_current_slot();
+
+    if (cur == (task_t *)0 || r == (struct regs *)0) {
+        return;
+    }
+    /* handler 的 ret 已经把 pretcode 弹掉了，进来时 rsp 指向 frame+8；
+     * Linux 的 restore_sigcontext 也是按 sp-8 找回帧起点。 */
+    if (r->rsp < 8u || !syscall_user_ptr_ok(r->rsp - 8u, 440u)) {
+        r->rax = (uint64_t)-14;
+        return;
+    }
+    f = (uint8_t *)(uintptr_t)(r->rsp - 8u);
+    r->r8 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R8);
+    r->r9 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R9);
+    r->r10 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R10);
+    r->r11 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R11);
+    r->r12 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R12);
+    r->r13 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R13);
+    r->r14 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R14);
+    r->r15 = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_R15);
+    r->rdi = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RDI);
+    r->rsi = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RSI);
+    r->rbp = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RBP);
+    r->rbx = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RBX);
+    r->rdx = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RDX);
+    r->rax = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RAX);
+    r->rcx = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RCX);
+    r->rsp = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RSP);
+    r->rip = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_RIP);
+    r->rflags = *(uint64_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_EFLAGS);
+    r->cs = (uint64_t)(*(const uint16_t *)(uintptr_t)(f + LX_SC_OFFSET + LX_SC_CS));
+    cur->sig_mask = (uint32_t)(*(const uint64_t *)(uintptr_t)(f + LX_SIGMASK_OFFSET) &
+                               (uint64_t)0x7FFFFFFFu);
+    cur->sig_in_handler = 0u;
+    cur->sig_handling = 0u;
+    /* syscall64_entry 在 dispatch 返回后会拿 syscall_user_rsp 强写 iret 帧的 rsp
+     * （那是 execve 换栈的补丁）。信号恢复的是“被打断那一刻”的 rsp，必须同步过去，
+     * 否则 iretq 会落到 frame+8，程序继续在 sigframe 上跑，main 的 canary 立刻被踩。 */
+    syscall_user_rsp = r->rsp;
+}
+
+/* [N5.5] Chromium 启动前置的一批小 syscall。
+ * 这些不是"能跑就行"：glibc 与 Chromium 在启动早期会拿它们的返回值决定路径，
+ * 假成功（比如 getrandom 返回 0 字节）会让上层直接崩或者永远阻塞。 */
+
+static uint64_t g_lx_rand_state = 0x9E3779B97F4A7C15ull;
+
+static uint64_t lx_random64(void)
+{
+    /* 不要用 RDRAND：默认的 qemu64 CPU 没开这个特性，一条指令就把内核 #UD 打死
+     * （实测 KERNEL PANIC: Invalid Opcode）。用 RDTSC 当时序熵 + xorshift64*。
+     * 不是密码学强度，但足够让 getrandom 每次返回不同的非零字节。 */
+    uint32_t lo = 0u;
+    uint32_t hi = 0u;
+
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    g_lx_rand_state ^= ((uint64_t)hi << 32) | (uint64_t)lo;
+    g_lx_rand_state ^= g_lx_rand_state >> 12;
+    g_lx_rand_state ^= g_lx_rand_state << 25;
+    g_lx_rand_state ^= g_lx_rand_state >> 27;
+    return g_lx_rand_state * 0x2545F4914F6CDD1Dull;
+}
+
+static uint64_t linux_getrandom(uint64_t buf, uint64_t len, uint64_t flags)
+{
+    uint64_t i;
+
+    (void)flags;
+    if (buf == 0u || !syscall_user_ptr_ok(buf, len)) {
+        return (uint64_t)-14;
+    }
+    for (i = 0u; i < len; ++i) {
+        ((uint8_t *)(uintptr_t)buf)[i] =
+            (uint8_t)(lx_random64() >> ((i & 7u) * 8u));
+    }
+    return len;
+}
+
+/* prctl：名字、死亡信号这些先"接受并返回 0"，名字按 Linux 语义能读回。 */
+static uint64_t linux_prctl(uint64_t op, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5)
+{
+    (void)a3; (void)a4; (void)a5;
+    if (op == 16u) {                    /* PR_GET_NAME */
+        char *dst = (char *)(uintptr_t)a2;
+        if (dst == (char *)0 || !syscall_user_ptr_ok(a2, 16u)) {
+            return (uint64_t)-14;
+        }
+        dst[0] = 'z'; dst[1] = 'h'; dst[2] = '_'; dst[3] = 'o'; dst[4] = 's';
+        dst[5] = '\0';
+    }
+    return 0u;
+}
+
+/* sched_getaffinity：Chromium 会按 CPU 数开 worker，这里老实报 1 个核。 */
+static uint64_t linux_sched_getaffinity(uint64_t pid, uint64_t len, uint64_t mask)
+{
+    (void)pid;
+    if (mask == 0u || len < 8u || !syscall_user_ptr_ok(mask, len)) {
+        return (uint64_t)-22;
+    }
+    {
+        uint64_t i;
+        for (i = 0u; i < len; ++i) {
+            ((uint8_t *)(uintptr_t)mask)[i] = 0u;
+        }
+    }
+    *(uint64_t *)(uintptr_t)mask = 1u;
+    return 8u;
+}
+
+/* sysinfo：V8/Chromium 用它判断物理内存，totalram 太小会直接拒绝启动。 */
+static uint64_t linux_sysinfo(uint64_t p)
+{
+    uint8_t *s;
+    uint64_t total;
+    uint32_t i;
+
+    if (p == 0u || !syscall_user_ptr_ok(p, 112u)) {
+        return (uint64_t)-14;
+    }
+    s = (uint8_t *)(uintptr_t)p;
+    for (i = 0u; i < 112u; ++i) {
+        s[i] = 0u;
+    }
+    total = phys_total_bytes();
+    if (total < (256ull * 1024ull * 1024ull)) {
+        total = 256ull * 1024ull * 1024ull;
+    }
+    *(uint64_t *)(void *)(s + 0u) = pit_get_ticks() / 100u;   /* uptime 秒 */
+    *(uint64_t *)(void *)(s + 32u) = total;                   /* totalram */
+    *(uint64_t *)(void *)(s + 40u) = total / 2u;              /* freeram */
+    *(uint64_t *)(void *)(s + 48u) = 0u;
+    *(uint64_t *)(void *)(s + 56u) = 0u;
+    *(uint64_t *)(void *)(s + 64u) = 0u;
+    *(uint64_t *)(void *)(s + 72u) = 0u;
+    *(uint16_t *)(void *)(s + 80u) = (uint16_t)TASK_MAX;      /* procs */
+    *(uint32_t *)(void *)(s + 104u) = 1u;                     /* mem_unit */
+    return 0u;
+}
+
+static uint64_t linux_clock_getres(uint64_t clock_id, uint64_t res)
+{
+    (void)clock_id;
+    if (res != 0u) {
+        if (!syscall_user_ptr_ok(res, 16u)) {
+            return (uint64_t)-14;
+        }
+        *(uint64_t *)(uintptr_t)(res + 0u) = 0u;
+        *(uint64_t *)(uintptr_t)(res + 8u) = 10000000u;   /* 10ms */
+    }
+    return 0u;
+}
+
+static uint64_t linux_sleep_ticks(uint64_t sec, uint64_t nsec)
+{
+    uint64_t wait = sec * 100u + (nsec + 9999999u) / 10000000u;
+    uint64_t end = pit_get_ticks() + wait;
+
+    while (pit_get_ticks() < end) {
+        lx_idle_tick();
+    }
+    return 0u;
+}
+
+static uint64_t linux_nanosleep(uint64_t req, uint64_t rem)
+{
+    (void)rem;
+    if (req == 0u || !syscall_user_ptr_ok(req, 16u)) {
+        return (uint64_t)-14;
+    }
+    return linux_sleep_ticks(*(const uint64_t *)(uintptr_t)(req + 0u),
+                             *(const uint64_t *)(uintptr_t)(req + 8u));
+}
+
+static uint64_t linux_clock_nanosleep(uint64_t clock_id, uint64_t flags,
+                                      uint64_t req, uint64_t rem)
+{
+    (void)clock_id; (void)rem;
+    if (req == 0u || !syscall_user_ptr_ok(req, 16u)) {
+        return (uint64_t)-14;
+    }
+    /* 只有相对时间：TIMER_ABSTIME 的调用在 zh_OS 里还不存在（没有统一的 realtime 起点）。 */
+    if ((flags & 1u) != 0u) {
+        return 0u;
+    }
+    return linux_sleep_ticks(*(const uint64_t *)(uintptr_t)(req + 0u),
+                             *(const uint64_t *)(uintptr_t)(req + 8u));
+}
+
+/* faccessat：只回答"路径在不在"，权限位一律放行（ramfs 没有 uid/gid）。 */
+static uint64_t linux_faccessat(uint64_t dirfd, uint64_t path_ptr,
+                                uint64_t mode, uint64_t flags)
+{
+    char path[128];
+
+    (void)dirfd; (void)mode; (void)flags;
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-14;
+    }
+    return (ramfs_lookup(path) != (ramfs_node_t *)0) ? 0u : (uint64_t)-2;
+}
+
+/* dup3：把 oldfd 的表项复制到 newfd。Chromium 的启动管道全靠它。 */
+static uint64_t linux_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags)
+{
+    zfile_t *tab = task_current_fds();
+
+    (void)flags;
+    if (tab == (zfile_t *)0 || oldfd >= (uint64_t)ZH_MAX_FDS ||
+        newfd >= (uint64_t)ZH_MAX_FDS) {
+        return (uint64_t)-22;
+    }
+    if (oldfd == newfd) {
+        return (uint64_t)-22;
+    }
+    if (tab[oldfd].used == 0u) {
+        return (uint64_t)-9;
+    }
+    tab[newfd] = tab[oldfd];
+    tab[newfd].used = 1u;
+    return newfd;
+}
+
+/* ppoll：poll + 一个临时屏蔽字。超时按毫秒算，跟 poll 完全同一条路。 */
+static uint64_t linux_ppoll(uint64_t fds, uint64_t nfds, uint64_t ts,
+                            uint64_t mask, uint64_t setsize)
+{
+    int64_t ms = -1;
+
+    (void)mask; (void)setsize;
+    if (ts != 0u) {
+        if (!syscall_user_ptr_ok(ts, 16u)) {
+            return (uint64_t)-14;
+        }
+        ms = (int64_t)(*(const uint64_t *)(uintptr_t)(ts + 0u) * 1000u +
+                       *(const uint64_t *)(uintptr_t)(ts + 8u) / 1000000u);
+    }
+    return linux_poll(fds, nfds, (uint64_t)ms);
+}
+
 /* [N5.4b] SYSCALL 的 FMASK 清了 IF（0x44700），所以内核态默认是关中断的：
  * pit_get_ticks() 不推进，任何“等包到/等超时”的忙等都会变成死循环。
  * 网络相关的 syscall 必须临时开中断，让 IRQ0 推进时钟。
@@ -2010,6 +2909,29 @@ static void syscall64_linux_dispatch(struct regs *r)
     }
     switch (r->rax) {
     case LX_SYS_WRITE:
+        /* [N5.5] pipe 写端 */
+        {
+            int end = 0;
+            int slot = lx_pipe_idx(task_current_fds(), (int)r->rdi, &end);
+            if (slot >= 0) {
+                if (r->rsi == 0u || !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                if (end == 0) {
+                    r->rax = (uint64_t)-22;     /* 读端不能写 */
+                    return;
+                }
+                lx_irq_enable();
+                {
+                    int n = lx_pipe_write(slot, (const uint8_t *)(uintptr_t)r->rsi,
+                                          (uint32_t)r->rdx);
+                    r->rax = (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
+                }
+                lx_irq_disable();
+                return;
+            }
+        }
         /* [N5.4a] socket fd 的 write 走 TCP 发送，不是控制台 */
         {
             int sid = lx_sock_id_from_fd(r->rdi);
@@ -2049,6 +2971,29 @@ static void syscall64_linux_dispatch(struct regs *r)
         syscall_dispatch(r);
         return;
     case LX_SYS_READ:
+        /* [N5.5] pipe 读端：有数据就取，没有就睡到下一个 tick 再看 */
+        {
+            int end = 0;
+            int slot = lx_pipe_idx(task_current_fds(), (int)r->rdi, &end);
+            if (slot >= 0) {
+                if (r->rsi == 0u || !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                if (end != 0) {
+                    r->rax = (uint64_t)-22;     /* 写端不能读 */
+                    return;
+                }
+                lx_irq_enable();
+                {
+                    int n = lx_pipe_read(slot, (uint8_t *)(uintptr_t)r->rsi,
+                                         (uint32_t)r->rdx);
+                    r->rax = (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
+                }
+                lx_irq_disable();
+                return;
+            }
+        }
         /* [N5.4a] socket fd 的 read 走 TCP 接收 */
         {
             int sid = lx_sock_id_from_fd(r->rdi);
@@ -2079,6 +3024,20 @@ static void syscall64_linux_dispatch(struct regs *r)
                 return;
             }
         }
+        {
+            int tid = lx_timerfd_idx(r->rdi);
+            if (tid >= 0) {
+                if (r->rsi == 0u || !syscall_user_ptr_ok(r->rsi, 8u)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                lx_irq_enable();
+                r->rax = (uint64_t)(uint32_t)lx_timerfd_read(
+                    tid, (uint8_t *)(uintptr_t)r->rsi, (uint32_t)r->rdx);
+                lx_irq_disable();
+                return;
+            }
+        }
         r->rax = ZH_SYS_READ;
         syscall_dispatch(r);
         return;
@@ -2105,6 +3064,17 @@ static void syscall64_linux_dispatch(struct regs *r)
         }
         return;
     case LX_SYS_CLOSE:
+        /* [N5.5] pipe 端：引用计数减一，两端都关才释放槽 */
+        {
+            int end = 0;
+            int slot = lx_pipe_idx(task_current_fds(), (int)r->rdi, &end);
+            if (slot >= 0) {
+                lx_pipe_close_one(slot, end);
+                (void)file_close(task_current_fds(), ZH_MAX_FDS, (int)r->rdi);
+                r->rax = 0u;
+                return;
+            }
+        }
         /* [N5.4a] socket fd 关闭：先断 TCP，再释放 fd 表项 */
         {
             int sid = lx_sock_id_from_fd(r->rdi);
@@ -2118,6 +3088,7 @@ static void syscall64_linux_dispatch(struct regs *r)
         {
             int eid = lx_eventfd_idx(r->rdi);
             int epid = lx_epoll_idx(r->rdi);
+            int tid = lx_timerfd_idx(r->rdi);
             if (eid >= 0) {
                 g_efds[eid].used = 0;
                 g_efds[eid].count = 0u;
@@ -2127,6 +3098,13 @@ static void syscall64_linux_dispatch(struct regs *r)
             if (epid >= 0) {
                 g_epolls[epid].used = 0;
                 g_epolls[epid].n = 0;
+                r->rax = 0u;
+                return;
+            }
+            if (tid >= 0) {
+                g_tfds[tid].used = 0;
+                g_tfds[tid].expire_tick = 0u;
+                g_tfds[tid].expirations = 0u;
                 r->rax = 0u;
                 return;
             }
@@ -2189,6 +3167,15 @@ static void syscall64_linux_dispatch(struct regs *r)
     case LX_SYS_EVENTFD2:
         r->rax = linux_eventfd2(r->rdi, r->rsi);
         return;
+    case LX_SYS_TIMERFD_CREATE:
+        r->rax = linux_timerfd_create(r->rdi, r->rsi);
+        return;
+    case LX_SYS_TIMERFD_SETTIME:
+        r->rax = linux_timerfd_settime(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_TIMERFD_GETTIME:
+        r->rax = linux_timerfd_gettime(r->rdi, r->rsi);
+        return;
     case LX_SYS_POLL:
         lx_irq_enable();
         r->rax = linux_poll(r->rdi, r->rsi, r->rdx);
@@ -2219,6 +3206,13 @@ static void syscall64_linux_dispatch(struct regs *r)
         return;
     case LX_SYS_OPENAT:
         r->rax = linux_openat(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case 4u:   /* stat */
+    case 6u:   /* lstat */
+        r->rax = linux_stat_path(r->rdi, r->rsi);
+        return;
+    case 5u:   /* fstat */
+        r->rax = linux_fstat_fd(r->rdi, r->rsi);
         return;
     case LX_SYS_STATX:
         r->rax = linux_statx(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
@@ -2283,16 +3277,25 @@ static void syscall64_linux_dispatch(struct regs *r)
         return;
     }
     case LX_SYS_RT_SIGACTION:
+        r->rax = linux_rt_sigaction(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
     case LX_SYS_RT_SIGPROCMASK:
-        /* glibc 启动会装信号处理器；当前没有信号投递，先接受。 */
-        r->rax = 0u;
+        r->rax = linux_rt_sigprocmask(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_RT_SIGRETURN:
+        linux_rt_sigreturn(r);
+        return;
+    case LX_SYS_KILL:
+        r->rax = linux_kill(r->rdi, r->rsi);
+        return;
+    case LX_SYS_SIGALTSTACK:
+        r->rax = linux_sigaltstack(r->rdi, r->rsi);
         return;
     case LX_SYS_GETTID:
         r->rax = task_current_pid();
         return;
     case LX_SYS_TGKILL:
-        /* 单进程内没有需要真正投递的信号。 */
-        r->rax = 0u;
+        r->rax = linux_tgkill(r->rdi, r->rsi, r->rdx);
         return;
     case LX_SYS_ARCH_PRCTL:
         r->rax = (uint64_t)(int64_t)task_arch_prctl_current(r, r->rdi, r->rsi);
@@ -2311,8 +3314,48 @@ static void syscall64_linux_dispatch(struct regs *r)
     case LX_SYS_READLINKAT:
     case LX_SYS_PRLIMIT64:
     case LX_SYS_GETRANDOM:
-        /* glibc 会探测这些号；明确返回 -ENOSYS，让上层走回退路径。 */
-        r->rax = (uint64_t)-38;
+        r->rax = linux_getrandom(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_PRCTL:
+        r->rax = linux_prctl(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
+        return;
+    case LX_SYS_SYSINFO:
+        r->rax = linux_sysinfo(r->rdi);
+        return;
+    case LX_SYS_SCHED_GETAFFINITY:
+    case LX_SYS_SCHED_SETAFFINITY:
+        r->rax = (r->rax == LX_SYS_SCHED_SETAFFINITY)
+                     ? 0u
+                     : linux_sched_getaffinity(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_CLOCK_GETRES:
+        r->rax = linux_clock_getres(r->rdi, r->rsi);
+        return;
+    case LX_SYS_NANOSLEEP:
+        lx_irq_enable();
+        r->rax = linux_nanosleep(r->rdi, r->rsi);
+        lx_irq_disable();
+        return;
+    case LX_SYS_CLOCK_NANOSLEEP:
+        lx_irq_enable();
+        r->rax = linux_clock_nanosleep(r->rdi, r->rsi, r->rdx, r->r10);
+        lx_irq_disable();
+        return;
+    case LX_SYS_FACCESSAT:
+    case LX_SYS_FACCESSAT2:
+        /* glibc 2.35 先试 faccessat2(439)，没实现才回退 faccessat(269)。直接两条都接。 */
+        r->rax = linux_faccessat(r->rdi, r->rsi, r->rdx, r->r10);
+        return;
+    case LX_SYS_DUP3:
+        r->rax = linux_dup3(r->rdi, r->rsi, r->rdx);
+        return;
+    case LX_SYS_PIPE2:
+        r->rax = linux_pipe2(r->rdi, r->rsi);
+        return;
+    case LX_SYS_PPOLL:
+        lx_irq_enable();
+        r->rax = linux_ppoll(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
+        lx_irq_disable();
         return;
     case LX_SYS_RSEQ:
         /* 明确说“没有 rseq”，让 glibc 走无 rseq 的回退路径，而不是假装支持却不在切换时修。 */

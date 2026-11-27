@@ -1,6 +1,7 @@
 /* cmd_ramfs.c - 基于 ramfs 的七个命令：ls / cd / pwd / cat / mkdir / touch / rm。
  * 命令表在 commands.c 末尾追加，行为和颜色按任务要求来，既有命令一行没动。 */
 
+#include <stdbool.h>
 #include "shell.h"    /* SHELL_CONTINUE / sh_println / err / warn / 输出宏 */
 #include "vga.h"      /* vga_print / vga_putchar / enum vga_color */
 #include "../fs/ramfs.h"  /* ramfs 接口与错误码 */

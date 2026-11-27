@@ -1,0 +1,76 @@
+zh_OS 1.0 · N5.5（含 N5.5b）下载与运行说明
+==========================================
+
+一、下载
+--------
+ISO（BIOS + UEFI 双启动）：
+  https://aka.doubaocdn.com/s/GVU1rtU4ZR  ← 旧链接，以本次上传为准（见消息里的新链接）
+  大小：10,407,936 字节
+  MD5：b2def07926577b7af915f40ed54535c9
+
+补丁（相对 11-27 早上那版源码，含 N5.4d + N5.5 + N5.5b）：
+  见消息里的 patch 链接
+
+二、QEMU（Windows PowerShell）
+----------------------------
+  qemu-system-x86_64 -cdrom zh_OS-1.0.iso -m 512 -vga std
+
+三、VirtualBox
+--------------
+  1. 新建虚拟机：Linux / Other Linux (64-bit)，内存 512MB
+  2. 光驱挂 zh_OS-1.0.iso，光盘优先启动
+  3. 启动
+
+  登录名 root，密码 zh；或登录名 zh，密码 zh。
+
+四、开机后先跑这几条
+--------------------
+  elf minitest       N5.5 getrandom/prctl/affinity/sysinfo/getres/sleep/
+                     faccessat/dup3/ppoll/pipe2 + epoll 等 pipe
+                     期望末行 "N5.5 PASS: startup syscalls + pipe2 + epoll pipe wakeup"
+
+  elf sigtest        N5.4d 信号投递 + rt_sigreturn
+  elf timerfdtest    N5.4d timerfd 单次/周期/解除 + epoll
+  elf eventtest      N5.4c epoll + eventfd（DNS 项无服务器会 SKIP）
+  elf so             N4.2b2b2 真 ld.so 加载动态 glibc
+  elf mmapbig        N5.2d 16TB 高区 + 按需页 + mprotect + munmap
+  elf ptest          N5.5b pthread 栈尺寸取证（见第六节）
+
+五、这一版做了什么
+------------------
+  N5.4d  timerfd(283/286/287) + 真信号：rt_sigaction / rt_sigprocmask / kill /
+         tgkill / sigaltstack / rt_sigreturn，按 Linux rt_sigframe 构造；
+         syscall 返回路径也查信号（glibc 的 kill 走 syscall 指令）。
+  N5.5   getrandom / prctl / sched_getaffinity / sysinfo / clock_getres /
+         nanosleep / clock_nanosleep / faccessat(269)+faccessat2(439) /
+         dup3 / ppoll / pipe2（4×4KB 环形缓冲，epoll 能等 pipe）。
+  N5.5b  两件事：
+         1) 修掉 task_fault() 里"按用户区地址就解引用"的诊断代码——用户区不是全映射，
+            以前用户进程一崩就可能把内核自己打成 KERNEL PANIC 整机 halt；现在先查页表，
+            只杀那一个任务。
+         2) 新增 `elf ptest` 取证工具。
+
+六、已知问题（重要）
+--------------------
+  1. **这台云构建机上 glibc pthread 起不来**：`elf pthread` / `elf pthreadbig` 在
+     pthread_create 里 #PF，进程被 kill（不会再打崩整机了）。用 N5.4c 基线重编同样崩，
+     所以不是这一轮引入的回归，是这台 Ubuntu 22.04 上 libc 行为 + 我们还缺
+     getrlimit/prlimit64 的组合。`elf ptest` 显示：attr 默认栈 2MB、pin 8MB mmap 两端可写。
+     **本机 WSL 在 N5.2 时是 PASS 的**，回本机重编后请第一件事跑 `elf pthread` 复验；
+     若本机 PASS，就说明只是云构建差异，接着补 prlimit64 让两边一致。
+  2. eventtest 的 UDP/DNS 检查需要宿主起 DNS 服务，没有就 SKIP，不算失败。
+  3. 信号：sa_mask 只存不生效；SIGSEGV 等同步异常还不走真信号。
+  4. 管道固定 4×4KB，无 O_NONBLOCK / splice；ppoll 的 sigmask 被忽略；
+     clock_nanosleep 只支持相对时间；计时精度 10ms。
+  5. 没有真实磁盘驱动，文件都在 ramfs / ISO 里。
+
+七、回本机后怎么合并
+--------------------
+  WSL 里：
+    cd /mnt/c/Users/ZHangHaoJun/Desktop/zh_OS
+    patch -p3 < n5_5_cloud.patch
+    ./build.sh
+  然后：
+    build/qemu_syscall64.py（root）
+    build/vbox_syscall64.ps1
+  并补拍 N5.4d / N5.5 的 VirtualBox 截图，双环境才算交付。
