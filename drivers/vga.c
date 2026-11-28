@@ -51,7 +51,10 @@ static void com1_putchar(char c)
     if (g_com1_state < 0) {
         return;
     }
-    guard = 200000;
+    /* [N6] 这里必须"宁可丢字符也不能停"：FIFO 满的时候 THRE 会一直不置位，
+     * 早先写的 200000 次轮询在 -serial file: 下能把一次输出拖到几百毫秒，
+     * chrome 跑到一半看起来就像整机卡死。给 64 次机会，等不到就直接写。 */
+    guard = 64;
     while ((inb_com1(COM1_PORT + 5u) & 0x20u) == 0u && guard > 0) {
         --guard;
     }

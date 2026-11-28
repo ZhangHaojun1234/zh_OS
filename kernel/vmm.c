@@ -5,6 +5,7 @@
 #include "paging.h"
 #include "../mm/phys.h"
 #include "../mm/heap.h"
+#include "../fs/ramfs.h"
 #include "../shell/shell.h"
 
 /*
@@ -620,6 +621,18 @@ static int vmm_high_fault(vmm_space_t *s, uint64_t va, uint64_t err)
 static vmm_file_reader_t g_file_reader;
 static uint32_t g_file_faults;
 
+/* [N6] 文件缺页取证开关：chrome 卡在 ATA 时，最后一条 syscall 是 mmap/mprotect，
+ * 但 RIP 落在 ata_delay_400ns，说明某次缺页被当成"文件页"去读盘了。
+ * 打开这个开关，前 12 次文件缺页会把 cr2 / VMA 区间 / 文件偏移打到屏幕上。 */
+static int g_fault_dbg;
+static uint32_t g_fault_dbg_lines;
+
+void vmm_fault_dbg_set(int on)
+{
+    g_fault_dbg = (on != 0) ? 1 : 0;
+    g_fault_dbg_lines = 0u;
+}
+
 uint32_t vmm_file_fault_count(void)
 {
     return g_file_faults;
@@ -770,6 +783,24 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     if (v == (vmm_file_vma_t *)0) {
         return 0;
     }
+    if (g_fault_dbg != 0 && g_fault_dbg_lines < 12u) {
+        ++g_fault_dbg_lines;
+        sh_print(SH_PLAIN, "  [vmm ff] cr2=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)va);
+        sh_print(SH_PLAIN, " vma=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)v->va);
+        sh_print(SH_PLAIN, " off=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)v->file_off);
+        sh_print(SH_PLAIN, " err=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)err);
+        sh_print(SH_PLAIN, " node=");
+        if (v->node != (void *)0) {
+            sh_print(SH_PLAIN, ((ramfs_node_t *)v->node)->name);
+        } else {
+            sh_print(SH_PLAIN, "?");
+        }
+        sh_newline();
+    }
     pt = vmm_pte_page(s, va, 1);
     if (pt == (uint64_t *)0) {
         return 0;
@@ -866,6 +897,20 @@ int vmm_page_fault(uint64_t va, uint64_t err)
 {
     vmm_space_t *space;
     int fixed;
+    static uint32_t total_faults;
+
+    ++total_faults;
+    if (g_fault_dbg != 0 && (total_faults % 1000u) == 0u) {
+        sh_print(SH_PLAIN, "  [vmm pf] n=");
+        sh_print_u32(SH_PLAIN, total_faults);
+        sh_print(SH_PLAIN, " cr2=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)va);
+        sh_print(SH_PLAIN, " err=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)err);
+        sh_print(SH_PLAIN, " freeframes=");
+        sh_print_u32(SH_PLAIN, (uint32_t)phys_free_frame_count());
+        sh_newline();
+    }
 
     space = vmm_current_space_ptr();
     if (space == (vmm_space_t *)0) {
@@ -888,7 +933,18 @@ int vmm_page_fault(uint64_t va, uint64_t err)
     if (fixed != 0) {
         return fixed;
     }
-    return vmm_demand_fault_here(space, va, err);
+    fixed = vmm_demand_fault_here(space, va, err);
+    if (fixed == 0 && g_fault_dbg != 0 && g_fault_dbg_lines < 24u) {
+        ++g_fault_dbg_lines;
+        sh_print(SH_PLAIN, "  [vmm nf] cr2=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)va);
+        sh_print(SH_PLAIN, " err=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)err);
+        sh_print(SH_PLAIN, " freeframes=");
+        sh_print_u32(SH_PLAIN, (uint32_t)phys_free_frame_count());
+        sh_newline();
+    }
+    return fixed;
 }
 
 /* [N3] 匿名堆区：只登记按需页，第一次访问才真分配帧。 */

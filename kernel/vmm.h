@@ -176,6 +176,7 @@ int vmm_file_map(vmm_space_t *s, uint64_t va, uint64_t len, void *node,
                  uint64_t file_off, int writable);
 int vmm_file_unmap(vmm_space_t *s, uint64_t va, uint64_t len);
 uint32_t vmm_file_fault_count(void);
+void vmm_fault_dbg_set(int on);   /* [N6] 打印前 12 次文件缺页的 VMA 信息 */
 
 uint64_t vmm_probe(const vmm_space_t *s, uint64_t va);
 

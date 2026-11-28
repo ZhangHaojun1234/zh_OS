@@ -1656,11 +1656,14 @@ static int run_chrome(int do_run){
      * 内核会在 sched_tick 里把最后 20 条系统调用打出来，用来判断它到底
      * 卡在哪个等待上（futex / epoll / read / clone）。 */
     syscall64_set_verbose(0);   /* 关掉逐条 mmap/open 打印：它会把启动拖慢一个数量级 */
+    vmm_fault_dbg_set(1);       /* [N6] 取证：哪一次缺页被当成文件页去读盘 */
     syscall64_set_trace(1);
     syscall64_set_linux_abi(1);
     task_watchdog_set(1);
     syscall64_idle_watchdog_set(1);
+    err("cr: entering task_run_all now");
     task_run_all();
+    err("cr: task_run_all returned");
     syscall64_idle_watchdog_set(0);
     task_watchdog_set(0);
     syscall64_set_linux_abi(0);

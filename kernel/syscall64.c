@@ -747,6 +747,21 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         if (va == 0u) {
             return (uint64_t)-1;
         }
+        /* [N6] 大文件映射取证：chrome 会 mmap 上百 MB 的文件，预拷贝是逐页读盘，
+         * 打一行就能看出卡在哪一次、还剩多少物理帧。 */
+        if (len >= (4u << 20)) {
+            sh_print(SH_PLAIN, "  [big mmap] ");
+            sh_print(SH_PLAIN, node->name);
+            sh_print(SH_PLAIN, " len=0x");
+            sh_print_u32(SH_PLAIN, (uint32_t)len);
+            sh_print(SH_PLAIN, " off=0x");
+            sh_print_u32(SH_PLAIN, (uint32_t)off);
+            sh_print(SH_PLAIN, " file=0x");
+            sh_print_u32(SH_PLAIN, (uint32_t)size);
+            sh_print(SH_PLAIN, " freeframes=");
+            sh_print_u32(SH_PLAIN, (uint32_t)phys_free_frame_count());
+            sh_newline();
+        }
         /* [N6] 这里曾经试过"大文件走按需"，但 ld.so 拿 MAP_FIXED 把同一个 .so
          * 的多个段拼在它自己算出来的基址上，和按需登记的 file VMA 一重叠，
          * 缺页就从错误的文件偏移取页——.gnu.hash 被读坏之后 ld.so 会在
@@ -759,6 +774,19 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
          * 清掉已有页（或反过来保留旧页），第一次访问读到的就是别的段的文件
          * 偏移，进程直接跑飞（实测 cr2=0 或 cr2=0x40040358）。文件页按需留给
          * ELF 装载路径（elf.c 的 elf_load_at），那条路没有 MAP_FIXED 复用。 */
+        /* [N6] 超过 8MB 的文件映射只登记 VMA，不预拷贝。
+         * chrome 会 mmap 上百 MB 的镜像段：逐页预拷贝等于把整份文件从 PIO 盘上
+         * 读一遍，一次 mmap 就卡几十秒，而这段时间在 syscall 里 IF=0，PIT 不响，
+         * 看门狗一行都打不出来——整机看起来就是死机。
+         * 已经存在的 PTE 不动（elf_load_at 预装的主程序段都还在），所以不会重演
+         * N6.1 那次"按需把已映射页按错的文件偏移重填"的事故：只有真正缺页的
+         * 地址才会走到 vmm_file_fault。 */
+        if (len > (8u << 20)) {
+            if (vmm_file_map(sp, va, len, (void *)node, off, writable) == 0) {
+                return va;
+            }
+            /* VMA 表满（24 条）：退回老路，慢但正确 */
+        }
         {
             uint64_t pages2 = (len + VMM_PAGE_SIZE - 1u) / VMM_PAGE_SIZE;
             uint64_t k2;
@@ -3607,9 +3635,25 @@ static uint64_t linux_brk(uint64_t new_break)
     return vmm_heap_brk(sp, new_break);
 }
 
+/* [N6] 卡死取证用的"当前系统调用"快照。系统调用入口写、出口清。
+ * 为什么还要这个：chrome 卡住时 PIT 不响、看门狗一行都打不出来，屏幕上什么都没有；
+ * 但 QEMU monitor 可以直接 xp 这几个全局量，读出它最后进的是哪个 syscall。
+ * 加 ~0 表示"当前不在任何 syscall 里"（也就是卡在内核别的地方）。 */
+uint64_t g_cur_sys_nr = 0xFFFFFFFFFFFFFFFFull;
+uint64_t g_cur_sys_rip;
+uint64_t g_cur_sys_a;
+uint64_t g_cur_sys_b;
+uint64_t g_cur_sys_seq;
+
 /* Linux ABI 分发：只覆盖 N1.3 需要的五个号，其余仍回落到 zh_OS 私有号。 */
 static void syscall64_linux_dispatch(struct regs *r)
 {
+    g_cur_sys_nr = r->rax;
+    g_cur_sys_rip = r->rip;
+    g_cur_sys_a = r->rdi;
+    g_cur_sys_b = r->rsi;
+    ++g_cur_sys_seq;
+
     if (g_lx_trace_on != 0) {
         lx_trace_ent_t *e = &g_lx_trace[g_lx_trace_pos];
         e->nr = r->rax;
@@ -4232,10 +4276,11 @@ void syscall64_dispatch(struct regs *r)
     if (g_linux_abi != 0) {
         uint32_t slot = g_lx_trace_pos;
         syscall64_linux_dispatch(r);
-        if (g_lx_trace_on != 0) {
-            g_lx_trace[slot].ret = r->rax;
-        }
-        return;
+    if (g_lx_trace_on != 0) {
+        g_lx_trace[slot].ret = r->rax;
+    }
+    g_cur_sys_nr = 0xFFFFFFFFFFFFFFFFull;   /* 出了 syscall，标记"不在 syscall 里" */
+    return;
     }
     syscall_dispatch(r);
 }
