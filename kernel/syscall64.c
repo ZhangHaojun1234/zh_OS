@@ -179,6 +179,20 @@ static lx_trace_ent_t g_lx_trace[LX_TRACE_MAX];
 static uint32_t g_lx_trace_pos;
 static uint32_t g_lx_trace_count;
 static int g_lx_trace_on;
+/* [N6] 逐条打印 mmap/open 的开关。它和 trace 分开：trace 只往环形缓冲里记
+ * 号，几乎零成本；逐条打印要写 VGA，加载 44 个库（每个库 3 个 mmap）时
+ * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
+static int g_lx_verbose;
+
+void syscall64_set_verbose(int on)
+{
+    g_lx_verbose = (on != 0) ? 1 : 0;
+}
+
+int syscall64_verbose_on(void)
+{
+    return g_lx_verbose;
+}
 
 void syscall64_set_trace(int on)
 {
@@ -592,7 +606,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
     vmm_space_t *sp;
     (void)addr;
 
-    if (g_lx_trace_on != 0) {
+    if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx mmap] addr=");
         sh_print_u32(SH_PLAIN, (uint32_t)addr);
         sh_print(SH_PLAIN, " len=");
@@ -697,7 +711,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
             return (uint64_t)-1;
         }
         size = node->size;
-        if (g_lx_trace_on != 0) {
+        if (g_lx_verbose != 0) {
             sh_print(SH_PLAIN, "  [lx mmap file] size=");
             sh_print_u32(SH_PLAIN, (uint32_t)size);
             sh_print(SH_PLAIN, " heap_top=");
@@ -725,7 +739,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                 va = vmm_high_alloc(sp, len, 0x3u);  /* 大文件映射上高区 */
             }
         }
-        if (g_lx_trace_on != 0) {
+        if (g_lx_verbose != 0) {
             sh_print(SH_PLAIN, " va=");
             sh_print_u32(SH_PLAIN, (uint32_t)va);
             sh_newline();
@@ -783,7 +797,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
 static uint64_t linux_munmap(uint64_t va, uint64_t len)
 {
     vmm_space_t *sp = vmm_current_space_ptr();
-    if (g_lx_trace_on != 0) {
+    if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx munmap] va=");
         sh_print_u32(SH_PLAIN, (uint32_t)va);
         sh_print(SH_PLAIN, " len=");
@@ -870,7 +884,7 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
         return (uint64_t)-1;
     }
-    if (g_lx_trace_on != 0) {
+    if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx open] ");
         sh_println(SH_PLAIN, path);
     }
@@ -1090,7 +1104,7 @@ static uint64_t linux_newfstatat(uint64_t dirfd, uint64_t path_ptr,
     if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
         return (uint64_t)-1;
     }
-    if (g_lx_trace_on != 0) {
+    if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx stat] ");
         sh_println(SH_PLAIN, path);
     }
@@ -1971,10 +1985,58 @@ static uint16_t lx_fd_revents(int fd, uint16_t events)
     return revents;
 }
 
+/* [N6] 空闲看门狗。
+ * 为什么不用 sched_tick 的 tick 计数：chrome 卡住的时候实测 IRQ0 并没有在
+ * 抬 tick（90 秒里 g_watch_total 连 500 都没到，看门狗一行没打）。所以这里
+ * 换成 rdtsc —— 它不需要任何中断，哪怕 PIC 那边 IRQ0 被关了也照样走。
+ * 每约 4 秒打一次最近 20 条系统调用，累计 30 秒就把整批任务收掉回 shell。 */
+static uint64_t g_idle_tsc0;
+static uint64_t g_idle_tsc_last;
+static int g_idle_dumps;
+static int g_idle_wd_on;
+
+#define LX_TSC_4S   12000000000ull     /* 按 ~3GHz 估，只做量级约束 */
+#define LX_TSC_30S  90000000000ull
+
+static uint64_t lx_tsc_now(void)
+{
+    uint32_t lo;
+    uint32_t hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+void syscall64_idle_watchdog_set(int on)
+{
+    g_idle_wd_on = (on != 0) ? 1 : 0;
+    g_idle_tsc0 = 0u;
+    g_idle_tsc_last = 0u;
+    g_idle_dumps = 0;
+}
+
 /* 等下一个时间片：开中断 + hlt，把 CPU 真正让出去。
  * 纯自旋会把单核跑满，而 Chromium 的 epoll_wait 是常驻的，必须先解决这个。 */
 static void lx_idle_tick(void)
 {
+    if (g_idle_wd_on != 0) {
+        uint64_t now = lx_tsc_now();
+        if (g_idle_tsc0 == 0u) {
+            g_idle_tsc0 = now;
+            g_idle_tsc_last = now;
+        }
+        if (now - g_idle_tsc_last > LX_TSC_4S) {
+            g_idle_tsc_last = now;
+            if (g_idle_dumps < 8) {
+                ++g_idle_dumps;
+                err("idle 4s: last syscalls nr/rip:");
+                syscall64_trace_dump();
+            }
+        }
+        if (now - g_idle_tsc0 > LX_TSC_30S) {
+            err("idle watchdog: 30s stuck, killing all tasks");
+            task_kill_all();
+        }
+    }
     __asm__ volatile("sti; hlt" ::: "memory");
 }
 
@@ -1985,13 +2047,19 @@ static uint64_t linux_poll(uint64_t fds, uint64_t nfds, uint64_t timeout_ms)
     uint64_t deadline;
 
     if (nfds == 0u) {
-        /* 纯 sleep：按 10ms 粒度自旋 */
+        /* 纯 sleep（poll(NULL,0,ms) / base::Sleep 就走这条）。
+         * [N6] 这里原来是个空转的 while(pit_get_ticks()<=wait_end){}，
+         * 但系统调用入口已经 cli，PIT 中断根本进不来 → pit_get_ticks 永远不增长
+         * → 死循环且 IF=0。chrome 在启动后第一次 Sleep 就卡死在这里，
+         * 表现就是不输出、tick 不再走、看门狗一行也打不出来。
+         * 必须用 lx_idle_tick()：它 sti; hlt，让出 CPU 又让 tick 继续。 */
         uint64_t wait_end;
         if (infinite) {
             return 0u;
         }
         wait_end = pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u;
         while (pit_get_ticks() <= wait_end) {
+            lx_idle_tick();
         }
         return 0u;
     }
@@ -3475,12 +3543,15 @@ static uint64_t linux_mprotect(uint64_t va, uint64_t len, uint64_t prot)
         ml->addr = va; ml->len = len; ml->prot = prot; ml->flags = 0xDEADu;
         ml->fd = 0u; ml->off = 0u; ml->ret = 0u; ml->htop = 0u;
     }
-    int writable;
-    if (sp == (vmm_space_t *)0) {
-        return (uint64_t)-1;
-    }
-    writable = ((prot & 0x2u) != 0u) ? 1 : 0;
-    return (vmm_protect_range(sp, va, len, writable) == 0) ? 0u : (uint64_t)-1;
+    (void)sp;
+    /* [N6] mprotect 现在只记不改，一律返回 0。
+     * 原因：chrome 启动时会把它保留的大段堆按区间 mprotect(PROT_NONE) 再逐块
+     * mprotect(PROT_READ|WRITE) 回来（PartitionAlloc 的 decommit/recommit，
+     * 实测是 0x60ee2000 一路降到 0x60003000 的几百次调用）。我们的页表本来
+     * 就没有真正按页区分 R/W，真按 PROT_NONE 清掉 PAGE_WRITABLE 只会换来
+     * 一串写保护缺页，而缺页处理路径并不会把页还回去。所以这里把它当"提示"
+     * 吞掉：内存该在还在，该写还能写，语义上对用户态是超集，不会更差。 */
+    return 0u;
 }
 
 /* [N5.3] wait4(pid, status, options, rusage)：glibc fork()/waitpid() 的必需项。

@@ -40,6 +40,9 @@ void syscall64_tls_test(void);
 
 /* [N4.2b2b2] 动态链接调试：最近 64 条 Linux syscall 的环形缓冲。 */
 void syscall64_set_trace(int on);
+void syscall64_set_verbose(int on);   /* [N6] 逐条打印 mmap/open，慢，默认关 */
+int syscall64_verbose_on(void);
+void syscall64_idle_watchdog_set(int on);   /* [N6] rdtsc 空闲看门狗 */
 void syscall64_trace_dump(void);
 void syscall64_mmap_log_reset(void);
 void syscall64_mmap_dump(void);

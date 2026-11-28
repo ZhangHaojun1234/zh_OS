@@ -2031,10 +2031,22 @@ void sched_tick(struct regs *r)
      * （我们的 timerfd/socket 事件源还不全），就会永远停在 lx_idle_tick 的
      * hlt 上，task_run_all 不返回、shell 拿不回来，整机看起来就是死机。
      * 跑过 30 秒（3000 tick）就把它标死，走和异常退出一样的路径切回 shell。 */
-    if (g_watch_on != 0 && cur->ticks > 3000u) {
-        cur->state = TASK_DEAD;
-        cur->exit_code = -2;
-        cur->term_sig = 0u;
+    /* 注意用的是全局 tick（g_watch_total），不是 cur->ticks：时间片一切换
+     * cur->ticks 就归零，按它算永远等不到阈值——上一版就是这么失效的。 */
+    if (g_watch_on != 0 && g_watch_total > 3000u) {
+        int k;
+        err("chrome timeout: 30s reached, killing all tasks; last syscalls:");
+        syscall64_trace_dump();
+        /* [N6] 只杀当前任务是不够的：chrome 会 fork/clone 出子进程，
+         * 父进程被杀之后子进程还在继续装库，shell 照样拿不回来。这里的
+         * 任务全部是这次 run_chrome 里 task_reset 之后建的，整批收掉。 */
+        for (k = 0; k < (int)TASK_MAX; ++k) {
+            if (g_tasks[k].state != TASK_FREE) {
+                g_tasks[k].state = TASK_DEAD;
+                g_tasks[k].exit_code = -2;
+                g_tasks[k].term_sig = 0u;
+            }
+        }
         schedule_away();
     }
 
@@ -2121,6 +2133,25 @@ static void schedule_away(void)
     for (;;) {
         __asm__ volatile("cli; hlt");
     }
+}
+
+/* [N6] 把当前这批任务整批收掉并回 shell。给"事件循环卡死"的兜底用：
+ * chrome 会 fork/clone 出子进程，只杀当前那一个是不够的，父进程没了子进程
+ * 还在继续装库，shell 照样拿不回来。调用点（syscall64 的空闲看门狗）已经把
+ * 全部任务限定在 task_reset 之后，所以这里可以无差别清。
+ * schedule_away 是 noreturn，走了就不再回来。 */
+void task_kill_all(void)
+{
+    int k;
+
+    for (k = 0; k < (int)TASK_MAX; ++k) {
+        if (g_tasks[k].state != TASK_FREE) {
+            g_tasks[k].state = TASK_DEAD;
+            g_tasks[k].exit_code = -2;
+            g_tasks[k].term_sig = 0u;
+        }
+    }
+    schedule_away();
 }
 
 /* [M7] 子进程结束（正常退出或被异常杀掉）时叫醒父进程。做法是直接把返回值写进父进程

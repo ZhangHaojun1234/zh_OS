@@ -1499,7 +1499,7 @@ static const char *const g_chrome_argv[] = {
     "data:text/html,<h1>zh_OS</h1>",
 };
 
-static int run_chrome(void){
+static int run_chrome(int do_run){
     int n;
     ramfs_node_t *mainn;
     ramfs_node_t *interp;
@@ -1641,17 +1641,40 @@ static int run_chrome(void){
         }
     }
 
-    /* [N6] 这里暂时只做装载 + 布局校验，不把它跑起来。
-     * 实测 chrome 已经能过 ld.so、进到 BrowserMain 的事件循环，但事件循环里
-     * epoll_wait(-1) 等的是 timerfd/socket 事件，我们的内核事件源还不全，
-     * 它会永远停在 lx_idle_tick 的 hlt 上，shell 拿不回来 —— 表现就是整机卡死。
-     * 内核侧的 tick 超时回收也还没验证通过，所以先不让它跑：`elf ch` 现在
-     * 只打印装载结果并立刻返回，保证下载下来的人不会被卡住。 */
-    sh_print(SH_PLAIN, "  note              : loaded only, run disabled (see docs)\n");
-    sh_print(SH_PLAIN, "  filefaults        : ");
-    sh_print_u32(SH_PLAIN, vmm_file_fault_count());
-    sh_newline();
+    if (do_run == 0) {
+        /* 默认 `elf ch` 只装不跑：chrome 进事件循环后等不到事件会停在 hlt 上，
+         * 30 秒的 tick 回收还在验证，先保证下载的人不会整机卡死。 */
+        sh_print(SH_PLAIN, "  note              : loaded only; use 'elf cr' to actually run it\n");
+        sh_print(SH_PLAIN, "  filefaults        : ");
+        sh_print_u32(SH_PLAIN, vmm_file_fault_count());
+        sh_newline();
+        syscall64_set_linux_abi(0);
+        return SHELL_CONTINUE;
+    }
+
+    /* `elf cr`：真跑。带上 syscall 环形 trace，一旦 30 秒超时被杀，
+     * 内核会在 sched_tick 里把最后 20 条系统调用打出来，用来判断它到底
+     * 卡在哪个等待上（futex / epoll / read / clone）。 */
+    syscall64_set_verbose(0);   /* 关掉逐条 mmap/open 打印：它会把启动拖慢一个数量级 */
+    syscall64_set_trace(1);
+    syscall64_set_linux_abi(1);
+    task_watchdog_set(1);
+    syscall64_idle_watchdog_set(1);
+    task_run_all();
+    syscall64_idle_watchdog_set(0);
+    task_watchdog_set(0);
     syscall64_set_linux_abi(0);
+
+    t = task_lookup((uint32_t)pid);
+    sh_print(SH_PLAIN, "  after run         : state=");
+    sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+    sh_print(SH_PLAIN, " exit=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+    sh_print(SH_PLAIN, " faults=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+    sh_newline();
+    syscall64_trace_dump();
+    syscall64_set_trace(0);
     return SHELL_CONTINUE;
 }
 
@@ -1783,7 +1806,10 @@ int cmd_elf(int argc, char **argv)
     /* `elf parse`：只解析不装载。目的很实际 ， VGA 文本只有 25 行，
      * 完整流程的输出会把"解析"那一段滚出屏幕，单独跑一次才看得见。 */
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'c' && argv[1][1] == 'h') {
-        return run_chrome();        /* [ADD] N6：elf ch 装载 chrome-headless-shell */
+        return run_chrome(0);       /* [ADD] N6：elf ch 只装载 chrome-headless-shell */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'c' && argv[1][1] == 'r') {
+        return run_chrome(1);       /* [ADD] N6：elf cr 真跑（30s 后自动收回） */
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'd' && argv[1][1] == '2') {
         return run_dy2();           /* [ADD] N6：elf d2 隔离实验（同通路的小程序） */

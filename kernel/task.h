@@ -362,6 +362,7 @@ void sched_tick(struct regs *r);
 /* [N6] 临时看门狗：打开后每 500 个 tick 打印一次当前任务的用户态 RIP，
  * 最多 20 行。只在跑 chrome 这种长时间不返回的程序时打开。 */
 void task_watchdog_set(int on);
+void task_kill_all(void);   /* [N6] 整批收掉当前任务并回 shell（noreturn 语义） */
 
 /* sys_exit：把当前任务标成 DEAD，然后切到下一个任务（不返回）。 */
 void task_exit(int code) __attribute__((noreturn));

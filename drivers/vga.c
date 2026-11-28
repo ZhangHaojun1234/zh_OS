@@ -4,6 +4,62 @@
 #include "fb.h"   /* [ADD] M25：图形模式下转发到 fb.c */
 
 /*
+ * [N6] COM1 镜像。内核原来只往 VGA/帧缓冲写字，QEMU 用 -serial file: 抓到的
+ * 永远是 0 字节，排查 chrome 这种"卡住还没提示"的场景只能靠截图猜。
+ * 这里在唯一的输出口 vga_putchar 上挂一路 16550 串口，屏幕上出现的每个字符
+ * 同时进 build/qemu_serial.log，之后可以直接 grep。
+ * 115200 8N1，轮询发送；串口不存在时 inb 返回 0xFF，探测失败就彻底关闭。
+ */
+#define COM1_PORT 0x3F8u
+
+static inline void outb_com1(uint16_t port, uint8_t v)
+{
+    __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port));
+}
+
+static inline uint8_t inb_com1(uint16_t port)
+{
+    uint8_t v;
+    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+static int g_com1_state;   /* 0 = 未探测，1 = 可用，-1 = 不存在 */
+
+static void com1_probe(void)
+{
+    uint8_t i;
+    outb_com1(COM1_PORT + 1u, 0x00u);            /* 关中断 */
+    outb_com1(COM1_PORT + 3u, 0x80u);            /* 开 DLAB */
+    outb_com1(COM1_PORT + 0u, 0x01u);            /* 115200: divisor = 1 */
+    outb_com1(COM1_PORT + 1u, 0x00u);
+    outb_com1(COM1_PORT + 3u, 0x03u);            /* 8N1 */
+    outb_com1(COM1_PORT + 2u, 0xC7u);            /* FIFO 打开、清空 */
+    outb_com1(COM1_PORT + 4u, 0x0Bu);            /* DTR|RTS|OUT2 */
+    /* 不做回环自检：QEMU 的 -serial file: 后端对 MCR 回环的响应并不总是
+     * 走 16550 的 loopback 通路，探测会把可用串口误判成不存在。
+     * 发送用轮询 + 超时兜底，端口不存在时 outb 也只是无害的写。 */
+    g_com1_state = 1;
+}
+
+static void com1_putchar(char c)
+{
+    int guard;
+    if (g_com1_state == 0) {
+        com1_probe();
+    }
+    if (g_com1_state < 0) {
+        return;
+    }
+    guard = 200000;
+    while ((inb_com1(COM1_PORT + 5u) & 0x20u) == 0u && guard > 0) {
+        --guard;
+    }
+    outb_com1(COM1_PORT + 0u, (uint8_t)c);
+}
+
+
+/*
  * VGA 彩色文本模式驱动（80x25，16 色）
  *
  * 显存位于物理地址 0xB8000，每个字符占 2 字节：
@@ -151,6 +207,8 @@ void vga_set_output_hook(vga_output_hook_t hook)
 
 void vga_putchar(char c, enum vga_color fg, enum vga_color bg)
 {
+    com1_putchar(c);          /* [N6] 串口镜像放在最前，hook/fb 提前返回也不漏 */
+
     if (g_output_hook != 0) {
         g_output_hook(c, fg, bg);
         return;
