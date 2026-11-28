@@ -183,6 +183,7 @@ static int g_lx_trace_on;
  * 号，几乎零成本；逐条打印要写 VGA，加载 44 个库（每个库 3 个 mmap）时
  * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
 static int g_lx_verbose;
+static int g_fstat_lines;      /* [N6] fstat 取证行的上限计数器 */
 
 void syscall64_set_verbose(int on)
 {
@@ -1224,6 +1225,18 @@ static uint64_t linux_fstat_fd(uint64_t fd, uint64_t st_ptr)
         st.st_blksize = 4096u;
     } else {
         lx_stat_fill(&st, (ramfs_node_t *)node);
+        /* [N6] ld.so 报 "file too short" 时看这一行：我们报给它的 st_size 对不对 */
+        if (g_lx_verbose != 0 && g_fstat_lines < 30) {
+            ++g_fstat_lines;
+            sh_print(SH_PLAIN, "  [lx fstat] fd=");
+            sh_print_u32(SH_PLAIN, (uint32_t)fd);
+            sh_print(SH_PLAIN, " name=");
+            sh_print(SH_PLAIN, (node != (void *)0)
+                                   ? ((ramfs_node_t *)node)->name : "?");
+            sh_print(SH_PLAIN, " size=");
+            sh_print_u32(SH_PLAIN, (uint32_t)st.st_size);
+            sh_newline();
+        }
     }
     if (syscall_copy_to_user(st_ptr, (const uint8_t *)(const void *)&st,
                              sizeof(st)) != 0) {
@@ -3788,13 +3801,16 @@ static void syscall64_linux_dispatch(struct regs *r)
         syscall_dispatch(r);
         return;
     case LX_SYS_READ:
-        /* [N6] stdin 直接 EOF。
-         * 实测：chrome-headless-shell 会进交互模式从 stdin 读 CDP 命令，
-         * 我们的内核把这次读悬在那里，整机就停在 hlt 上，必须按一个键才继续。
-         * 这里给 fd 0 直接回 0（EOF），让它读到"没有输入"自己往下走。 */
+        /* [N6] stdin 直接 EOF，但只针对"fd 0 根本没被打开"这种情况。
+         * 坑：chrome 的 fd 表里 0/1/2 是空的，它 open 出来的第一个文件会拿到 fd 0。
+         * 上一版不看表项直接把 0 一律当 stdin 返回 0，结果 ld.so 读自己的 .so
+         * 也拿到 0 字节，报 "file too short" —— 所以这里必须先查 fd 表。 */
         if (r->rdi == 0u) {
-            r->rax = 0u;
-            return;
+            void *n0 = (void *)0;
+            if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, 0, &n0) == ZH_FD_FREE) {
+                r->rax = 0u;
+                return;
+            }
         }
         /* [N6] 伪设备读：/dev/null 回 0，/dev/zero 回全零，/dev/urandom 回随机字节 */
         {

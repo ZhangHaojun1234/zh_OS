@@ -1542,6 +1542,28 @@ static int run_chrome(int do_run){
             sh_print(SH_PLAIN, " node=");
             sh_println(SH_PLAIN, (n2 != (ramfs_node_t *)0) ? "yes" : "no");
         }
+        /* [N6] ld.so 报 "file too short"：直接把磁盘上读回来的前 8 个字节打出来。
+         * 正常的 .so 开头是 7f 45 4c 46（\x7fELF）；打出 00 说明 pak 读取是空。 */
+        if (dl != (ramfs_node_t *)0) {
+            uint8_t probe[8];
+            uint64_t outlen = 0u;
+            uint32_t k;
+            int rrc;
+            for (k = 0u; k < 8u; ++k) {
+                probe[k] = 0xEEu;
+            }
+            rrc = ramfs_node_read_at(dl, 0u, probe, 8u, &outlen);
+            sh_print(SH_PLAIN, "  read libdl[0..8]  : rc=");
+            sh_print_u32(SH_PLAIN, (uint32_t)rrc);
+            sh_print(SH_PLAIN, " n=");
+            sh_print_u32(SH_PLAIN, (uint32_t)outlen);
+            sh_print(SH_PLAIN, " hex=");
+            for (k = 0u; k < 8u; ++k) {
+                sh_print_u32(SH_PLAIN, (uint32_t)probe[k]);
+                sh_print(SH_PLAIN, " ");
+            }
+            sh_newline();
+        }
     }
 
     mainn = ramfs_lookup("/chrome/chrome-headless-shell");

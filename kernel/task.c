@@ -2033,7 +2033,7 @@ void sched_tick(struct regs *r)
      * 跑过 30 秒（3000 tick）就把它标死，走和异常退出一样的路径切回 shell。 */
     /* 注意用的是全局 tick（g_watch_total），不是 cur->ticks：时间片一切换
      * cur->ticks 就归零，按它算永远等不到阈值——上一版就是这么失效的。 */
-    if (g_watch_on != 0 && g_watch_total > 3000u) {
+    if (g_watch_on != 0 && g_watch_total > 12000u) {
         int k;
         /* [N6] 这里先不打印：实测中断里调 err() 会让 IRQ0 之后再也不来，
          * 先把"超时后能否干净回 shell"这件事单独验证掉。 */
