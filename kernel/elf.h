@@ -7,6 +7,11 @@
 
 #include "vmm.h"
 
+/* [N6] 文件作用域前置声明。写成 struct ramfs_node * 而不先声明的话，
+ * GCC 会把这个标签放进「函数原型作用域」，跟 ramfs.h 里的完整定义变成
+ * 两个不同类型，后面一律报 conflicting types。 */
+struct ramfs_node;
+
 /*
  * M6 补的这一层。到 M5 为止，"用户程序"还是内核自己拼出来的字节：task.c 里的 emitter
  * 一条条写 BB、BF、B8、CD 80。跟 Linux 的差别不在指令对不对，而在于程序不是外部产物，
@@ -55,6 +60,13 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
  * 用于把 main、ld.so、libc 分别装到不同地址，避免都挤在 0x40000000。 */
 int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
                 uint64_t base_hint, int is_interp, elf_image_t *img);
+
+/* [N6] 从 ramfs 节点按页装载：只登记文件 VMA，一个字节内容都不预读。
+ * chrome-headless-shell 有 216MB，预拷贝装不下；缺页时由 vmm_file_fault
+ * 通过 ramfs_node_read_at 现场从磁盘 pak 读那一页。
+ * ET_DYN 用 base_hint，ET_EXEC 用文件里的绝对地址。成功 0，失败 -1。 */
+int elf_load_node(vmm_space_t *space, struct ramfs_node *node, uint64_t base_hint,
+                  elf_image_t *img);
 
 /* 最近一次失败的原因（人类可读的一行）。 */
 const char *elf_last_error(void);

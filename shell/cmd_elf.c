@@ -23,6 +23,8 @@ extern const uint8_t _binary_forkdemo_elf_start[];
 extern const uint8_t _binary_forkdemo_elf_end[];
 extern const uint8_t _binary_piedemo_elf_start[];   /* [ADD] N4.1 */
 extern const uint8_t _binary_piedemo_elf_end[];
+extern const uint8_t _binary_pietest_elf_start[];   /* [ADD] N6：动态 PIE 隔离实验 */
+extern const uint8_t _binary_pietest_elf_end[];
 extern const uint8_t _binary_auxdemo_elf_start[];   /* [ADD] N4.2a */
 extern const uint8_t _binary_auxdemo_elf_end[];
 extern const uint8_t _binary_dyndemo_elf_start[];   /* [ADD] N4.2b */
@@ -1335,6 +1337,326 @@ static int run_pakfs(void)
     return SHELL_CONTINUE;
 }
 
+/* [N6] `elf ch`：真正的目标——把 chrome-headless-shell 从磁盘 pak 里按页装进
+ * 地址空间并跑起来。装载阶段一帧都不多分配；之后每次缺页由 vmm_file_fault
+ * 现场从盘上读 4KB。 */
+/* [N6] 隔离实验二：真正动态链接的 PIE（ET_DYN）走 elf_load_node 通路。
+ * 和 chrome 的差别只有体积（几百 KB vs 216MB），所以它崩不崩能直接
+ * 判断问题出在"通路"还是"chrome 镜像本身"。 */
+static int run_pietest(void)
+{
+    const uint8_t *blob = _binary_pietest_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_pietest_elf_end - _binary_pietest_elf_start);
+    const uint64_t ldso_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    ramfs_node_t *mainn;
+    ramfs_node_t *interp;
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    info("N6 pietest: dynamic PIE (ET_DYN) through elf_load_node");
+    (void)ramfs_register_dir("/bin2");
+    if (ramfs_bind_file("/bin2/pietest", blob, size) != RAMFS_OK) {
+        err("pietest: cannot bind the image");
+        return SHELL_CONTINUE;
+    }
+    (void)ramfs_register_dir("/lib");
+    (void)ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size);
+    (void)ramfs_register_dir("/lib64");
+    (void)ramfs_bind_file("/lib64/ld-linux-x86-64.so.2",
+                          _binary_ldso_elf_start, ldso_size);
+    mainn = ramfs_lookup("/bin2/pietest");
+    interp = ramfs_lookup("/lib64/ld-linux-x86-64.so.2");
+    if (mainn == (ramfs_node_t *)0 || interp == (ramfs_node_t *)0) {
+        err("pietest: lookup failed");
+        return SHELL_CONTINUE;
+    }
+
+    task_reset();
+    syscall_set_write_log(0);
+    pid = task_create_elf_node("pietest", mainn, interp,
+                               (const char *const *)0, 0, &img);
+    if (pid < 0) {
+        err("pietest: could not create the process");
+        plain(elf_last_error());
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  loaded    : segments=");
+    sh_print_u32(SH_PLAIN, img.segments);
+    sh_print(SH_PLAIN, " phnum=");
+    sh_print_u32(SH_PLAIN, img.phnum);
+    sh_print(SH_PLAIN, " phdr=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.phdr);
+    sh_print(SH_PLAIN, " main=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.main_entry);
+    sh_print(SH_PLAIN, " interp=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.interp_base);
+    sh_newline();
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    t = task_lookup((uint32_t)pid);
+    sh_print(SH_PLAIN, "  after run : state=");
+    sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+    sh_print(SH_PLAIN, " exit=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+    sh_print(SH_PLAIN, " faults=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+    sh_print(SH_PLAIN, " filefaults=");
+    sh_print_u32(SH_PLAIN, vmm_file_fault_count());
+    sh_newline();
+    return SHELL_CONTINUE;
+}
+
+/* [N6] 隔离实验：把已经能跑的 dynglibc（真 glibc ld.so + 真 libc）改走
+ * elf_load_node 这条新通路。如果它也崩，说明问题在新通路（vmm_file_map /
+ * ld.so 装在高区），和 chrome 的体量无关；如果它跑通，那就要单独查 chrome。 */
+static int run_dy2(void)
+{
+    const uint8_t *blob = _binary_dynglibc_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_dynglibc_elf_end - _binary_dynglibc_elf_start);
+    const uint64_t ldso_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    ramfs_node_t *mainn;
+    ramfs_node_t *interp;
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    info("N6 dy2: dynglibc through elf_load_node (file-backed mmap + ld.so at 1GB)");
+    (void)ramfs_register_dir("/bin2");
+    if (ramfs_bind_file("/bin2/dynglibc", blob, size) != RAMFS_OK) {
+        err("dy2: cannot bind /bin2/dynglibc");
+        return SHELL_CONTINUE;
+    }
+    (void)ramfs_register_dir("/lib");
+    (void)ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size);
+    (void)ramfs_register_dir("/lib64");
+    (void)ramfs_bind_file("/lib64/ld-linux-x86-64.so.2",
+                          _binary_ldso_elf_start, ldso_size);
+
+    mainn = ramfs_lookup("/bin2/dynglibc");
+    interp = ramfs_lookup("/lib64/ld-linux-x86-64.so.2");
+    if (mainn == (ramfs_node_t *)0 || interp == (ramfs_node_t *)0) {
+        err("dy2: lookup failed");
+        return SHELL_CONTINUE;
+    }
+    task_reset();
+    syscall_set_write_log(0);
+    pid = task_create_elf_node("dy2", mainn, interp,
+                               (const char *const *)0, 0, &img);
+    if (pid < 0) {
+        err("dy2: could not create the process");
+        plain(elf_last_error());
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  loaded    : segments=");
+    sh_print_u32(SH_PLAIN, img.segments);
+    sh_print(SH_PLAIN, " phnum=");
+    sh_print_u32(SH_PLAIN, img.phnum);
+    sh_print(SH_PLAIN, " phdr=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.phdr);
+    sh_print(SH_PLAIN, " main=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.main_entry);
+    sh_print(SH_PLAIN, " interp base=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.interp_base);
+    sh_newline();
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    t = task_lookup((uint32_t)pid);
+    sh_print(SH_PLAIN, "  after run : state=");
+    sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+    sh_print(SH_PLAIN, " exit=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+    sh_print(SH_PLAIN, " faults=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+    sh_print(SH_PLAIN, " filefaults=");
+    sh_print_u32(SH_PLAIN, vmm_file_fault_count());
+    sh_newline();
+    return SHELL_CONTINUE;
+}
+
+/* [N6] chrome-headless-shell 的启动参数。第一步先用 --version 验证"能进到
+ * ChromeMain 并正常退出"这条链路最短；跑通后把最后两项换成
+ * --dump-dom https://example.com 就是 N6 的验收动作。 */
+static const char *const g_chrome_argv[] = {
+    "--no-sandbox",
+    "--disable-gpu",
+    "--no-zygote",
+    "--user-data-dir=/tmp/ud",
+    "--version",
+};
+
+static int run_chrome(void){
+    int n;
+    ramfs_node_t *mainn;
+    ramfs_node_t *interp;
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    info("N6 chrome: mount chrome.pak (disk 2) and load chrome-headless-shell on demand");
+    n = pakfs_mount(0u, "/chrome");
+    if (n <= 0) {
+        sh_print(SH_PLAIN, "  mount rc          : ");
+        sh_print_u32(SH_PLAIN, (uint32_t)n);
+        sh_newline();
+        err("elf ch: mount failed (see the rc above)");
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  pak files         : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)n);
+    sh_newline();
+    /* [N6] ld.so 报 "libdl.so.2: Operation not permitted" 时，内核这边的
+     * openat 只要 file_open 失败就一律返回 -1（也就是 EPERM），所以这行
+     * 用来区分"文件根本没进 ramfs 树"和"进了但权限没过"。 */
+    {
+        ramfs_node_t *dl = ramfs_lookup("/chrome/libdl.so.2");
+        sh_print(SH_PLAIN, "  probe libdl       : ");
+        if (dl == (ramfs_node_t *)0) {
+            sh_println(SH_PLAIN, "MISSING");
+        } else {
+            sh_print(SH_PLAIN, "found size=");
+            sh_print_u32(SH_PLAIN, (uint32_t)dl->size);
+            sh_print(SH_PLAIN, " on_disk=");
+            sh_print_u32(SH_PLAIN, (uint32_t)dl->on_disk);
+            sh_newline();
+        }
+        {
+            ramfs_node_t *n2 = (ramfs_node_t *)0;
+            int rc2 = ramfs_open_check("/chrome/libdl.so.2", &n2);
+            sh_print(SH_PLAIN, "  opencheck libdl   : rc=");
+            sh_print_u32(SH_PLAIN, (uint32_t)rc2);
+            sh_print(SH_PLAIN, " node=");
+            sh_println(SH_PLAIN, (n2 != (ramfs_node_t *)0) ? "yes" : "no");
+        }
+    }
+
+    mainn = ramfs_lookup("/chrome/chrome-headless-shell");
+    if (mainn == (ramfs_node_t *)0) {
+        err("elf ch: /chrome/chrome-headless-shell missing");
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  chrome size       : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)(mainn->size / 1024u));
+    sh_print(SH_PLAIN, " KB");
+    sh_newline();
+
+    (void)ramfs_register_dir("/lib64");
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", _binary_ldso_elf_start,
+                        _binary_ldso_elf_end - _binary_ldso_elf_start) != RAMFS_OK) {
+        err("elf ch: cannot bind ld.so at /lib64");
+        return SHELL_CONTINUE;
+    }
+    interp = ramfs_lookup("/lib64/ld-linux-x86-64.so.2");
+
+    task_reset();
+    syscall_set_write_log(0);   /* [N6] 关掉 sys_write 的逐条日志：ld.so 报错时会
+                                 * 连写好几行，日志插在消息中间会把断言原文切碎。 */
+    pid = task_create_elf_node("chrome", mainn, interp, g_chrome_argv,
+                               (int)(sizeof(g_chrome_argv) / sizeof(g_chrome_argv[0])),
+                               &img);
+    if (pid < 0) {
+        err("elf ch: could not create the chrome process");
+        plain(elf_last_error());
+        return SHELL_CONTINUE;
+    }
+    /* 内存里 phdr[0] 的 p_vaddr。ld.so 用 AT_PHDR - p_vaddr(PHDR) 反推 l_addr，
+     * 这一项如果和文件里的 0x40 不一致，整个镜像就会按 0 基址做重定位。 */
+    {
+        const task_t *t0 = task_lookup((uint32_t)pid);
+        uint64_t pa = (t0 != (const task_t *)0)
+                          ? vmm_probe(&((task_t *)t0)->space, 0x40000040u) : 0u;
+        if (pa != 0u) {
+            uint32_t pt = *(uint32_t *)(uintptr_t)pa;
+            uint64_t pv = *(uint64_t *)(uintptr_t)(pa + 16u);
+            sh_print(SH_PLAIN, "  mem phdr[0]       : type=");
+            sh_print_u32(SH_PLAIN, pt);
+            sh_print(SH_PLAIN, " p_vaddr=0x");
+            show_hex64(pv);
+            sh_newline();
+        } else {
+            err("elf ch: page 0x40000040 is not mapped");
+        }
+    }
+    sh_print(SH_PLAIN, "  loaded            : segments=");
+    sh_print_u32(SH_PLAIN, img.segments);
+    sh_print(SH_PLAIN, " pages=");
+    sh_print_u32(SH_PLAIN, img.pages);
+    sh_print(SH_PLAIN, " phnum=");
+    sh_print_u32(SH_PLAIN, img.phnum);
+    sh_print(SH_PLAIN, " phent=");
+    sh_print_u32(SH_PLAIN, img.phent);
+    sh_print(SH_PLAIN, " phdr=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.phdr);
+    sh_newline();
+    sh_print(SH_PLAIN, "  interp            : path=");
+    sh_print(SH_PLAIN, img.interp);
+    sh_print(SH_PLAIN, " base=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.interp_base);
+    sh_print(SH_PLAIN, " entry=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.interp_entry);
+    sh_newline();
+    sh_print(SH_PLAIN, "  main              : entry=0x");
+    sh_print_u32(SH_PLAIN, (uint32_t)img.main_entry);
+    sh_newline();
+    {
+        /* 直接从 pak 节点读 chrome 的 program header，确认内核看到的 p_type /
+         * p_vaddr 是对的：ld.so 用 AT_PHDR 反推 l_addr = phdr - p_vaddr(PHDR)，
+         * 这两项只要有一样错，整个镜像的重定位就全按 0 基址做。 */
+        uint8_t pb[336];
+        uint64_t g2 = 0u;
+        if (ramfs_node_read_at(mainn, (uint64_t)(img.phdr - VMM_USER_BASE),
+                               pb, sizeof(pb), &g2) == RAMFS_OK && g2 == sizeof(pb)) {
+            uint32_t k;
+            for (k = 0u; k < 3u; ++k) {
+                const uint8_t *q = &pb[k * 56u];
+                uint32_t pt = (uint32_t)q[0] | ((uint32_t)q[1] << 8) |
+                              ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+                uint64_t pv = (uint64_t)q[16] | ((uint64_t)q[17] << 8) |
+                              ((uint64_t)q[18] << 16) | ((uint64_t)q[19] << 24) |
+                              ((uint64_t)q[20] << 32) | ((uint64_t)q[21] << 40) |
+                              ((uint64_t)q[22] << 48) | ((uint64_t)q[23] << 56);
+                sh_print(SH_PLAIN, "  phdr              : [");
+                sh_print_u32(SH_PLAIN, k);
+                sh_print(SH_PLAIN, "] type=");
+                sh_print_u32(SH_PLAIN, pt);
+                sh_print(SH_PLAIN, " vaddr=0x");
+                sh_print_u32(SH_PLAIN, (uint32_t)pv);
+                sh_newline();
+            }
+        }
+    }
+
+    syscall64_set_linux_abi(1);
+    task_watchdog_set(1);
+    task_run_all();
+    task_watchdog_set(0);
+    syscall64_set_linux_abi(0);
+
+    t = task_lookup((uint32_t)pid);
+    sh_print(SH_PLAIN, "  after run         : state=");
+    sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+    sh_print(SH_PLAIN, " exit=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+    sh_print(SH_PLAIN, " faults=");
+    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+    sh_print(SH_PLAIN, " filefaults=");
+    sh_print_u32(SH_PLAIN, vmm_file_fault_count());
+    sh_newline();
+    return SHELL_CONTINUE;
+}
+
 /* [N5.5b] `elf ptest`：pthread 栈尺寸诊断（glibc 默认栈 vs mmap 实际）。 */
 static int run_ptest(void)
 {
@@ -1462,6 +1784,15 @@ int cmd_elf(int argc, char **argv)
 
     /* `elf parse`：只解析不装载。目的很实际 ， VGA 文本只有 25 行，
      * 完整流程的输出会把"解析"那一段滚出屏幕，单独跑一次才看得见。 */
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'c' && argv[1][1] == 'h') {
+        return run_chrome();        /* [ADD] N6：elf ch 装载 chrome-headless-shell */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'd' && argv[1][1] == '2') {
+        return run_dy2();           /* [ADD] N6：elf d2 隔离实验（同通路的小程序） */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 'n') {
+        return run_pietest();       /* [ADD] N6：elf pn 动态 PIE 隔离实验 */
+    }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'f' && argv[1][1] == 'i') {
         return run_filemap();       /* [ADD] N6：elf filemap 文件页按需 */
     }

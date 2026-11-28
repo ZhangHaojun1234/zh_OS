@@ -4,6 +4,7 @@
 
 #include "paging.h"
 #include "vmm.h"   /* [ADD] M16：vmm_space_want() / VMM_WANT_WRITE */
+#include "../fs/ramfs.h"   /* [N6] elf_load_node：从 ramfs 节点按页装大程序 */
 #include "../mm/phys.h"
 #include "../shell/shell.h"
 
@@ -576,19 +577,19 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
          * 以前固定装 0x40000000，装第二个 ET_DYN 就会和 main 重叠。 */
         if ((base_hint & PAGE_MASK_4K) != 0u ||
             base_hint < VMM_USER_BASE ||
-            base_hint >= VMM_USER_BASE + VMM_USER_SPAN) {
+            base_hint >= VMM_USER_BASE + VMM_USER_ARENA_SPAN) {
             fail("ET_DYN base outside the user window");
             return -1;
         }
         bias = base_hint;
-        if (eh->e_entry >= VMM_USER_SPAN ||
-            base_hint + eh->e_entry >= VMM_USER_BASE + VMM_USER_SPAN) {
+        if (eh->e_entry >= VMM_USER_ARENA_SPAN ||
+            base_hint + eh->e_entry >= VMM_USER_BASE + VMM_USER_ARENA_SPAN) {
             fail("PIE entry point outside the user window");
             return -1;
         }
     } else {
         if (eh->e_entry < VMM_USER_BASE ||
-            eh->e_entry >= VMM_USER_BASE + VMM_USER_SPAN) {
+            eh->e_entry >= VMM_USER_BASE + VMM_USER_ARENA_SPAN) {
             fail("entry point outside the user window");
             return -1;
         }
@@ -672,14 +673,14 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
         }
         if (eh->e_type == ET_DYN) {
             if ((ph->p_vaddr & ~PAGE_MASK_4K) + ph->p_memsz +
-                    PAGE_MASK_4K + 1u > VMM_USER_SPAN ||
+                    PAGE_MASK_4K + 1u > VMM_USER_ARENA_SPAN ||
                 (bias - VMM_USER_BASE) + (ph->p_vaddr & ~PAGE_MASK_4K) +
-                    ph->p_memsz + PAGE_MASK_4K + 1u > VMM_USER_SPAN) {
+                    ph->p_memsz + PAGE_MASK_4K + 1u > VMM_USER_ARENA_SPAN) {
                 fail("PIE PT_LOAD outside the user window");
                 return -1;
             }
         } else if (ph->p_vaddr < VMM_USER_BASE ||
-                   ph->p_vaddr + ph->p_memsz > VMM_USER_BASE + VMM_USER_SPAN) {
+                   ph->p_vaddr + ph->p_memsz > VMM_USER_BASE + VMM_USER_ARENA_SPAN) {
             fail("PT_LOAD outside the user window");
             return -1;
         }
@@ -695,6 +696,7 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
         for (va = seg_start; va < seg_end; va += VMM_PAGE_SIZE) {
             const uint32_t index = (uint32_t)((va - VMM_USER_BASE) >> 12);
             const uint64_t seg_va = va - bias;
+            const int in_bitmap = (index < (uint32_t)ELF_TOUCHED_PAGES) ? 1 : 0;
             uint64_t pa;
             uint8_t *page;
             uint64_t copy_from;
@@ -705,8 +707,12 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
             uint64_t have_to;
 
             if (index >= (uint32_t)ELF_TOUCHED_PAGES) {
-                fail("PT_LOAD is outside the user address window");
-                return -1;
+                /* [N6] touched 位图只有 64MB 的账（ELF_TOUCHED_PAGES），而 ld.so
+                 * 这样的解释器会被装到 1GB arena 的高区（0x7F000000）。位图装不下
+                 * 不代表地址非法：这类页只属于一个独立装载的镜像，不存在"相邻段
+                 * 共享同一页"的问题，按"每页都分配 + 都清零"的保守路径走即可。
+                 * 以前这里直接 fail 成 "PT_LOAD is outside the user address window"，
+                 * 把位图溢出误报成了地址窗口越界。 */
             }
             pa = vmm_probe(space, va);
             /* [ADD] M16：这一页有没有来自文件的内容？
@@ -724,7 +730,7 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
              * #PF，vmm_page_fault() 那一刻才给一帧（分配器返回的帧本身就是零）。
              * 这就是为什么装载 64KB 的 .bss 程序不用真的付 64KB 物理内存。
              */
-            if (pa == 0u && !elf_touched_test(touched, index) && have_to <= have_from) {
+            if (in_bitmap && pa == 0u && !elf_touched_test(touched, index) && have_to <= have_from) {
                 if (vmm_space_want(space, va, VMM_PAGE_SIZE, VMM_WANT_WRITE) == 0) {
                     /* 注意：不加 img->pages ， 这一页并没有被映射，
                      * 它只是"将来会存在"。mapped 与 on-demand 是两个账本。 */
@@ -756,9 +762,11 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
 
             /* 同一页可能被相邻段共享：只在本次装载里第一次碰到它时清零，
              * 否则会把前一个段刚拷进去的内容抹掉。 */
-            if (!elf_touched_test(touched, index)) {
+            if (!in_bitmap || !elf_touched_test(touched, index)) {
                 zero_bytes(page, VMM_PAGE_SIZE);
-                elf_touched_mark(touched, index);
+                if (in_bitmap) {
+                    elf_touched_mark(touched, index);
+                }
             }
 
             /* 1) 把文件里的 p_filesz 字节按页切段拷进去 */
@@ -814,4 +822,152 @@ int elf_load_into(vmm_space_t *space, const uint8_t *blob, uint64_t size,
                   elf_image_t *img)
 {
     return elf_load_at(space, blob, size, VMM_USER_BASE, 0, img);
+}
+
+/* [N6] 大程序（chrome 216MB）的装载路径：只按 PT_LOAD 登记文件 VMA。
+ * 与 elf_load_at 的区别：
+ *   1. 不逐页 phys_alloc + 拷贝（那个会一次性吃掉 216MB 物理内存）；
+ *   2. 不用 touched 位图（它只覆盖 64MB 窗口，chrome 段有 216MB 会越界）；
+ *   3. base 检查放宽到 1GB arena（VMM_USER_ARENA_SPAN），不再限制在 64MB。 */
+static int elf_node_read_page(void *node, uint64_t off, uint8_t *buf, uint64_t len)
+{
+    uint64_t got = 0u;
+
+    if (node == (void *)0) {
+        return -1;
+    }
+    if (ramfs_node_read_at((ramfs_node_t *)node, off, buf, len, &got) != RAMFS_OK) {
+        return -1;
+    }
+    return (int)got;
+}
+
+int elf_load_node(vmm_space_t *space, struct ramfs_node *node, uint64_t base_hint,
+                  elf_image_t *img)
+{
+    elf64_ehdr_t eh;
+    elf64_phdr_t ph;
+    uint64_t got = 0u;
+    uint64_t bias = 0u;
+    uint32_t i;
+
+    if (space == (vmm_space_t *)0 || node == (struct ramfs_node *)0 ||
+        img == (elf_image_t *)0) {
+        g_elf_err = "bad argument";
+        return -1;
+    }
+    if (node->size < (uint64_t)sizeof(elf64_ehdr_t)) {
+        g_elf_err = "file shorter than an ELF header";
+        return -1;
+    }
+    if (ramfs_node_read_at(node, 0u, (uint8_t *)(void *)&eh, sizeof(eh), &got) !=
+            RAMFS_OK || got < (uint64_t)sizeof(eh)) {
+        g_elf_err = "cannot read the ELF header from the node";
+        return -1;
+    }
+    if (eh.e_ident[0] != 0x7Fu || eh.e_ident[1] != 'E' ||
+        eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F') {
+        g_elf_err = "not an ELF file (bad magic)";
+        return -1;
+    }
+    if (eh.e_ident[4] != ELFCLASS64 || eh.e_ident[5] != ELFDATA2LSB) {
+        g_elf_err = "not ELFCLASS64 little endian";
+        return -1;
+    }
+    if (eh.e_machine != EM_X86_64 || eh.e_phentsize != sizeof(elf64_phdr_t)) {
+        g_elf_err = "not EM_X86_64 or bad e_phentsize";
+        return -1;
+    }
+    if (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) {
+        g_elf_err = "not ET_EXEC or ET_DYN";
+        return -1;
+    }
+    if (eh.e_phnum == 0u || eh.e_phnum > ELF_MAX_PHDRS) {
+        g_elf_err = "e_phnum out of range";
+        return -1;
+    }
+    if (eh.e_phoff + (uint64_t)eh.e_phnum * sizeof(elf64_phdr_t) > node->size) {
+        g_elf_err = "program header table outside the file";
+        return -1;
+    }
+    if (eh.e_type == ET_DYN) {
+        if ((base_hint & 0xFFFull) != 0u || base_hint < VMM_USER_BASE ||
+            base_hint >= VMM_USER_BASE + VMM_USER_ARENA_SPAN) {
+            g_elf_err = "ET_DYN base outside the user arena";
+            return -1;
+        }
+        bias = base_hint;
+    }
+    if (bias + eh.e_entry >= VMM_USER_BASE + VMM_USER_ARENA_SPAN) {
+        g_elf_err = "entry point outside the user arena";
+        return -1;
+    }
+
+    vmm_set_file_reader(elf_node_read_page);
+
+    img->entry = bias + eh.e_entry;
+    img->main_entry = img->entry;
+    img->segments = 0u;
+    img->pages = 0u;
+    img->file_bytes = node->size;
+    img->load_base = 0u;
+    img->has_interp = 0u;
+    img->interp[0] = '\0';
+    /* auxv 要用的三项：AT_PHDR 必须是映射后的虚拟地址，不是文件偏移。 */
+    img->phdr = bias + eh.e_phoff;
+    img->phent = (uint32_t)sizeof(elf64_phdr_t);
+    img->phnum = (uint32_t)eh.e_phnum;
+
+    for (i = 0u; i < (uint32_t)eh.e_phnum; ++i) {
+        uint64_t poff = eh.e_phoff + (uint64_t)i * (uint64_t)sizeof(elf64_phdr_t);
+
+        if (ramfs_node_read_at(node, poff, (uint8_t *)(void *)&ph, sizeof(ph), &got) !=
+                RAMFS_OK || got < (uint64_t)sizeof(ph)) {
+            g_elf_err = "cannot read a program header";
+            return -1;
+        }
+        if (ph.p_type == PT_INTERP) {
+            /* 只要路径，不读内容：ld.so 由调用方（task 层）单独装。 */
+            uint32_t k = 0u;
+            uint8_t c = 0u;
+            while (k + 1u < (uint32_t)sizeof(img->interp) &&
+                   ph.p_offset + (uint64_t)k < node->size) {
+                if (ramfs_node_read_at(node, ph.p_offset + (uint64_t)k, &c, 1u, &got) !=
+                    RAMFS_OK || got != 1u) {
+                    break;
+                }
+                if (c == 0u) {
+                    break;
+                }
+                img->interp[k] = (char)c;
+                ++k;
+            }
+            img->interp[k] = '\0';
+            img->has_interp = (k != 0u) ? 1u : 0u;
+            continue;
+        }
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0u) {
+            continue;
+        }
+        {
+            uint64_t page_off = ph.p_vaddr & 0xFFFull;
+            uint64_t va = bias + (ph.p_vaddr - page_off);
+            uint64_t len = (page_off + ph.p_memsz + 0xFFFull) & ~0xFFFull;
+            uint64_t file_off = ph.p_offset - page_off;
+            int writable = (ph.p_flags & 0x2u) ? 1 : 0;
+
+            if (img->load_base == 0u) {
+                img->load_base = va;
+            }
+            if (vmm_file_map(space, va, len, (void *)node, file_off, writable) != 0) {
+                g_elf_err = "vmm_file_map failed (file VMA table full?)";
+                return -1;
+            }
+            img->segments += 1u;
+            img->pages += (uint32_t)(len / VMM_PAGE_SIZE);
+        }
+    }
+
+    g_elf_err = "ok";
+    return 0;
 }

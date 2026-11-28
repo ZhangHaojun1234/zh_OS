@@ -479,69 +479,106 @@ int task_create_va(const char *name)
  * rsp 指向页首，16 字节对齐；AT_PHDR/AT_PHENT/AT_PHNUM/AT_PAGESZ/AT_ENTRY/AT_BASE
  * 都是真实值。glibc 的 _start 和 ld.so 都从这个布局取参数；本版先让自检程序读它。
  */
-static void build_linux_stack(task_t *t, const char *argv0, const elf_image_t *img)
+static void build_linux_stack_at(task_t *t, const char *argv0,
+                                 const char *const *extra_argv, int extra_n,
+                                 const elf_image_t *img,
+                                 uint64_t stack_top_va, uint64_t stack_page_pa)
 {
-    uint8_t *mem = (uint8_t *)(uintptr_t)t->stack_pa;
-    /* 栈页在窗口最后 4KB；Linux 初始栈从页顶往下留 0x200 字节，
-     * 因为 _start 的 push rbp 会先写 rsp-8。不能把 rsp 放在页首。 */
-    uint64_t stack_va = VMM_USER_BASE + VMM_USER_SPAN - 0x200u;
-    uint64_t page_off = VMM_PAGE_SIZE - 0x200u;
+    uint8_t *mem = (uint8_t *)(uintptr_t)stack_page_pa;
+    /* 栈页在窗口最后 4KB。原来从页顶往下 0x200 开始填，只放得下 argv0 加两条
+     * env；chrome 要带 --no-sandbox/--headless/--dump-dom（几十字节），字符串区
+     * 放不下。改成：字符串区占页内 0x100-0x400，元数据从 0x400 往上，还剩 3KB
+     * 给 argv/envp/auxv。 */
+    uint64_t stack_va = stack_top_va - 0x400u;
+    const uint64_t page_va = stack_top_va - VMM_PAGE_SIZE;   /* 栈页的页基 VA */
+    uint64_t page_off = VMM_PAGE_SIZE - 0x400u;
     uint64_t *sp = (uint64_t *)(void *)(mem + page_off);
     uint64_t *aux;
-    uint64_t str_off = 0x100u;
-    uint64_t env_off = 0x1C0u;
-    uint64_t env2_off = 0x1E0u;
+    uint64_t sc = 0x200u;                 /* 字符串区页内写指针（0x180 留给 AT_RANDOM） */
+    uint64_t argc_v = 1u + (uint64_t)((extra_n > 0) ? extra_n : 0);
+    uint64_t a;
     uint64_t i;
-    uint64_t len = 0u;
 
-    while (argv0 != (const char *)0 && argv0[len] != '\0' && len < 96u) {
-        ++len;
+    sp[0] = argc_v;
+    {
+        uint64_t len = 0u;
+        while (argv0 != (const char *)0 && argv0[len] != '\0' && len < 96u) {
+            ++len;
+        }
+        for (i = 0u; i < len; ++i) {
+            mem[sc + i] = (uint8_t)argv0[i];
+        }
+        mem[sc + len] = '\0';
+        sp[1] = page_va + sc;
+        sc += len + 1u;
+    }
+    for (a = 0u; a < (uint64_t)extra_n; ++a) {
+        const char *s = extra_argv[a];
+        uint64_t len = 0u;
+        while (s != (const char *)0 && s[len] != '\0' && len < 160u) {
+            ++len;
+        }
+        for (i = 0u; i < len; ++i) {
+            mem[sc + i] = (uint8_t)s[i];
+        }
+        mem[sc + len] = '\0';
+        sp[2u + a] = page_va + sc;
+        sc += len + 1u;
+    }
+    sp[1u + argc_v] = 0u;                 /* argv[argc] == NULL */
+
+    /* envp */
+    {
+        static const char env_lib[] = "LD_LIBRARY_PATH=/chrome:/lib";
+        static const char env_dbg[] = "HOME=/";   /* [N6] 临时开关位：需要看 ld.so 的
+                                                   * 重定位/库加载轨迹时改成
+                                                   * "LD_DEBUG=reloc" 或 "LD_DEBUG=libs"，
+                                                   * 平时留一个合法但无害的 envp 项。 */
+        uint64_t e0 = sc;
+        for (i = 0u; env_lib[i] != '\0'; ++i) {
+            mem[sc + i] = (uint8_t)env_lib[i];
+        }
+        mem[sc + i] = '\0';
+        sc += i + 1u;
+        sp[2u + argc_v] = page_va + e0;
+        {
+            uint64_t e1 = sc;
+            for (i = 0u; env_dbg[i] != '\0'; ++i) {
+                mem[sc + i] = (uint8_t)env_dbg[i];
+            }
+            mem[sc + i] = '\0';
+            sc += i + 1u;
+            sp[3u + argc_v] = page_va + e1;
+        }
+        sp[4u + argc_v] = 0u;             /* envp[2] == NULL */
     }
 
-    sp[0] = 1u;                                  /* argc */
-    sp[1] = stack_va + str_off;                  /* argv[0] */
-    sp[2] = 0u;                                  /* argv[1] == NULL */
-    sp[3] = stack_va + env_off;                  /* envp[0] */
-    sp[4] = stack_va + env2_off;                 /* envp[1] */
-    sp[5] = 0u;                                  /* envp[2] == NULL */
-    aux = &sp[6];
+    aux = &sp[5u + argc_v];
     aux[0] = 6u;  aux[1] = VMM_PAGE_SIZE;        /* AT_PAGESZ */
     aux[2] = 3u;  aux[3] = img->phdr;            /* AT_PHDR */
     aux[4] = 4u;  aux[5] = img->phent;           /* AT_PHENT */
     aux[6] = 5u;  aux[7] = img->phnum;           /* AT_PHNUM */
     aux[8] = 9u;  aux[9] = (img->main_entry != 0u) ? img->main_entry : img->entry; /* AT_ENTRY */
     aux[10] = 7u; aux[11] = img->interp_base;    /* AT_BASE: 0 表示没有 interpreter */
-    aux[12] = 31u; aux[13] = stack_va + str_off; /* AT_EXECFN */
-    aux[14] = 25u; aux[15] = stack_va + 0x180u;  /* AT_RANDOM */
+    aux[12] = 31u; aux[13] = page_va + 0x200u;  /* AT_EXECFN（= argv[0] 的字符串） */
+    aux[14] = 25u; aux[15] = page_va + 0x180u;  /* AT_RANDOM */
     aux[16] = 0u;  aux[17] = 0u;                  /* AT_NULL */
-
-    for (i = 0u; i < len; ++i) {
-        mem[page_off + str_off + i] = (uint8_t)argv0[i];
-    }
-    mem[page_off + str_off + len] = '\0';
-
-    /* 动态链接器要能找到 /lib/libc.so.6；默认搜索路径里没有本内核的 /lib。 */
-    {
-        static const char env_lib[] = "LD_LIBRARY_PATH=/lib";
-        static const char env_dbg[] = "LD_DEBUG=libs";
-        for (i = 0u; env_lib[i] != '\0'; ++i) {
-            mem[page_off + env_off + i] = (uint8_t)env_lib[i];
-        }
-        mem[page_off + env_off + i] = '\0';
-        for (i = 0u; env_dbg[i] != '\0'; ++i) {
-            mem[page_off + env2_off + i] = (uint8_t)env_dbg[i];
-        }
-        mem[page_off + env2_off + i] = '\0';
-    }
 
     /* AT_RANDOM 是 glibc 的 stack guard 来源；静态 glibc 会在
      * __libc_start_main 里直接解引用它。先给 16 个非零字节，
      * 不是密码学随机数，但足以让启动流程不摸空指针。 */
     for (i = 0u; i < 16u; ++i) {
-        mem[page_off + 0x180u + i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 17u));
+        mem[0x180u + i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 17u));
     }
 
     t->user_sp = stack_va;   /* argc 在栈上，rsp 16 字节对齐 */
+}
+
+/* 老路径：栈位固定在 64MB 窗口末尾、只有一页。 */
+static void build_linux_stack(task_t *t, const char *argv0, const elf_image_t *img)
+{
+    build_linux_stack_at(t, argv0, (const char *const *)0, 0, img,
+                         VMM_USER_BASE + VMM_USER_SPAN, t->stack_pa);
 }
 
 /*
@@ -726,6 +763,150 @@ int task_create_elf_dyn(const char *name, const uint8_t *blob, uint64_t size,
 {
     return task_create_elf_common(name, blob, size,
                                   interp_blob, interp_size, img);
+}
+
+/* [N6] 从 ramfs 节点建进程：主程序走 elf_load_node（只登记文件 VMA、不预读），
+ * 栈放到 1GB arena 顶部。chrome-headless-shell 的段一直到 216MB，老栈位
+ * （64MB 末尾）会被第一个 PT_LOAD 段直接盖掉，所以这条路径必须换栈位。
+ * interp 仍用内核里的 ld.so blob（几百 KB，预装没问题），装到 arena 高处
+ * （0x3F000000），避开 chrome 的 0..216MB 区段。 */
+int task_create_elf_node(const char *name, ramfs_node_t *main_node,
+                         ramfs_node_t *interp_node,
+                         const char *const *extra_argv, int extra_n,
+                         elf_image_t *img)
+{
+    uint32_t i;
+    task_t *t;
+    uint8_t *ks;
+    uint64_t stack_top_pa = 0u;
+    uint64_t k;
+    const uint64_t stack_top_va = VMM_USER_BASE + VMM_USER_ARENA_SPAN;
+    const uint64_t interp_base = VMM_USER_BASE + 0x3F000000u;
+
+    if (!g_inited && task_init() != 0) {
+        return -1;
+    }
+    if (main_node == (ramfs_node_t *)0 || img == (elf_image_t *)0) {
+        err("task: bad node");
+        return -1;
+    }
+
+    for (i = 0u; i < TASK_MAX; ++i) {
+        if (g_tasks[i].state == TASK_FREE) {
+            break;
+        }
+    }
+    if (i == TASK_MAX) {
+        err("task: no free TCB slot");
+        return -1;
+    }
+    t = &g_tasks[i];
+
+    if (t->kstack_base == 0u) {
+        ks = (uint8_t *)phys_alloc_frames(TASK_KSTACK_BYTES / PHYS_PAGE_SIZE, 16u);
+        if (ks == (uint8_t *)0) {
+            err("task: no frames left for a kernel stack");
+            return -1;
+        }
+        t->kstack_base = (uint64_t)(uintptr_t)ks;
+        t->kstack_top = t->kstack_base + TASK_KSTACK_BYTES;
+    }
+
+    if (!t->space_ready) {
+        if (vmm_space_create(&t->space, VMM_USER_BASE) != 0) {
+            err("task: no frames left for a 4-level page table");
+            return -1;
+        }
+        /* 16 页 64KB 栈，贴着 1GB arena 顶 */
+        for (k = 1u; k <= 16u; ++k) {
+            uint64_t pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+            if (pa == 0u) {
+                err("task: no frames left for the user stack");
+                return -1;
+            }
+            if (vmm_map_4k(&t->space, stack_top_va - k * VMM_PAGE_SIZE, pa, 1) != 0) {
+                err("task: mapping the user stack failed");
+                return -1;
+            }
+            if (k == 1u) {
+                stack_top_pa = pa;
+            }
+        }
+        t->stack_pa = stack_top_pa;
+        t->space_ready = 1u;
+    }
+
+    if (elf_load_node(&t->space, main_node, VMM_USER_BASE, img) != 0) {
+        err("task: ELF load from node failed");
+        plain(elf_last_error());
+        t->state = TASK_FREE;
+        return -1;
+    }
+
+    if (img->has_interp != 0u) {
+        elf_image_t interp_img;
+        const uint8_t *ib;
+        uint64_t is;
+
+        if (interp_node == (ramfs_node_t *)0 || interp_node->data == 0) {
+            err("task: PT_INTERP found, but no interpreter bytes");
+            t->state = TASK_FREE;
+            return -1;
+        }
+        ib = interp_node->data;
+        is = interp_node->size;
+        if (elf_load_at(&t->space, ib, is, interp_base, 1, &interp_img) != 0) {
+            err("task: interpreter load failed");
+            plain(elf_last_error());
+            t->state = TASK_FREE;
+            return -1;
+        }
+        img->main_entry = img->entry;
+        img->interp_entry = interp_img.entry;
+        img->interp_base = interp_img.load_base;
+        img->entry = interp_img.entry;
+    }
+
+    t->pid = i;
+    t->parent_pid = TASK_NO_PARENT;
+    t->has_wait_code = 0u;
+    t->fds = t->fd_storage;
+    t->sig_handler = t->sig_handler_storage;
+    file_table_init(t->fds, ZH_MAX_FDS);
+    t->name = name;
+    t->state = TASK_READY;
+    t->cr3 = t->space.cr3;
+    t->user_base = VMM_USER_BASE;
+    t->entry = img->entry;
+    t->code_pa = vmm_probe(&t->space, img->entry & ~0xFFFULL);
+    build_linux_stack_at(t, name, extra_argv, extra_n, img, stack_top_va, t->stack_pa);
+    t->ticks = 0u;
+    t->switches = 0u;
+    t->exit_code = 0;
+    t->fault_vector = 0;
+    t->fault_addr = 0u;
+    t->fault_rip = 0u;
+    t->fault_error = 0u;
+    t->sig_pending = 0u;
+    t->term_sig = 0u;
+    t->sig_mask = 0u;
+    t->foreground = 0u;
+    t->sig_in_handler = 0u;
+    t->sig_linux_frame = 0u;
+    t->sig_handling = 0u;
+    t->tramp_pa = 0u;
+    t->sigalt_sp = 0u;
+    t->sigalt_size = 0u;
+    t->sigalt_flags = 0u;
+    for (i = 0u; i < ZH_SIG_MAX; ++i) {
+        t->sig_handler[i] = 0u;
+        t->sig_flags[i] = 0u;
+        t->sig_restorer[i] = 0u;
+    }
+    t->frame = make_boot_frame(t, t->entry, t->user_sp);
+
+    ++g_created;
+    return (int)t->pid;
 }
 
 /* [M7] fork / wait：进程第一次能"生"出自己                          */
@@ -1805,6 +1986,17 @@ static void load_fs_ctx(const task_t *t)
     write_fs_base(t->fs_base);
 }
 
+static int g_watch_lines = 0;
+static unsigned long g_watch_total = 0;
+static int g_watch_on = 0;
+
+void task_watchdog_set(int on)
+{
+    g_watch_on = on;
+    g_watch_lines = 0;
+    g_watch_total = 0;
+}
+
 void sched_tick(struct regs *r)
 {
     int next;
@@ -1816,6 +2008,24 @@ void sched_tick(struct regs *r)
 
     cur = &g_tasks[g_current];
     ++cur->ticks;
+    ++g_watch_total;
+
+    /* [N6] 临时看门狗：按**全局** tick 采样（按任务计数会因为每次时间片切换
+     * 把计数清零，永远打不出第二行）。每 500 tick 打一次当前任务的用户态
+     * RIP，总共 20 行。 */
+    if (g_watch_on != 0 && (g_watch_total % 500u) == 0u && g_watch_lines < 20) {
+        char b[24];
+        uint64_t v = r->rip;
+        int i;
+        ++g_watch_lines;
+        for (i = 0; i < 16; ++i) {
+            uint8_t d = (uint8_t)((v >> ((15 - i) * 4)) & 0xFu);
+            b[i] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
+        }
+        b[16] = '\0';
+        err("chrome watch: rip=");
+        err(b);
+    }
 
     if (g_quantum_left > 1u) {
         --g_quantum_left;
@@ -2014,6 +2224,8 @@ void task_fault(struct regs *r)
     if (r->vector == 14u) {
         sh_print(SH_ERR, " cr2=");
         show_hex64(cur->fault_addr);
+        sh_print(SH_ERR, " err=");
+        show_hex64((uint64_t)r->error_code);
     }
     sh_print(SH_ERR, "  (that task only; the machine keeps running)");
     sh_newline();

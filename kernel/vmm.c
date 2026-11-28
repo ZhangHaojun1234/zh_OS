@@ -761,6 +761,11 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     if ((err & 0x1u) != 0u) {
         return 0;                   /* 页已经存在：不是文件缺页 */
     }
+    /* [N6] 传进来的是 #PF 的 CR2，可能是页内任意偏移（例如 0x40000040）。
+     * 文件偏移必须按页基址算：pos = file_off + (页基址 - v->va)。
+     * 以前直接拿 CR2 减 v->va，整页内容会整体偏移 64 字节之类，
+     * 落在页中间的 program header 全部读错，ld.so 因此找不到 PT_INTERP。 */
+    va = va & ~(uint64_t)(VMM_PAGE_SIZE - 1u);
     v = vmm_file_find(s, va);
     if (v == (vmm_file_vma_t *)0) {
         return 0;
@@ -891,15 +896,41 @@ uint64_t vmm_heap_alloc(vmm_space_t *s, uint64_t len, uint32_t flags)
 {
     uint64_t need;
     uint64_t va;
+    int changed = 1;
+    uint32_t pass;
 
     if (s == (vmm_space_t *)0 || len == 0u) {
         return 0u;
     }
     need = (len + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
-    if (need == 0u || s->heap_top + need > VMM_USER_HEAP_SPAN) {
+    if (need == 0u) {
+        return 0u;
+    }
+    /* [N6] 这里原来有一段"heap_top 跳过所有 file VMA"的循环，用来避开
+     * chrome 铺到 0x4D11xxxx 的镜像。实测一开 `elf ch` 就整机卡死在 ld.so
+     * 开始加载依赖库的位置（240 秒不出下一行），去掉后立刻回到原来的崩溃
+     * 形态，说明重定向 heap_top 反而让后续 mmap 落到页表没建的空洞区。
+     * 改成在 `linux_mmap` 里做"匿名映射与已登记文件 VMA 重叠就换地址"。 */
+    (void)changed;
+    (void)pass;
+    if (s->heap_top + need > VMM_USER_HEAP_SPAN) {
         return 0u;
     }
     va = VMM_USER_HEAP_BASE + s->heap_top;
+    /* [N6] chrome 的 4 个 PT_LOAD 一直铺到 0x4D112DC8，把匿名堆起点 0x44000000
+     * 包在它的 .text（R E，只读）里面。ld.so 用 mmap(NULL) 拿到那个地址当 hint
+     * 再 MAP_FIXED 摆 libc，第一次写就写进只读代码段（#PF err=7）当场死。
+     * 这里只做"不分配、返回 0"，让调用方自然走高区 2TB 懒映射 —— 千万不能
+     * 把 heap_top 推过去：实测那样后续 mmap 会落到页表还没建的空洞上，整机卡死。 */
+    {
+        uint32_t i;
+        for (i = 0u; i < (uint32_t)VMM_FILE_VMA_MAX; ++i) {
+            vmm_file_vma_t *v = &s->file_vmas[i];
+            if (v->used != 0u && va < v->va + v->len && v->va < va + need) {
+                return 0u;
+            }
+        }
+    }
     if (vmm_space_want(s, va, need, flags) != 0) {
         return 0u;
     }

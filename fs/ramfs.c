@@ -55,6 +55,12 @@ static ramfs_node_t *ramfs_node_new(const char *name, ramfs_type_t type)
     n->size    = 0;
     n->data    = 0;
     n->owns_data = 0u;
+    /* [N6] 三个磁盘字段必须显式清零：kmalloc 拿到的堆内存不保证是 0，
+     * 只要 on_disk 是随机非零，ramfs_node_read_at 就会去发 ATA 读，
+     * 内存文件（包括绑定的 ld.so blob）会被读成一堆磁盘垃圾。 */
+    n->on_disk = 0u;
+    n->disk_lba = 0u;
+    n->disk_off = 0u;
     n->parent  = 0;
     n->children = 0;
     n->next    = 0;
@@ -251,6 +257,8 @@ static bool in_lib_dir(ramfs_node_t *node)
     return false;
 }
 
+static bool in_chrome_dir(ramfs_node_t *node);
+
 /* 读/进入权限：同写权限的归属规则（读文件、cd 目录均受此约束） */
 static bool can_read(ramfs_node_t *dir)
 {
@@ -260,7 +268,28 @@ static bool can_read(ramfs_node_t *dir)
     if (user_is_root()) {
         return true;
     }
-    return in_home(dir) || in_bin_dir(dir) || in_lib_dir(dir);
+    return in_home(dir) || in_bin_dir(dir) || in_lib_dir(dir) || in_chrome_dir(dir);
+}
+
+/* [N6] /chrome 是 chrome.pak 的只读挂载点，同样对所有人可读（0755）。
+ * 少了这一条，普通用户（zh, uid=1000）open("/chrome/libdl.so.2") 会撞
+ * can_read 的白名单，glibc 把它报成 "Operation not permitted"。 */
+static bool in_chrome_dir(ramfs_node_t *node)
+{
+    ramfs_node_t *n = node;
+    const char *want = "chrome";
+
+    while (n != 0 && n->parent != 0) {
+        if (n->parent->parent == 0) {
+            int i = 0;
+            while (want[i] != '\0' && n->name[i] == want[i]) {
+                ++i;
+            }
+            return want[i] == '\0' && n->name[i] == '\0';
+        }
+        n = n->parent;
+    }
+    return false;
 }
 
 /* 路径解析                                                           */
@@ -588,6 +617,7 @@ int ramfs_bind_file(const char *path, const uint8_t *buf, uint64_t len)
     }
     child->data = (uint8_t *)(uintptr_t)buf;   /* 只读嵌入 blob，不复制 */
     child->owns_data = 0u;
+    child->on_disk = 0u;                        /* [N6] 显式关掉磁盘后备 */
     child->size = len;
     return RAMFS_OK;
 }
@@ -802,23 +832,39 @@ int ramfs_node_read_at(ramfs_node_t *node, uint64_t off, uint8_t *buf,
         n = maxlen;
     }
     if (node->on_disk != 0u) {
-        /* [N6] 磁盘 pak 后备：按扇区拼，扇区内偏移不一定为 0。 */
+        /* [N6] 磁盘 pak 后备：按扇区拼，扇区内偏移不一定为 0。
+         * 整扇区对齐的部分走多扇区批量读（一次最多 128 个），头尾零头才用单扇区。 */
         uint64_t pos = node->disk_off + off;
         uint64_t done = 0u;
-        uint8_t sec[512];
         while (done < n) {
             uint32_t in_sec = (uint32_t)(pos & 511u);
             uint64_t chunk = 512u - (uint64_t)in_sec;
             uint64_t i;
+
+            if (in_sec == 0u && (n - done) >= 512u) {
+                uint64_t left_secs = (n - done) >> 9;
+                uint32_t batch = (left_secs > 128u) ? 128u : (uint32_t)left_secs;
+                if (ata_read_sectors_slave(
+                        (uint32_t)(node->disk_lba + (pos >> 9)), batch,
+                        buf + done) != ATA_OK) {
+                    return RAMFS_ERR_INVAL;
+                }
+                done += (uint64_t)batch * 512u;
+                pos += (uint64_t)batch * 512u;
+                continue;
+            }
             if (chunk > n - done) {
                 chunk = n - done;
             }
-            if (ata_read_sector_slave((uint32_t)(node->disk_lba + (pos >> 9)),
-                                      sec) != ATA_OK) {
-                return RAMFS_ERR_INVAL;
-            }
-            for (i = 0u; i < chunk; ++i) {
-                buf[done + i] = sec[in_sec + i];
+            {
+                uint8_t sec[512];
+                if (ata_read_sector_slave((uint32_t)(node->disk_lba + (pos >> 9)),
+                                          sec) != ATA_OK) {
+                    return RAMFS_ERR_INVAL;
+                }
+                for (i = 0u; i < chunk; ++i) {
+                    buf[done + i] = sec[in_sec + i];
+                }
             }
             done += chunk;
             pos += chunk;

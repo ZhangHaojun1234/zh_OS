@@ -733,9 +733,12 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         if (va == 0u) {
             return (uint64_t)-1;
         }
-        if (va == 0u) {
-            return (uint64_t)-1;
-        }
+        /* [N6] 这里曾经试过"大文件走按需"，但 ld.so 拿 MAP_FIXED 把同一个 .so
+         * 的多个段拼在它自己算出来的基址上，和按需登记的 file VMA 一重叠，
+         * 缺页就从错误的文件偏移取页——.gnu.hash 被读坏之后 ld.so 会在
+         * _dl_lookup_symbol_x 里死循环（实测 RIP 反复停在 0x7f00bdxx）。
+         * 现在 ata_insw 已经是 rep insw（一页一次 VMExit），预拷贝 16MB 也就
+         * 一两秒，正确性优先，全走下面的逐页预拷贝。 */
         /* [N6] 这里保持逐页预拷贝。为什么不用按需：
          * ld.so 用 MAP_FIXED 把同一个 .so 的多个段拼到它自己算出来的基址上，
          * 那些地址与 elf_load_at 预装的主程序段/库段是重叠的。按需映射一旦

@@ -55,5 +55,9 @@ int cmd_diskinfo(int argc, char **argv);
  * 从设备不存在返回 ATA_ENODEV，I/O 出错返回 ATA_EIO，成功返回 ATA_OK。
  * 纯追加声明，不改动上面的 ata_init / ata_read_sector / ata_write_sector。 */
 int ata_read_sector_slave(uint32_t lba, uint8_t *buf);
+/* [N6] 一次读多个连续扇区（最多 128 个）。chrome 的 44 个依赖库要从 pak
+ * 里读十几 MB，按单扇区发命令时每次都要走一遍 400ns 的等待循环，
+ * 慢到 ld.so 加载库要几分钟；批量读把命令开销摊掉。 */
+int ata_read_sectors_slave(uint32_t lba, uint32_t count, uint8_t *buf);
 
 #endif /* ZH_OS_ATA_H */

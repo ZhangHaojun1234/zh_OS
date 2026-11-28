@@ -55,7 +55,8 @@ static int g_ata_present = 0;
 /* 等待设备就绪（BSY 清、DRDY 置），超时返回 ATA_EIO。 */
 static int ata_wait_ready(void)
 {
-    for (uint32_t i = 0; i < 1000000u; ++i) {
+    /* [N6] 同上：100 万次 port I/O 在 KVM 下能卡住几分钟，降到 5 万次。 */
+    for (uint32_t i = 0; i < 50000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
         if ((st & ATA_SR_BSY) == 0u && (st & ATA_SR_DRDY) != 0u) {
             return ATA_OK;
@@ -70,7 +71,10 @@ static int ata_wait_ready(void)
 /* 等待数据就绪（BSY 清、DRQ 置）；可同时检测 ERR。err 返回时 *err=1。 */
 static int ata_wait_drq(int *err)
 {
-    for (uint32_t i = 0; i < 1000000u; ++i) {
+    /* [N6] 超时从 100 万次降到 5 万次。原来一旦 DRQ 等不到就是 100 万次
+     * port I/O（KVM 下每次都是 VMExit），一个页要 8 个扇区，整条加载链会
+     * 卡在内核态几分钟，看起来就像死机。5 万次约 100ms，足够正常命令完成。 */
+    for (uint32_t i = 0; i < 50000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
         if (st & ATA_SR_ERR) {
             if (err != 0) {
@@ -146,15 +150,16 @@ static inline void ata_outsw(uint16_t port, const void *buf, uint32_t words)
 
 static inline void ata_insw(uint16_t port, void *buf, uint32_t words)
 {
-    /* [N6] 改成逐字读。原来的 `rep insw` 在从盘上搬回来的内容只有第一个字对，
-     * 后面全是栈垃圾（0x1F0 上 rep insw 的目的地址受 ES 段影响，长模式下不可靠）。
-     * PIO 本来就是慢路径，正确性优先。 */
-    uint16_t *dst = (uint16_t *)buf;
-    uint32_t i;
-
-    for (i = 0u; i < words; ++i) {
-        dst[i] = ata_inw(port);
-    }
+    /* [N6] 用 rep insw 一次搬完 512 字节。上一版之所以只能搬回第一个字，是因为
+     * 内联约束把缓冲区写成了 RSI（"+S"）—— insw 的目的地址在 RDI（ES:DI），
+     * 端口在 DX。改成 "+D" 之后一次指令搬 256 个字：PIO 的每个 inw 都是一个
+     * VMExit，逐字读一页要 2048 次，加载 44 个依赖库（16MB）会卡上几分钟。 */
+    uint64_t d = (uint64_t)(uintptr_t)buf;
+    uint64_t c = (uint64_t)words;
+    __asm__ volatile("rep insw"
+                     : "+D"(d), "+c"(c)
+                     : "d"(port)
+                     : "memory");
 }
 
 int ata_read_sector(uint32_t lba, uint8_t *buf)
@@ -198,7 +203,7 @@ int ata_read_sector(uint32_t lba, uint8_t *buf)
     ata_insw(ATA_PRIMARY_DATA, buf, 256u);
 
     /* 等待命令完成（BSY 清），并确认未出错。 */
-    for (uint32_t i = 0; i < 1000000u; ++i) {
+    for (uint32_t i = 0; i < 50000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
         if ((st & ATA_SR_BSY) == 0u) {
             return (st & ATA_SR_ERR) ? ATA_EIO : ATA_OK;
@@ -244,7 +249,7 @@ int ata_write_sector(uint32_t lba, const uint8_t *buf)
     ata_outsw(ATA_PRIMARY_DATA, buf, 256u);
 
     /* 等待命令完成（BSY 清）；写失败（如介质只读）一律按 ATA_EROFS 报。 */
-    for (uint32_t i = 0; i < 1000000u; ++i) {
+    for (uint32_t i = 0; i < 50000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
         if ((st & ATA_SR_BSY) == 0u) {
             return (st & ATA_SR_ERR) ? ATA_EROFS : ATA_OK;
@@ -271,6 +276,44 @@ static int ata_select_slave(uint32_t lba)
         return ATA_ENODEV;   /* 没有从设备 */
     }
     return ATA_OK;
+}
+
+int ata_read_sectors_slave(uint32_t lba, uint32_t count, uint8_t *buf)
+{
+    uint32_t i;
+
+    if (buf == 0 || count == 0u) {
+        return ATA_EIO;
+    }
+    if (count > 128u) {
+        count = 128u;               /* 一次最多 64KB，别让 DRQ 轮询等太久 */
+    }
+    if (ata_select_slave(lba) != ATA_OK) {
+        return ATA_ENODEV;
+    }
+    if (ata_wait_ready() != ATA_OK) {
+        return ATA_EIO;
+    }
+    ata_outb(ATA_PRIMARY_SECTORS, (uint8_t)(count & 0xFFu));
+    ata_outb(ATA_PRIMARY_LBALO, (uint8_t)(lba & 0xFFu));
+    ata_outb(ATA_PRIMARY_LBAMID, (uint8_t)((lba >> 8u) & 0xFFu));
+    ata_outb(ATA_PRIMARY_LBAHI, (uint8_t)((lba >> 16u) & 0xFFu));
+    ata_outb(ATA_PRIMARY_CMD, ATA_CMD_READ);
+
+    for (i = 0u; i < count; ++i) {
+        int err = 0;
+        if (ata_wait_drq(&err) != ATA_OK) {
+            return ATA_EIO;
+        }
+        ata_insw(ATA_PRIMARY_DATA, buf + (uint64_t)i * 512u, 256u);
+    }
+    for (i = 0u; i < 50000u; ++i) {
+        const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
+        if ((st & ATA_SR_BSY) == 0u) {
+            return (st & ATA_SR_ERR) ? ATA_EIO : ATA_OK;
+        }
+    }
+    return ATA_EIO;
 }
 
 int ata_read_sector_slave(uint32_t lba, uint8_t *buf)
@@ -301,7 +344,7 @@ int ata_read_sector_slave(uint32_t lba, uint8_t *buf)
     /* DRQ 已置：rep insw 一次搬 256 个 16 位字 = 512 字节。 */
     ata_insw(ATA_PRIMARY_DATA, buf, 256u);
 
-    for (uint32_t i = 0; i < 1000000u; ++i) {
+    for (uint32_t i = 0; i < 50000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
         if ((st & ATA_SR_BSY) == 0u) {
             return (st & ATA_SR_ERR) ? ATA_EIO : ATA_OK;
@@ -370,7 +413,7 @@ int ata_write_run(uint32_t lba, const uint8_t *buf, uint32_t nsec)
                 }
             }
         }
-        for (i = 0u; i < 1000000u; ++i) {
+        for (i = 0u; i < 50000u; ++i) {
             const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
             if ((st & ATA_SR_BSY) == 0u) {
                 if (st & ATA_SR_ERR) {

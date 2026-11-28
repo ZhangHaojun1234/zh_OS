@@ -167,6 +167,17 @@ int task_create_elf_dyn(const char *name, const uint8_t *blob, uint64_t size,
                         const uint8_t *interp_blob, uint64_t interp_size,
                         elf_image_t *img);
 
+/* [N6] 从 ramfs 节点建进程（主程序按页映射、不预读），栈放在 1GB arena 顶部。
+ * 给 chrome-headless-shell 这种 216MB 的大程序用。返回 pid，失败 -1。 */
+struct ramfs_node;
+
+/* 额外 argv（不含 argv[0]），给 chrome 这种必须带 --no-sandbox 的程序用；
+ * 没有参数就传 (const char *const *)0, 0。 */
+int task_create_elf_node(const char *name, struct ramfs_node *main_node,
+                         struct ramfs_node *interp_node,
+                         const char *const *extra_argv, int extra_n,
+                         elf_image_t *img);
+
 /*
  * [M7] fork：把当前任务和它此刻的现场复制成第二个任务。地址空间由 vmm_space_clone()
  * 整页复制（这时还没做 COW）；子进程的引导帧是父进程中断帧的副本，只把 rax 改成 0；
@@ -347,6 +358,10 @@ int task_sched_active(void);
 
 /* IRQ0 抢占点：由 isr.c 在 pit_irq_handler() 之后调用。可能直接切换、不返回。 */
 void sched_tick(struct regs *r);
+
+/* [N6] 临时看门狗：打开后每 500 个 tick 打印一次当前任务的用户态 RIP，
+ * 最多 20 行。只在跑 chrome 这种长时间不返回的程序时打开。 */
+void task_watchdog_set(int on);
 
 /* sys_exit：把当前任务标成 DEAD，然后切到下一个任务（不返回）。 */
 void task_exit(int code) __attribute__((noreturn));

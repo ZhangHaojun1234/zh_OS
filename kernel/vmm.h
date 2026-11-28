@@ -26,8 +26,13 @@
 #define VMM_USER_SPAN       0x0000000004000000ULL   /* 低 64MB：ELF 代码/数据/主线程栈 */
 #define VMM_USER_LOW_SPAN   VMM_USER_SPAN
 #define VMM_USER_ARENA_SPAN 0x0000000040000000ULL   /* [N5.2c] 整个用户 arena：1GB */
-#define VMM_USER_HEAP_BASE  0x0000000044000000ULL   /* 匿名 mmap / brk 起点：低窗口之后 */
-#define VMM_USER_HEAP_SPAN  (VMM_USER_ARENA_SPAN - VMM_USER_LOW_SPAN) /* 960MB */
+#define VMM_USER_HEAP_BASE  0x0000000060000000ULL   /* [N6] 匿名 mmap / brk 起点挪到 1.5GB：
+                                                     * 原来 0x44000000 正好落在 chrome 4 个
+                                                     * PT_LOAD 的 .text 里（镜像铺到 0x4D112DC8，
+                                                     * 只读可执行），ld.so 拿它当 hint 摆 libc
+                                                     * 一写就 #PF err=7。放到 1.5GB 后与任何
+                                                     * 已装载大镜像都不重叠，堆指针也不用动。 */
+#define VMM_USER_HEAP_SPAN  (VMM_USER_ARENA_SPAN - 0x20000000ULL) /* 512MB（1.5GB 到 arena 顶） */
 #define VMM_USER_TOTAL_SPAN VMM_USER_ARENA_SPAN     /* 低窗口 + 堆窗口 = 1GB */
 #define VMM_PAGE_SIZE       4096ULL
 #define VMM_PT_ENTRIES      512u                    /* 一张 PTE 页能装 512 项 */
