@@ -2027,6 +2027,17 @@ void sched_tick(struct regs *r)
         err(b);
     }
 
+    /* [N6] chrome 超时保护。它进 BrowserMain 事件循环后如果一直等不到事件
+     * （我们的 timerfd/socket 事件源还不全），就会永远停在 lx_idle_tick 的
+     * hlt 上，task_run_all 不返回、shell 拿不回来，整机看起来就是死机。
+     * 跑过 30 秒（3000 tick）就把它标死，走和异常退出一样的路径切回 shell。 */
+    if (g_watch_on != 0 && cur->ticks > 3000u) {
+        cur->state = TASK_DEAD;
+        cur->exit_code = -2;
+        cur->term_sig = 0u;
+        schedule_away();
+    }
+
     if (g_quantum_left > 1u) {
         --g_quantum_left;
         return;                       /* 时间片还没用完 */

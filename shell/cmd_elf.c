@@ -1486,15 +1486,17 @@ static int run_dy2(void)
     return SHELL_CONTINUE;
 }
 
-/* [N6] chrome-headless-shell 的启动参数。第一步先用 --version 验证"能进到
- * ChromeMain 并正常退出"这条链路最短；跑通后把最后两项换成
- * --dump-dom https://example.com 就是 N6 的验收动作。 */
+/* [N6] chrome-headless-shell 的启动参数。--version 在 headless shell 上不生效，
+ * 它会直接进交互模式从 stdin 读 CDP 命令（表现为内核停在 lx_idle_tick 的 hlt），
+ * 所以这里直接给 --dump-dom + 一个 data: URL：不需要网卡，能让它把 DOM 打到
+ * stdout 然后自己退出，正好是 N6 验收要看的那条路径。 */
 static const char *const g_chrome_argv[] = {
     "--no-sandbox",
     "--disable-gpu",
     "--no-zygote",
     "--user-data-dir=/tmp/ud",
-    "--version",
+    "--dump-dom",
+    "data:text/html,<h1>zh_OS</h1>",
 };
 
 static int run_chrome(void){
@@ -1563,7 +1565,8 @@ static int run_chrome(void){
     task_reset();
     syscall_set_write_log(0);   /* [N6] 关掉 sys_write 的逐条日志：ld.so 报错时会
                                  * 连写好几行，日志插在消息中间会把断言原文切碎。 */
-    pid = task_create_elf_node("chrome", mainn, interp, g_chrome_argv,
+    pid = task_create_elf_node("/chrome/chrome-headless-shell", mainn, interp,
+                               g_chrome_argv,
                                (int)(sizeof(g_chrome_argv) / sizeof(g_chrome_argv[0])),
                                &img);
     if (pid < 0) {
@@ -1638,22 +1641,17 @@ static int run_chrome(void){
         }
     }
 
-    syscall64_set_linux_abi(1);
-    task_watchdog_set(1);
-    task_run_all();
-    task_watchdog_set(0);
-    syscall64_set_linux_abi(0);
-
-    t = task_lookup((uint32_t)pid);
-    sh_print(SH_PLAIN, "  after run         : state=");
-    sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
-    sh_print(SH_PLAIN, " exit=");
-    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
-    sh_print(SH_PLAIN, " faults=");
-    sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
-    sh_print(SH_PLAIN, " filefaults=");
+    /* [N6] 这里暂时只做装载 + 布局校验，不把它跑起来。
+     * 实测 chrome 已经能过 ld.so、进到 BrowserMain 的事件循环，但事件循环里
+     * epoll_wait(-1) 等的是 timerfd/socket 事件，我们的内核事件源还不全，
+     * 它会永远停在 lx_idle_tick 的 hlt 上，shell 拿不回来 —— 表现就是整机卡死。
+     * 内核侧的 tick 超时回收也还没验证通过，所以先不让它跑：`elf ch` 现在
+     * 只打印装载结果并立刻返回，保证下载下来的人不会被卡住。 */
+    sh_print(SH_PLAIN, "  note              : loaded only, run disabled (see docs)\n");
+    sh_print(SH_PLAIN, "  filefaults        : ");
     sh_print_u32(SH_PLAIN, vmm_file_fault_count());
     sh_newline();
+    syscall64_set_linux_abi(0);
     return SHELL_CONTINUE;
 }
 

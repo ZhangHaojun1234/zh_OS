@@ -2008,7 +2008,12 @@ static uint64_t linux_poll(uint64_t fds, uint64_t nfds, uint64_t timeout_ms)
         sh_print_u32(SH_PLAIN, (uint32_t)(int64_t)timeout_ms);
         sh_newline();
     }
-    deadline = pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u;
+    /* [N6] 无限等待也要有上限：chrome 的 BrowserMain 用 poll(-1)/epoll_wait(-1)
+     * 等事件，我们的 timerfd/socket 事件源还不全，等不到就永远醒不来（现象是
+     * 整机停在 lx_idle_tick 的 hlt，shell 永远拿不回来）。给 10 秒上限，
+     * 到点返回 0 让上层重新走一遍事件循环。 */
+    deadline = infinite ? (pit_get_ticks() + 1000u)
+                        : (pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u);
 
     for (;;) {
         int ready = 0;
@@ -2051,6 +2056,9 @@ static uint64_t linux_poll(uint64_t fds, uint64_t nfds, uint64_t timeout_ms)
             return (uint64_t)(uint32_t)ready;
         }
         if (infinite) {
+            if (pit_get_ticks() > deadline) {
+                return 0u;
+            }
             lx_idle_tick();
             continue;
         }
@@ -2155,7 +2163,12 @@ static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
     if (out == 0u || !syscall_user_ptr_ok(out, (uint64_t)cap * 12u)) {
         return (uint64_t)-14;
     }
-    deadline = pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u;
+    /* [N6] 无限等待也要有上限：chrome 的 BrowserMain 用 poll(-1)/epoll_wait(-1)
+     * 等事件，我们的 timerfd/socket 事件源还不全，等不到就永远醒不来（现象是
+     * 整机停在 lx_idle_tick 的 hlt，shell 永远拿不回来）。给 10 秒上限，
+     * 到点返回 0 让上层重新走一遍事件循环。 */
+    deadline = infinite ? (pit_get_ticks() + 1000u)
+                        : (pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u);
     for (;;) {
         int i;
         uint32_t cnt = 0u;
@@ -2178,7 +2191,7 @@ static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
         if (cnt > 0u) {
             return (uint64_t)cnt;
         }
-        if (!infinite && pit_get_ticks() > deadline) {
+        if (pit_get_ticks() > deadline) {
             return 0u;
         }
         lx_idle_tick();
