@@ -813,6 +813,19 @@ static uint64_t linux_proc_maps_fd(zfile_t *tab)
     return (uint64_t)fd;
 }
 
+/* [N6] 前缀判断：/dev/shm/ 下面每个名字都是一个匿名共享文件。 */
+static int lx_has_prefix(const char *s, const char *p)
+{
+    while (*p != '\0') {
+        if (*s != *p) {
+            return 0;
+        }
+        ++s;
+        ++p;
+    }
+    return 1;
+}
+
 static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
                              uint64_t mode)
 {
@@ -834,6 +847,25 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     }
     if (lx_str_eq(path, "/proc/self/maps")) {
         return linux_proc_maps_fd(tab);
+    }
+
+    /* [N6] 伪设备：Chromium 启动第一件事就是打开 /dev/null，再把共享内存放 /dev/shm。
+     * 这些不是 ramfs 节点，按设备号占一个 fd，读写语义在 READ/WRITE 里分流。 */
+    if (lx_str_eq(path, "/dev/null")) {
+        int df = file_alloc_dev(tab, ZH_MAX_FDS, ZH_DEV_NULL);
+        return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
+    }
+    if (lx_str_eq(path, "/dev/zero")) {
+        int df = file_alloc_dev(tab, ZH_MAX_FDS, ZH_DEV_ZERO);
+        return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
+    }
+    if (lx_str_eq(path, "/dev/urandom") || lx_str_eq(path, "/dev/random")) {
+        int df = file_alloc_dev(tab, ZH_MAX_FDS, ZH_DEV_URANDOM);
+        return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
+    }
+    if (lx_has_prefix(path, "/dev/shm/")) {
+        /* 每个名字一个匿名文件节点，内容在 ramfs 里，生命周期跟 fd 走 */
+        return (uint64_t)(int64_t)file_create_anon(tab, ZH_MAX_FDS);
     }
     if ((flags & LX_O_DIRECTORY) != 0u) {
         return (uint64_t)file_open_dir(tab, ZH_MAX_FDS, path);
@@ -2768,6 +2800,24 @@ static uint64_t lx_read_one_seg(uint64_t fd, uint64_t buf, uint64_t len)
     if (buf == 0u || len == 0u) {
         return (uint64_t)-14;
     }
+    /* [N6] 伪设备也要能被 readv 读到 */
+    {
+        void *nd = (void *)0;
+        if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, (int)fd, &nd) == ZH_FD_DEV) {
+            uint32_t id = (uint32_t)(uintptr_t)nd;
+            uint64_t i;
+            if (id == ZH_DEV_NULL) {
+                return 0u;
+            }
+            for (i = 0u; i < len; ++i) {
+                ((uint8_t *)(uintptr_t)buf)[i] =
+                    (id == ZH_DEV_ZERO)
+                        ? 0u
+                        : (uint8_t)(lx_random64() >> ((i & 7u) * 8u));
+            }
+            return len;
+        }
+    }
     slot = lx_pipe_idx(task_current_fds(), (int)fd, &end);
     if (slot >= 0) {
         int n;
@@ -3462,6 +3512,20 @@ static void syscall64_linux_dispatch(struct regs *r)
     }
     switch (r->rax) {
     case LX_SYS_WRITE:
+        /* [N6] 伪设备写：/dev/null、/dev/zero 都"吃掉"数据，返回写入长度 */
+        {
+            void *nd = (void *)0;
+            if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, (int)r->rdi, &nd) ==
+                ZH_FD_DEV) {
+                if (r->rsi != 0u && r->rdx != 0u &&
+                    !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                r->rax = r->rdx;
+                return;
+            }
+        }
         /* [N5.5] pipe 写端 */
         {
             int end = 0;
@@ -3524,6 +3588,33 @@ static void syscall64_linux_dispatch(struct regs *r)
         syscall_dispatch(r);
         return;
     case LX_SYS_READ:
+        /* [N6] 伪设备读：/dev/null 回 0，/dev/zero 回全零，/dev/urandom 回随机字节 */
+        {
+            void *nd = (void *)0;
+            if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, (int)r->rdi, &nd) ==
+                ZH_FD_DEV) {
+                uint32_t id = (uint32_t)(uintptr_t)nd;
+                uint64_t len = r->rdx;
+                uint64_t i;
+                if (r->rsi == 0u || len == 0u ||
+                    !syscall_user_ptr_ok(r->rsi, len)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                if (id == ZH_DEV_NULL) {
+                    r->rax = 0u;
+                    return;
+                }
+                for (i = 0u; i < len; ++i) {
+                    ((uint8_t *)(uintptr_t)r->rsi)[i] =
+                        (id == ZH_DEV_ZERO)
+                            ? 0u
+                            : (uint8_t)(lx_random64() >> ((i & 7u) * 8u));
+                }
+                r->rax = len;
+                return;
+            }
+        }
         /* [N5.5] pipe 读端：有数据就取，没有就睡到下一个 tick 再看 */
         {
             int end = 0;

@@ -1162,3 +1162,50 @@ N6 PASS: readv/ioctl/fcntl/getcwd/statfs/mincore/cap/rlimit/time
    没有设备节点；libevent/NSS 会尝试打开。
 
 一句话：**这一批把"syscall 语义"这条线清干净了，剩下的是地址空间和文件系统两条大改。**
+
+---
+
+## N6 批次 3：fd 表扩到 128 + 伪设备（2026-11-28）
+
+### fd 表 32 → 128
+
+Chromium 启动要 100+ 个 fd：每个 socket、管道、eventfd、timerfd、memfd 各占一个，
+32 项的表在第 30 个 open 就 EMFILE。`ZH_MAX_FDS` 改成 128（表项 16 字节，
+64 个任务一共多 96KB BSS，可以接受）。`dup` / `F_DUPFD` 仍然从 3 起，不抢 0/1/2。
+
+验收：`user/n6sys.c` 连续 open 100 个 `/lib/libc.so.6`，最后一个 fd 是 99。
+
+### 伪设备：`/dev/null`、`/dev/zero`、`/dev/urandom`、`/dev/shm`
+
+原来这些都只是"路径不存在"，`open` 直接 ENOENT。Chromium 启动第一件事就是开
+`/dev/null` 做重定向，共享内存又放 `/dev/shm`，不补这块连 glibc 的日志都写不出去。
+
+做法不新增文件系统节点，而是加一种 fd 类型：
+
+- `fs/file.h` 加 `ZH_FD_DEV = 5u` 和 `ZH_DEV_NULL/ZERO/URANDOM` 三个编号，
+  `node` 里存编号；
+- `fs/file.c` 加 `file_alloc_dev()`，跟 socket 一样只占一个 fd 槽；
+- `kernel/syscall64.c` 的 `linux_openat()` 在 ramfs 之前拦截这四条路径，
+  `/dev/shm/<name>` 直接 `file_create_anon()` 拿一个匿名节点（等同 memfd，
+  生命周期跟 fd 走）；
+- `READ` / `WRITE` / `readv` 三条路径都按 `ZH_FD_DEV` 分流：
+  null 读回 0、zero 回全零页、urandom 走 `lx_random64()`（还是 RDTSC+xorshift64*，
+  不用 RDRAND，那个在 qemu64 上 #UD）。
+
+双环境输出（QEMU / VirtualBox 一致）：
+
+```
+N6 n6sys: ok   fd table               100 fds open, last=99
+N6 n6sys: ok   write(/dev/null)       rc=7
+N6 n6sys: ok   read(/dev/null)        rc=0
+N6 n6sys: ok   read(/dev/zero)        16 zero bytes
+N6 n6sys: ok   read(/dev/urandom)     non-zero bytes
+N6 n6sys: ok   /dev/shm roundtrip     write+read back
+```
+
+### 仍然缺的（和批次 2 一样，顺序没变）
+
+1. 文件页按需映射（216MB 主体一次性预拷贝会吃光物理内存）；
+2. 用户空间 1GB → 48-bit（V8 cage）；
+3. 可写文件系统 / 真正的 `/proc`（现在只有 `/proc/self/maps` 一条）；
+4. 多进程沙箱。

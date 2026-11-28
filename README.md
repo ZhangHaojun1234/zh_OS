@@ -4060,6 +4060,11 @@ keys: ps/2 codes 57, last 0x1c | special 3, del 1 | chars 23 | usb ready 0 last 
   新程序忘了登记就只分一页，崩在 ld.so 的 `rip=0x4030a82a`、`cr2=0x43fffecf`。判定改成
   "只要带 `PT_INTERP` 就给 64KB"，静态 `glibcdemo` 走原来的名字分支。
 - `dup` / `F_DUPFD` 现在从 fd 3 起分配，不再把 0/1/2 的隐式控制台抢掉。
-- 本版 ISO：**22,188,032 字节，MD5 `4432b56a0c4be389b5b5195f2dde5adc`**。
+- **fd 表从 32 扩到 128**（`ZH_MAX_FDS`）：Chromium 启动要 100+ 个 fd，
+  原来第 30 个 open 就 EMFILE。验收里连续开 100 个，最后一个 fd 是 99。
+- **加了伪设备** `ZH_FD_DEV`：`/dev/null`（读回 0、写吃掉）、`/dev/zero`（回全零页）、
+  `/dev/urandom`（RDTSC+xorshift64*，不用 RDRAND）、`/dev/shm/<name>`
+  （等同 memfd 的匿名节点）。`open` 在 ramfs 之前拦截这四条路径。
+- 本版 ISO：**22,194,176 字节，MD5 `0f0ee9f9c39e598ff496e24916d6d2ed`**。
 - N6 剩余的大头写在 `docs/Chromium原生路线.md` 末尾：文件页按需映射、1GB → 48-bit 用户空间、
   可写文件系统 / `/dev/shm` / `/proc`、fd 表扩容、多进程沙箱。

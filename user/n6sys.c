@@ -293,6 +293,101 @@ int main(void)
         }
     }
 
+    /* 13) fd 表扩容：连续打开 100 个必须都成功（原来只有 32 项，第 30 个就 EMFILE） */
+    {
+        int many[100];
+        int cnt = 0;
+        for (n = 0; n < 100; ++n) {
+            many[n] = open("/lib/libc.so.6", O_RDONLY);
+            if (many[n] < 0) {
+                break;
+            }
+            ++cnt;
+        }
+        if (cnt == 100 && many[99] >= 3) {
+            printf(TAG " ok   fd table               100 fds open, last=%d\n", many[99]);
+        } else {
+            printf(TAG " FAIL fd table only %d of 100 errno=%d\n", cnt, errno);
+            g_fail = 1;
+        }
+        for (n = 0; n < cnt; ++n) {
+            (void)close(many[n]);
+        }
+    }
+
+    /* 14) 伪设备：/dev/null /dev/zero /dev/urandom /dev/shm */
+    {
+        int dn = open("/dev/null", O_RDWR);
+        int dz = open("/dev/zero", O_RDONLY);
+        int du = open("/dev/urandom", O_RDONLY);
+        int sh = -1;
+        char devbuf[16];
+        char tmp[8] = "abcdefg";
+        int k;
+        int ok;
+
+        if (dn < 0 || dz < 0 || du < 0) {
+            printf(TAG " FAIL open dev errno=%d dn=%d dz=%d du=%d\n",
+                   errno, dn, dz, du);
+            g_fail = 1;
+        } else {
+            check("write(/dev/null)", (long)write(dn, tmp, 7), 7);
+            check("read(/dev/null)", (long)read(dn, devbuf, 8), 0);
+
+            memset(devbuf, 0xAA, sizeof(devbuf));
+            ok = (read(dz, devbuf, (size_t)16) == 16);
+            for (k = 0; k < 16; ++k) {
+                if (devbuf[k] != 0) {
+                    ok = 0;
+                }
+            }
+            printf(TAG " %s read(/dev/zero)     16 zero bytes\n", ok ? "ok  " : "FAIL");
+            if (!ok) {
+                g_fail = 1;
+            }
+
+            memset(devbuf, 0, sizeof(devbuf));
+            ok = (read(du, devbuf, (size_t)16) == 16);
+            {
+                int nz = 0;
+                for (k = 0; k < 16; ++k) {
+                    if (devbuf[k] != 0) {
+                        ++nz;
+                    }
+                }
+                if (nz == 0) {
+                    ok = 0;
+                }
+            }
+            printf(TAG " %s read(/dev/urandom)  non-zero bytes\n", ok ? "ok  " : "FAIL");
+            if (!ok) {
+                g_fail = 1;
+            }
+
+            sh = open("/dev/shm/n6shm", O_RDWR);
+            if (sh >= 0 && write(sh, "shm!", 4) == 4) {
+                lseek(sh, 0, SEEK_SET);
+                memset(devbuf, 0, sizeof(devbuf));
+                ok = (read(sh, devbuf, 4) == 4 &&
+                      devbuf[0] == 's' && devbuf[1] == 'h' &&
+                      devbuf[2] == 'm' && devbuf[3] == '!');
+                printf(TAG " %s /dev/shm roundtrip   write+read back\n", ok ? "ok  " : "FAIL");
+                if (!ok) {
+                    g_fail = 1;
+                }
+            } else {
+                printf(TAG " FAIL /dev/shm open/write errno=%d\n", errno);
+                g_fail = 1;
+            }
+            if (sh >= 0) {
+                (void)close(sh);
+            }
+            (void)close(dn);
+            (void)close(dz);
+            (void)close(du);
+        }
+    }
+
     if (g_fail != 0) {
         printf(TAG " FAIL see the lines above\n");
         return 1;

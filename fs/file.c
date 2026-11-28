@@ -80,6 +80,24 @@ int file_alloc_socket(zfile_t *tab, int n, void *sock)
     return fd;
 }
 
+/* [N6] 伪设备 fd：/dev/null、/dev/zero、/dev/urandom。
+ * node 里只存设备编号，读写语义全在 syscall64.c 里按编号分流。 */
+int file_alloc_dev(zfile_t *tab, int n, uint32_t dev_id)
+{
+    int fd;
+
+    if (tab == (zfile_t *)0 || dev_id == 0u) {
+        return -1;
+    }
+    fd = fd_alloc(tab, n);
+    if (fd < 0) {
+        return -1;
+    }
+    tab[fd].kind = ZH_FD_DEV;
+    tab[fd].node = (void *)(uintptr_t)dev_id;
+    return fd;
+}
+
 uint32_t file_fd_kind(zfile_t *tab, int n, int fd, void **node_out)
 {
     if (node_out != (void **)0) {

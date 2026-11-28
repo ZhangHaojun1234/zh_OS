@@ -8,7 +8,9 @@
 
 #include <stdint.h>
 
-#define ZH_MAX_FDS 32   /* 每进程最多同时打开 32 个（N2.4 扩容，给 Chromium 的 fd 留余量） */
+#define ZH_MAX_FDS 128  /* [N6] 每进程最多同时打开 128 个。Chromium 启动就要 100+：
+                         * 每个 socket、管道、eventfd、timerfd、memfd 都占一个。
+                         * 表项 16 字节，64 个任务一共多 96KB BSS，可以接受。 */
 
 /* fd 表项类型：Linux 里 fd 可以指普通文件、目录、socket、epoll 等，
  * 这里用 kind 区分，node 的含意随 kind 变。 */
@@ -17,6 +19,12 @@
 #define ZH_FD_DIR    2u
 #define ZH_FD_SOCKET 3u
 #define ZH_FD_PIPE   4u   /* [N5.5] node 指向 lx_pipe_t，off 0=读端 1=写端 */
+#define ZH_FD_DEV    5u   /* [N6] 伪设备：node 里存 ZH_DEV_*（null/zero/urandom） */
+
+/* [N6] 伪设备编号，存在 zfile_t.node 的低位。 */
+#define ZH_DEV_NULL    1u
+#define ZH_DEV_ZERO    2u
+#define ZH_DEV_URANDOM 3u
 
 typedef struct {
     uint32_t used;        /* 0 = 这个 fd 空闲 */
@@ -64,6 +72,9 @@ int file_alloc_socket(zfile_t *tab, int n, void *sock);
 
 /* [N5.4] 查 fd 的 kind（ZH_FD_*）；node_out 非空时回填 node。非法 fd 返回 ZH_FD_FREE。 */
 uint32_t file_fd_kind(zfile_t *tab, int n, int fd, void **node_out);
+
+/* [N6] 占一个伪设备 fd：node 里存 ZH_DEV_*，read/write 由 syscall64.c 按编号分流。 */
+int file_alloc_dev(zfile_t *tab, int n, uint32_t dev_id);
 
 /* [M9] 验收用的计数器 */
 uint32_t file_open_ok_count(void);
