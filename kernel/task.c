@@ -2013,7 +2013,7 @@ void sched_tick(struct regs *r)
     /* [N6] 临时看门狗：按**全局** tick 采样（按任务计数会因为每次时间片切换
      * 把计数清零，永远打不出第二行）。每 500 tick 打一次当前任务的用户态
      * RIP，总共 20 行。 */
-    if (g_watch_on != 0 && (g_watch_total % 500u) == 0u && g_watch_lines < 20) {
+    if (g_watch_on != 0 && (g_watch_total % 5000u) == 0u && g_watch_lines < 20) {
         char b[24];
         uint64_t v = r->rip;
         int i;
@@ -2035,11 +2035,8 @@ void sched_tick(struct regs *r)
      * cur->ticks 就归零，按它算永远等不到阈值——上一版就是这么失效的。 */
     if (g_watch_on != 0 && g_watch_total > 3000u) {
         int k;
-        err("chrome timeout: 30s reached, killing all tasks; last syscalls:");
-        syscall64_trace_dump();
-        /* [N6] 只杀当前任务是不够的：chrome 会 fork/clone 出子进程，
-         * 父进程被杀之后子进程还在继续装库，shell 照样拿不回来。这里的
-         * 任务全部是这次 run_chrome 里 task_reset 之后建的，整批收掉。 */
+        /* [N6] 这里先不打印：实测中断里调 err() 会让 IRQ0 之后再也不来，
+         * 先把"超时后能否干净回 shell"这件事单独验证掉。 */
         for (k = 0; k < (int)TASK_MAX; ++k) {
             if (g_tasks[k].state != TASK_FREE) {
                 g_tasks[k].state = TASK_DEAD;

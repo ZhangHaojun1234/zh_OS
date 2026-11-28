@@ -2034,12 +2034,35 @@ static uint64_t lx_tsc_now(void)
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
+/* [N6] 中断卡死自愈。
+ * 实测：chrome 跑到某一刻之后，CPU 停在 lx_idle_tick 的 hlt 上，IF=1、PIC 两片
+ * 掩码都是 0x00（IRQ 全开），可 rdtsc 显示 8 秒过去 RIP 一动没动、tick 一个没涨。
+ * 这种"中断全开却再也进不来"只剩一个解释：PIC 的 in-service 位被卡住了
+ * （某次中断处理没发 EOI，同优先级及以下的 IRQ 就全被压住）。
+ * 所以每 100ms 检查一次 tick 有没有涨；没涨就给两片 PIC 各补一个 EOI 并重装 PIT。 */
+#define LX_TSC_100MS 300000000ull      /* ~100ms @3GHz，只做量级判断 */
+
+static uint64_t g_irq_chk_tsc;
+static uint64_t g_irq_chk_tick;
+static int g_irq_fix_lines;
+
+static void lx_irq_unstick(void)
+{
+    uint8_t v = 0x20u;    /* 非特定 EOI */
+    __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"((uint16_t)0x20u));
+    __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"((uint16_t)0xA0u));
+    pit_init(100u);       /* 重新装一遍通道 0，防止 PIT 本身被改掉 */
+}
+
 void syscall64_idle_watchdog_set(int on)
 {
     g_idle_wd_on = (on != 0) ? 1 : 0;
     g_idle_tsc0 = 0u;
     g_idle_tsc_last = 0u;
     g_idle_dumps = 0;
+    g_irq_chk_tsc = 0u;
+    g_irq_chk_tick = 0u;
+    g_irq_fix_lines = 0;
 }
 
 /* 等下一个时间片：开中断 + hlt，把 CPU 真正让出去。
@@ -2063,6 +2086,26 @@ static void lx_idle_tick(void)
         if (now - g_idle_tsc0 > LX_TSC_30S) {
             err("idle watchdog: 30s stuck, killing all tasks");
             task_kill_all();
+        }
+    }
+
+    /* 中断自愈：不管看门狗开没开都跑，这是整机的保命逻辑 */
+    {
+        uint64_t now2 = lx_tsc_now();
+        if (g_irq_chk_tsc == 0u) {
+            g_irq_chk_tsc = now2;
+            g_irq_chk_tick = pit_get_ticks();
+        }
+        if (now2 - g_irq_chk_tsc > LX_TSC_100MS) {
+            if (pit_get_ticks() == g_irq_chk_tick) {
+                if (g_irq_fix_lines < 6) {
+                    ++g_irq_fix_lines;
+                    err("irq stuck: 100ms without tick, forcing EOI + pit_init");
+                }
+                lx_irq_unstick();
+            }
+            g_irq_chk_tsc = now2;
+            g_irq_chk_tick = pit_get_ticks();
         }
     }
     __asm__ volatile("sti; hlt" ::: "memory");
@@ -3745,6 +3788,14 @@ static void syscall64_linux_dispatch(struct regs *r)
         syscall_dispatch(r);
         return;
     case LX_SYS_READ:
+        /* [N6] stdin 直接 EOF。
+         * 实测：chrome-headless-shell 会进交互模式从 stdin 读 CDP 命令，
+         * 我们的内核把这次读悬在那里，整机就停在 hlt 上，必须按一个键才继续。
+         * 这里给 fd 0 直接回 0（EOF），让它读到"没有输入"自己往下走。 */
+        if (r->rdi == 0u) {
+            r->rax = 0u;
+            return;
+        }
         /* [N6] 伪设备读：/dev/null 回 0，/dev/zero 回全零，/dev/urandom 回随机字节 */
         {
             void *nd = (void *)0;

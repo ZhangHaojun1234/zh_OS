@@ -138,6 +138,27 @@ static void load_and_echo(const char *src)
 
 char *read_line_with_history(const char *prompt)
 {
+    /* [N6] 取证用：每次进读行打一个 [rlN]，一眼就能看出 shell 是不是真的
+     * 拿回控制权、第几次在等输入。 */
+    {
+        static uint32_t rl_n;
+        char tag[8];
+        uint32_t v;
+        int k;
+        ++rl_n;
+        tag[0] = '[';
+        tag[1] = 'r';
+        tag[2] = 'l';
+        v = rl_n;
+        k = 5;
+        tag[4] = (char)('0' + (v % 10u));
+        tag[3] = (char)('0' + ((v / 10u) % 10u));
+        tag[k] = ']';
+        tag[6] = '\0';
+        vga_print(tag, VGA_YELLOW, VGA_BLACK);
+        vga_print(" ", VGA_YELLOW, VGA_BLACK);
+    }
+
     g_len = 0u;
     g_pos = 0u;
     hist_line_buffer[0] = '\0';

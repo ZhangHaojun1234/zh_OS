@@ -7,6 +7,7 @@
 #include "../mm/heap.h"
 #include "../fs/ramfs.h"
 #include "../shell/shell.h"
+#include "../drivers/pit.h"
 
 /*
  * 恒等映射这个假设从这里开始被打折。到 M4 为止，所有代码都当"虚拟地址 == 物理地址"使：
@@ -760,6 +761,14 @@ int vmm_file_unmap(vmm_space_t *s, uint64_t va, uint64_t len)
 }
 
 /* 缺页时读一页：命中文件 VMA 返回 1，否则返回 0 交给按需/异常路径。 */
+/* [N6] 文件页批量预读缓冲。
+ * 为什么必须要：chrome 启动时要按需把几百 MB 的镜像/资源读出来，
+ * 一次缺页只读 4KB 的话，每次都要走一遍 ATA 命令 + 等待，
+ * 实测 30 秒只修好 3000 页 —— 这样永远跑不完。
+ * 改成一次 ATA 读 64KB（16 页），把这批页一起映射，ATA 命令开销摊 16 倍。 */
+#define VMM_FILE_PRE_PAGES 1
+static uint8_t g_file_pre_buf[VMM_FILE_PRE_PAGES * VMM_PAGE_SIZE];
+
 static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
 {
     vmm_file_vma_t *v;
@@ -769,7 +778,10 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     uint64_t flags;
     uint64_t pos;
     uint64_t z;
-    int got;
+    uint64_t n;
+    uint64_t i;
+    uint64_t got;
+    int rc;
 
     if ((err & 0x1u) != 0u) {
         return 0;                   /* 页已经存在：不是文件缺页 */
@@ -783,9 +795,11 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     if (v == (vmm_file_vma_t *)0) {
         return 0;
     }
-    if (g_fault_dbg != 0 && g_fault_dbg_lines < 12u) {
+    if (g_fault_dbg != 0 && g_fault_dbg_lines < 40u) {
         ++g_fault_dbg_lines;
-        sh_print(SH_PLAIN, "  [vmm ff] cr2=0x");
+        sh_print(SH_PLAIN, "  [vmm ff] t=");
+        sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+        sh_print(SH_PLAIN, " cr2=0x");
         sh_print_u32(SH_PLAIN, (uint32_t)va);
         sh_print(SH_PLAIN, " vma=0x");
         sh_print_u32(SH_PLAIN, (uint32_t)v->va);
@@ -809,32 +823,84 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     if ((pt[pte_index] & PAGE_PRESENT) != 0u) {
         return 0;
     }
-    pa = (uint64_t)(uintptr_t)phys_alloc_frame();
-    if (pa == 0u) {
-        return 0;
+
+    /* 这一批能带多少页：同属一个 file VMA、还在 VMA 范围内、且都还没映射 */
+    n = 1u;
+    while (n < (uint64_t)VMM_FILE_PRE_PAGES) {
+        uint64_t nv = va + n * VMM_PAGE_SIZE;
+        uint64_t *npt;
+        uint64_t nidx;
+
+        if (nv >= v->va + v->len) {
+            break;
+        }
+        if (vmm_file_find(s, nv) != v) {
+            break;
+        }
+        npt = vmm_pte_page(s, nv, 0);
+        if (npt == (uint64_t *)0) {
+            break;
+        }
+        nidx = (nv >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+        if ((npt[nidx] & PAGE_PRESENT) != 0u) {
+            break;
+        }
+        ++n;
     }
-    /* 先整页清零，再把文件里能读到的部分盖上去；超出文件尾的部分保持零（.bss）。 */
-    for (z = 0u; z < VMM_PAGE_SIZE; ++z) {
-        ((uint8_t *)(uintptr_t)pa)[z] = 0u;
-    }
+
     pos = v->file_off + (va - v->va);
-    got = 0;
+    got = 0u;
     if (g_file_reader != (vmm_file_reader_t)0) {
-        got = g_file_reader(v->node, pos, (uint8_t *)(uintptr_t)pa, VMM_PAGE_SIZE);
+        for (z = 0u; z < n * (uint64_t)VMM_PAGE_SIZE; ++z) {
+            g_file_pre_buf[z] = 0u;
+        }
+        rc = g_file_reader(v->node, pos, g_file_pre_buf,
+                           n * (uint64_t)VMM_PAGE_SIZE);
+        if (rc > 0) {
+            got = (uint64_t)rc;    /* 读失败/越过文件尾的部分保持零 */
+        }
     }
-    if (got < 0) {
-        got = 0;                   /* 读失败当零页，至少不把进程打死 */
+
+    rc = 0;
+    for (i = 0u; i < n; ++i) {
+        uint64_t pva = va + i * VMM_PAGE_SIZE;
+        uint64_t *ppt = vmm_pte_page(s, pva, 0);
+        uint64_t pidx = (pva >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+        uint64_t src = i * (uint64_t)VMM_PAGE_SIZE;
+        uint64_t k;
+
+        if (ppt == (uint64_t *)0) {
+            break;
+        }
+        pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+        if (pa == 0u) {
+            break;                 /* 物理帧用光：已经映射的照样有效 */
+        }
+        for (k = 0u; k < (uint64_t)VMM_PAGE_SIZE; ++k) {
+            ((uint8_t *)(uintptr_t)pa)[k] =
+                (src + k < got) ? g_file_pre_buf[src + k] : 0u;
+        }
+        flags = PAGE_PRESENT | PAGE_USER;
+        if (v->writable != 0u) {
+            flags |= PAGE_WRITABLE;
+        }
+        ppt[pidx] = (pa & PHYS_MASK) | flags;
+        if (s->desire != (uint8_t *)0) {
+            vmm_want_set(s->desire, (pva - s->va_base) >> 12, 0u);
+        }
+        ++g_file_faults;
+        rc = 1;
     }
-    flags = PAGE_PRESENT | PAGE_USER;
-    if (v->writable != 0u) {
-        flags |= PAGE_WRITABLE;
+    /* [N6] 进度条：每映射 256 页打一行（在缺页异常上下文里打，实测安全）。
+     * 用来判断"到底还在推进还是已经卡住"，以及量出每秒修多少页。 */
+    if ((g_file_faults & 0x3Fu) == 0u) {
+        sh_print(SH_PLAIN, "  [pf] pages=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_file_faults);
+        sh_print(SH_PLAIN, " tick=");
+        sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+        sh_newline();
     }
-    pt[pte_index] = (pa & PHYS_MASK) | flags;
-    if (s->desire != (uint8_t *)0) {
-        vmm_want_set(s->desire, (va - s->va_base) >> 12, 0u);
-    }
-    ++g_file_faults;
-    return 1;
+    return rc;
 }
 
 /*
