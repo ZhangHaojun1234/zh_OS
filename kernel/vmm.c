@@ -576,6 +576,24 @@ static struct vmm_vma *vmm_vma_find(const vmm_space_t *s, uint64_t va)
     return (struct vmm_vma *)0;
 }
 
+static uint32_t g_hf_dbg;   /* [N6] 高址缺页失败原因：只打前 8 次 */
+
+/* [N6] 64 位十六进制打印：sh_print_u32 是十进制截断，看 4GB 以上的地址全是错的。 */
+static void ff_hex64(const char *label, uint64_t v)
+{
+    char b[17];
+    int i;
+
+    sh_print(SH_PLAIN, label);
+    sh_print(SH_PLAIN, "0x");
+    for (i = 15; i >= 0; --i) {
+        uint32_t d = (uint32_t)((v >> (uint32_t)(i * 4)) & 0xFu);
+        b[15 - i] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
+    }
+    b[16] = 0;
+    sh_print(SH_PLAIN, b);
+}
+
 static int vmm_high_fault(vmm_space_t *s, uint64_t va, uint64_t err)
 {
     struct vmm_vma *v;
@@ -592,15 +610,39 @@ static int vmm_high_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     }
     v = vmm_vma_find(s, va);
     if (v == (struct vmm_vma *)0 || v->prot == 0u) {
+        if (g_hf_dbg < 8u) {
+            ++g_hf_dbg;
+            sh_print(SH_PLAIN, "  [hf miss] ");
+            ff_hex64("cr2=", va);
+            sh_print(SH_PLAIN, " vma=");
+            sh_print(SH_PLAIN, (v == (struct vmm_vma *)0) ? "none" : "prot0");
+            sh_print(SH_PLAIN, " free=");
+            sh_print_u32(SH_PLAIN, (uint32_t)phys_free_frame_count());
+            sh_newline();
+        }
         return 0;                   /* PROT_NONE 保留区不能碰 */
     }
     pt = vmm_pte_page(s, va, 1);
     if (pt == (uint64_t *)0) {
+        if (g_hf_dbg < 8u) {
+            ++g_hf_dbg;
+            sh_print(SH_PLAIN, "  [hf pt] ");
+            ff_hex64("cr2=", va);
+            sh_println(SH_PLAIN, " no page table");
+        }
         return 0;
     }
     pte_index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
     pa = (uint64_t)(uintptr_t)phys_alloc_frame();
     if (pa == 0u) {
+        if (g_hf_dbg < 8u) {
+            ++g_hf_dbg;
+            sh_print(SH_PLAIN, "  [hf oom] ");
+            ff_hex64("cr2=", va);
+            sh_print(SH_PLAIN, " free=");
+            sh_print_u32(SH_PLAIN, (uint32_t)phys_free_frame_count());
+            sh_newline();
+        }
         return 0;
     }
     flags = PAGE_PRESENT | PAGE_USER;
@@ -766,8 +808,9 @@ int vmm_file_unmap(vmm_space_t *s, uint64_t va, uint64_t len)
  * 一次缺页只读 4KB 的话，每次都要走一遍 ATA 命令 + 等待，
  * 实测 30 秒只修好 3000 页 —— 这样永远跑不完。
  * 改成一次 ATA 读 64KB（16 页），把这批页一起映射，ATA 命令开销摊 16 倍。 */
-#define VMM_FILE_PRE_PAGES 1
+#define VMM_FILE_PRE_PAGES 16
 static uint8_t g_file_pre_buf[VMM_FILE_PRE_PAGES * VMM_PAGE_SIZE];
+static uint32_t g_ff_seq;   /* [N6] 缺页序号：只给前几次打印细节用 */
 
 static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
 {
@@ -797,14 +840,14 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     }
     if (g_fault_dbg != 0 && g_fault_dbg_lines < 40u) {
         ++g_fault_dbg_lines;
+        ++g_ff_seq;
         sh_print(SH_PLAIN, "  [vmm ff] t=");
         sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
-        sh_print(SH_PLAIN, " cr2=0x");
-        sh_print_u32(SH_PLAIN, (uint32_t)va);
-        sh_print(SH_PLAIN, " vma=0x");
-        sh_print_u32(SH_PLAIN, (uint32_t)v->va);
-        sh_print(SH_PLAIN, " off=0x");
-        sh_print_u32(SH_PLAIN, (uint32_t)v->file_off);
+        ff_hex64(" cr2=", va);
+        ff_hex64(" vma=", v->va);
+        ff_hex64(" off=", v->file_off);
+        sh_print(SH_PLAIN, " len=");
+        sh_print_u32(SH_PLAIN, (uint32_t)v->len);
         sh_print(SH_PLAIN, " err=0x");
         sh_print_u32(SH_PLAIN, (uint32_t)err);
         sh_print(SH_PLAIN, " node=");
@@ -816,11 +859,19 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
         sh_newline();
     }
     pt = vmm_pte_page(s, va, 1);
+    if (g_fault_dbg != 0 && g_ff_seq <= 6u) {
+        sh_print(SH_PLAIN, "  [ff1] pt=");
+        sh_print_u32(SH_PLAIN, (uint32_t)(uintptr_t)pt);
+        sh_newline();
+    }
     if (pt == (uint64_t *)0) {
         return 0;
     }
     pte_index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
     if ((pt[pte_index] & PAGE_PRESENT) != 0u) {
+        if (g_fault_dbg != 0 && g_ff_seq <= 6u) {
+            sh_println(SH_PLAIN, "  [ff2] pte already present");
+        }
         return 0;
     }
 
@@ -850,6 +901,13 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
 
     pos = v->file_off + (va - v->va);
     got = 0u;
+    if (g_fault_dbg != 0 && g_ff_seq <= 6u) {
+        sh_print(SH_PLAIN, "  [ff3] n=");
+        sh_print_u32(SH_PLAIN, (uint32_t)n);
+        sh_print(SH_PLAIN, " pos=");
+        sh_print_u32(SH_PLAIN, (uint32_t)pos);
+        sh_newline();
+    }
     if (g_file_reader != (vmm_file_reader_t)0) {
         for (z = 0u; z < n * (uint64_t)VMM_PAGE_SIZE; ++z) {
             g_file_pre_buf[z] = 0u;
@@ -859,6 +917,13 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
         if (rc > 0) {
             got = (uint64_t)rc;    /* 读失败/越过文件尾的部分保持零 */
         }
+    }
+    if (g_fault_dbg != 0 && g_ff_seq <= 6u) {
+        sh_print(SH_PLAIN, "  [ff ok] rc=");
+        sh_print_u32(SH_PLAIN, (uint32_t)rc);
+        sh_print(SH_PLAIN, " got=");
+        sh_print_u32(SH_PLAIN, (uint32_t)got);
+        sh_newline();
     }
 
     rc = 0;

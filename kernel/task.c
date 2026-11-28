@@ -479,75 +479,109 @@ int task_create_va(const char *name)
  * rsp 指向页首，16 字节对齐；AT_PHDR/AT_PHENT/AT_PHNUM/AT_PAGESZ/AT_ENTRY/AT_BASE
  * 都是真实值。glibc 的 _start 和 ld.so 都从这个布局取参数；本版先让自检程序读它。
  */
+static uint64_t stk_str_len(const char *s, uint64_t cap)
+{
+    uint64_t n = 0u;
+
+    while (s != (const char *)0 && s[n] != '\0' && n < cap) {
+        ++n;
+    }
+    return n;
+}
+
 static void build_linux_stack_at(task_t *t, const char *argv0,
                                  const char *const *extra_argv, int extra_n,
                                  const elf_image_t *img,
                                  uint64_t stack_top_va, uint64_t stack_page_pa)
 {
     uint8_t *mem = (uint8_t *)(uintptr_t)stack_page_pa;
-    /* 栈页在窗口最后 4KB。原来从页顶往下 0x200 开始填，只放得下 argv0 加两条
-     * env；chrome 要带 --no-sandbox/--headless/--dump-dom（几十字节），字符串区
-     * 放不下。改成：字符串区占页内 0x100-0x400，元数据从 0x400 往上，还剩 3KB
-     * 给 argv/envp/auxv。 */
-    uint64_t stack_va = stack_top_va - 0x400u;
-    const uint64_t page_va = stack_top_va - VMM_PAGE_SIZE;   /* 栈页的页基 VA */
-    uint64_t page_off = VMM_PAGE_SIZE - 0x400u;
-    uint64_t *sp = (uint64_t *)(void *)(mem + page_off);
-    uint64_t *aux;
-    uint64_t sc = 0x200u;                 /* 字符串区页内写指针（0x180 留给 AT_RANDOM） */
+    const uint64_t page_va = stack_top_va - VMM_PAGE_SIZE;
     uint64_t argc_v = 1u + (uint64_t)((extra_n > 0) ? extra_n : 0);
-    uint64_t a;
+    uint64_t strings_bytes = 16u;      /* AT_RANDOM 的 16 字节随机数打头 */
+    uint64_t blob_off;
+    uint64_t arrays_bytes;
+    uint64_t sp_off;
+    uint64_t off;
+    uint64_t *sp;
+    uint64_t *aux;
     uint64_t i;
+    uint64_t a;
+    static const char env_lib[] = "LD_LIBRARY_PATH=/chrome:/lib";
+    static const char env_home[] = "HOME=/";
+
+    /*
+     * [N6] 布局必须和 Linux 一致：字符串放在**栈顶**（高地址），指针数组在它下面，
+     * rsp 指向 argc。以前字符串放在页内 0x200、rsp 在 0xC00，等于把参数串埋在
+     * 栈往下的生长区里——chrome 一用掉 2.5KB 栈就把 argv/env 全踩成 0，
+     * 表现就是 argc=1 而 argv[0] 是空串，随后 headless_shell 报
+     * "Multiple targets are not supported"，或者 readlink("/proc/self/exe") 拿到空路径。
+     *
+     * 新布局（页内偏移，从高到低）：
+     *   0x1000 .. blob_off : AT_RANDOM(16B) + argv0 + 参数 + env 字符串
+     *   sp_off  .. blob_off: argc/argv/envp/auxv 指针数组
+     *   往下都是栈空间，随便长。
+     */
+    strings_bytes += stk_str_len(argv0, 96u) + 1u;
+    for (a = 0u; a < (uint64_t)extra_n; ++a) {
+        strings_bytes += stk_str_len(extra_argv[a], 160u) + 1u;
+    }
+    strings_bytes += (uint64_t)sizeof(env_lib);   /* 含结尾 0 */
+    strings_bytes += (uint64_t)sizeof(env_home);
+
+    blob_off = VMM_PAGE_SIZE - strings_bytes;
+    arrays_bytes = 8u * (argc_v + 23u);           /* argc + argv(+NULL) + envp(2+NULL) + auxv(18) */
+    if (blob_off < arrays_bytes + 0x20u) {        /* 放不下就退化成"只有指针数组" */
+        blob_off = VMM_PAGE_SIZE;
+        strings_bytes = 0u;
+    }
+    sp_off = (blob_off - arrays_bytes) & ~(uint64_t)0xFu;
+    sp = (uint64_t *)(void *)(mem + sp_off);
+    off = blob_off;
+
+    /* AT_RANDOM：16 个非零字节，glibc 的 stack guard 来源。 */
+    for (i = 0u; i < 16u; ++i) {
+        mem[off + i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 17u));
+    }
+    off += 16u;
 
     sp[0] = argc_v;
     {
-        uint64_t len = 0u;
-        while (argv0 != (const char *)0 && argv0[len] != '\0' && len < 96u) {
-            ++len;
-        }
+        uint64_t len = stk_str_len(argv0, 96u);
         for (i = 0u; i < len; ++i) {
-            mem[sc + i] = (uint8_t)argv0[i];
+            mem[off + i] = (uint8_t)argv0[i];
         }
-        mem[sc + len] = '\0';
-        sp[1] = page_va + sc;
-        sc += len + 1u;
+        mem[off + len] = '\0';
+        sp[1] = page_va + off;
+        off += len + 1u;
     }
     for (a = 0u; a < (uint64_t)extra_n; ++a) {
         const char *s = extra_argv[a];
-        uint64_t len = 0u;
-        while (s != (const char *)0 && s[len] != '\0' && len < 160u) {
-            ++len;
-        }
+        uint64_t len = stk_str_len(s, 160u);
         for (i = 0u; i < len; ++i) {
-            mem[sc + i] = (uint8_t)s[i];
+            mem[off + i] = (uint8_t)s[i];
         }
-        mem[sc + len] = '\0';
-        sp[2u + a] = page_va + sc;
-        sc += len + 1u;
+        mem[off + len] = '\0';
+        sp[2u + a] = page_va + off;
+        off += len + 1u;
     }
     sp[1u + argc_v] = 0u;                 /* argv[argc] == NULL */
 
     /* envp */
     {
-        static const char env_lib[] = "LD_LIBRARY_PATH=/chrome:/lib";
-        static const char env_dbg[] = "HOME=/";   /* [N6] 临时开关位：需要看 ld.so 的
-                                                   * 重定位/库加载轨迹时改成
-                                                   * "LD_DEBUG=reloc" 或 "LD_DEBUG=libs"，
-                                                   * 平时留一个合法但无害的 envp 项。 */
-        uint64_t e0 = sc;
+        uint64_t e0 = off;
         for (i = 0u; env_lib[i] != '\0'; ++i) {
-            mem[sc + i] = (uint8_t)env_lib[i];
+            mem[off + i] = (uint8_t)env_lib[i];
         }
-        mem[sc + i] = '\0';
-        sc += i + 1u;
+        mem[off + i] = '\0';
+        off += i + 1u;
         sp[2u + argc_v] = page_va + e0;
         {
-            uint64_t e1 = sc;
-            for (i = 0u; env_dbg[i] != '\0'; ++i) {
-                mem[sc + i] = (uint8_t)env_dbg[i];
+            uint64_t e1 = off;
+            for (i = 0u; env_home[i] != '\0'; ++i) {
+                mem[off + i] = (uint8_t)env_home[i];
             }
-            mem[sc + i] = '\0';
-            sc += i + 1u;
+            mem[off + i] = '\0';
+            off += i + 1u;
             sp[3u + argc_v] = page_va + e1;
         }
         sp[4u + argc_v] = 0u;             /* envp[2] == NULL */
@@ -560,18 +594,11 @@ static void build_linux_stack_at(task_t *t, const char *argv0,
     aux[6] = 5u;  aux[7] = img->phnum;           /* AT_PHNUM */
     aux[8] = 9u;  aux[9] = (img->main_entry != 0u) ? img->main_entry : img->entry; /* AT_ENTRY */
     aux[10] = 7u; aux[11] = img->interp_base;    /* AT_BASE: 0 表示没有 interpreter */
-    aux[12] = 31u; aux[13] = page_va + 0x200u;  /* AT_EXECFN（= argv[0] 的字符串） */
-    aux[14] = 25u; aux[15] = page_va + 0x180u;  /* AT_RANDOM */
+    aux[12] = 31u; aux[13] = sp[1];              /* AT_EXECFN（= argv[0] 的字符串） */
+    aux[14] = 25u; aux[15] = page_va + blob_off; /* AT_RANDOM */
     aux[16] = 0u;  aux[17] = 0u;                  /* AT_NULL */
 
-    /* AT_RANDOM 是 glibc 的 stack guard 来源；静态 glibc 会在
-     * __libc_start_main 里直接解引用它。先给 16 个非零字节，
-     * 不是密码学随机数，但足以让启动流程不摸空指针。 */
-    for (i = 0u; i < 16u; ++i) {
-        mem[0x180u + i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 17u));
-    }
-
-    t->user_sp = stack_va;   /* argc 在栈上，rsp 16 字节对齐 */
+    t->user_sp = page_va + sp_off;
 }
 
 /* 老路径：栈位固定在 64MB 窗口末尾、只有一页。 */

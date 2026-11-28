@@ -20,6 +20,7 @@
 #define ZH_FD_SOCKET 3u
 #define ZH_FD_PIPE   4u   /* [N5.5] node 指向 lx_pipe_t，off 0=读端 1=写端 */
 #define ZH_FD_DEV    5u   /* [N6] 伪设备：node 里存 ZH_DEV_*（null/zero/urandom） */
+#define ZH_FD_SP     6u   /* [N6] AF_UNIX socketpair：node 存槽号，off 0/1 = 端点 */
 
 /* [N6] 伪设备编号，存在 zfile_t.node 的低位。 */
 #define ZH_DEV_NULL    1u
@@ -69,6 +70,9 @@ uint64_t file_size(zfile_t *tab, int n, int fd);
 
 /* [N5.4] socket 层占一个 fd；node 存 socket 槽指针，成功返回 fd，表满 -1。 */
 int file_alloc_socket(zfile_t *tab, int n, void *sock);
+
+/* [N6] socketpair：占一个 fd，kind 由调用方给（ZH_FD_SP），node/off 原样存。 */
+int file_alloc_kind(zfile_t *tab, int n, uint32_t kind, void *node, uint64_t off);
 
 /* [N5.4] 查 fd 的 kind（ZH_FD_*）；node_out 非空时回填 node。非法 fd 返回 ZH_FD_FREE。 */
 uint32_t file_fd_kind(zfile_t *tab, int n, int fd, void **node_out);

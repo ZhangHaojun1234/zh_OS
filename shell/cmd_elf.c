@@ -11,6 +11,7 @@
 #include "../kernel/vmm.h"         /* [N6] vmm_file_fault_count() */
 #include "../fs/pakfs.h"           /* [N6] 磁盘 pak 镜像挂载 */
 #include "../drivers/ata.h"        /* [N6] ata_read_sector_slave 诊断 */
+#include "../drivers/pit.h"        /* [N6] tick 打点：量装载/运行各花多久 */
 
 /*
  * build.sh 用 ld -r -b binary hello.elf 把这个 ELF 原样嵌成内核里的一个目标文件，链接器会
@@ -1492,9 +1493,6 @@ static int run_dy2(void)
  * stdout 然后自己退出，正好是 N6 验收要看的那条路径。 */
 static const char *const g_chrome_argv[] = {
     "--no-sandbox",
-    "--disable-gpu",
-    "--no-zygote",
-    "--user-data-dir=/tmp/ud",
     "--dump-dom",
     "data:text/html,<h1>zh_OS</h1>",
 };
@@ -1508,7 +1506,13 @@ static int run_chrome(int do_run){
     int pid;
 
     info("N6 chrome: mount chrome.pak (disk 2) and load chrome-headless-shell on demand");
+    sh_print(SH_PLAIN, "  t_before_mount    : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
     n = pakfs_mount(0u, "/chrome");
+    sh_print(SH_PLAIN, "  t_after_mount     : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
     if (n <= 0) {
         sh_print(SH_PLAIN, "  mount rc          : ");
         sh_print_u32(SH_PLAIN, (uint32_t)n);
@@ -1524,6 +1528,9 @@ static int run_chrome(int do_run){
      * 用来区分"文件根本没进 ramfs 树"和"进了但权限没过"。 */
     {
         ramfs_node_t *dl = ramfs_lookup("/chrome/libdl.so.2");
+        sh_print(SH_PLAIN, "  t_a1_after_lookup : ");
+        sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+        sh_newline();
         sh_print(SH_PLAIN, "  probe libdl       : ");
         if (dl == (ramfs_node_t *)0) {
             sh_println(SH_PLAIN, "MISSING");
@@ -1567,6 +1574,9 @@ static int run_chrome(int do_run){
     }
 
     mainn = ramfs_lookup("/chrome/chrome-headless-shell");
+    sh_print(SH_PLAIN, "  t_a2_after_main   : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
     if (mainn == (ramfs_node_t *)0) {
         err("elf ch: /chrome/chrome-headless-shell missing");
         return SHELL_CONTINUE;
@@ -1583,10 +1593,16 @@ static int run_chrome(int do_run){
         return SHELL_CONTINUE;
     }
     interp = ramfs_lookup("/lib64/ld-linux-x86-64.so.2");
+    sh_print(SH_PLAIN, "  t_a3_after_ldso   : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
 
     task_reset();
     syscall_set_write_log(0);   /* [N6] 关掉 sys_write 的逐条日志：ld.so 报错时会
                                  * 连写好几行，日志插在消息中间会把断言原文切碎。 */
+    sh_print(SH_PLAIN, "  t_before_create   : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
     pid = task_create_elf_node("/chrome/chrome-headless-shell", mainn, interp,
                                g_chrome_argv,
                                (int)(sizeof(g_chrome_argv) / sizeof(g_chrome_argv[0])),
@@ -1595,6 +1611,43 @@ static int run_chrome(int do_run){
         err("elf ch: could not create the chrome process");
         plain(elf_last_error());
         return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  t_after_create    : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
+    /* [N6] 把建好的栈上 argv 原样读回来：chrome 报 "Multiple targets are not supported"
+     * 说明它把某个开关当成了 URL（要么 argv 指针错，要么字符串被截断）。 */
+    {
+        const task_t *t0 = task_lookup((uint32_t)pid);
+        if (t0 != (const task_t *)0) {
+            uint64_t page_va = t0->user_sp & ~(uint64_t)0xFFFu;
+            const uint64_t *sp =
+                (const uint64_t *)(uintptr_t)(t0->stack_pa + (t0->user_sp - page_va));
+            uint64_t argc = sp[0];
+            uint64_t k;
+            sh_print(SH_PLAIN, "  argv              : argc=");
+            sh_print_u32(SH_PLAIN, (uint32_t)argc);
+            sh_newline();
+            for (k = 0u; k < argc && k < 8u; ++k) {
+                uint64_t ava = sp[1u + k];
+                const char *s = (const char *)(uintptr_t)
+                    (t0->stack_pa + (ava - page_va));
+                char b[41];
+                uint32_t j;
+                for (j = 0u; j < 40u; ++j) {
+                    char c = s[j];
+                    b[j] = (c == '\0' || c < 0x20 || c > 0x7E) ? '\0' : c;
+                    if (b[j] == '\0') {
+                        break;
+                    }
+                }
+                b[j] = '\0';
+                sh_print(SH_PLAIN, "    [");
+                sh_print_u32(SH_PLAIN, (uint32_t)k);
+                sh_print(SH_PLAIN, "] ");
+                sh_println(SH_PLAIN, b);
+            }
+        }
     }
     /* 内存里 phdr[0] 的 p_vaddr。ld.so 用 AT_PHDR - p_vaddr(PHDR) 反推 l_addr，
      * 这一项如果和文件里的 0x40 不一致，整个镜像就会按 0 基址做重定位。 */
@@ -1678,14 +1731,20 @@ static int run_chrome(int do_run){
      * 内核会在 sched_tick 里把最后 20 条系统调用打出来，用来判断它到底
      * 卡在哪个等待上（futex / epoll / read / clone）。 */
     syscall64_set_verbose(0);   /* 关掉逐条 mmap/open 打印：它会把启动拖慢一个数量级 */
-    vmm_fault_dbg_set(1);       /* [N6] 取证：哪一次缺页被当成文件页去读盘 */
+    vmm_fault_dbg_set(0);       /* [N6] 缺页取证打印会拖慢一个数量级；要查缺页再改 1 */
     syscall64_set_trace(1);
     syscall64_set_linux_abi(1);
     task_watchdog_set(1);
     syscall64_idle_watchdog_set(1);
     err("cr: entering task_run_all now");
+    sh_print(SH_PLAIN, "  t_run_begin       : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
     task_run_all();
     err("cr: task_run_all returned");
+    sh_print(SH_PLAIN, "  t_run_end         : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+    sh_newline();
     syscall64_idle_watchdog_set(0);
     task_watchdog_set(0);
     syscall64_set_linux_abi(0);

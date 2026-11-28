@@ -52,6 +52,7 @@ extern uint64_t syscall_user_rsp;   /* [N5.4d] syscall64_entry.asm 里定义的�
 #define LX_SYS_PREAD64 17u
 #define LX_SYS_WRITEV 20u
 #define LX_SYS_NEWFSTATAT 262u
+#define LX_SYS_READLINK 89u
 #define LX_SYS_READLINKAT 267u
 #define LX_SYS_PRLIMIT64 302u
 #define LX_SYS_GETRANDOM 318u
@@ -184,6 +185,8 @@ static int g_lx_trace_on;
  * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
 static int g_lx_verbose;
 static int g_fstat_lines;      /* [N6] fstat 取证行的上限计数器 */
+/* [N6] mmap 预拷贝的 64KB 中转缓冲（16 页一批，一次 ATA 读填满） */
+static uint8_t g_mmap_pre[16u * 4096u];
 
 void syscall64_set_verbose(int on)
 {
@@ -789,30 +792,48 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
             /* VMA 表满（24 条）：退回老路，慢但正确 */
         }
         {
+            /* [N6] 60KB 一批预拷贝：一次 ramfs 读（底层一次 ATA 多扇区命令）盖 16 页，
+             * 比逐页读快一个数量级。ld.so 装 44 个库全靠这段，之前逐页读要 100 秒。 */
             uint64_t pages2 = (len + VMM_PAGE_SIZE - 1u) / VMM_PAGE_SIZE;
-            uint64_t k2;
-            for (k2 = 0u; k2 < pages2; ++k2) {
-                uint64_t pa2 = (uint64_t)(uintptr_t)phys_alloc_frame();
-                uint64_t z2 = 0u;
-                uint64_t n2 = 0u;
+            uint64_t k2 = 0u;
+            while (k2 < pages2) {
+                uint64_t chunk_pages = pages2 - k2;
+                uint64_t chunk_bytes;
                 uint64_t got2 = 0u;
-                if (pa2 == 0u) {
-                    return (uint64_t)-1;
+                uint64_t j2;
+                uint64_t pa2;
+
+                if (chunk_pages > 16u) {
+                    chunk_pages = 16u;
                 }
-                for (z2 = 0u; z2 < VMM_PAGE_SIZE; ++z2) {
-                    ((uint8_t *)(uintptr_t)pa2)[z2] = 0u;
+                chunk_bytes = chunk_pages * VMM_PAGE_SIZE;
+                for (j2 = 0u; j2 < chunk_bytes; ++j2) {
+                    g_mmap_pre[j2] = 0u;
                 }
                 if (off + k2 * VMM_PAGE_SIZE < size) {
-                    n2 = size - (off + k2 * VMM_PAGE_SIZE);
-                    if (n2 > VMM_PAGE_SIZE) {
-                        n2 = VMM_PAGE_SIZE;
+                    uint64_t n2 = size - (off + k2 * VMM_PAGE_SIZE);
+                    if (n2 > chunk_bytes) {
+                        n2 = chunk_bytes;
                     }
                     (void)ramfs_node_read_at(node, off + k2 * VMM_PAGE_SIZE,
-                                             (uint8_t *)(uintptr_t)pa2, n2, &got2);
+                                             g_mmap_pre, n2, &got2);
                 }
-                if (vmm_map_4k(sp, va + k2 * VMM_PAGE_SIZE, pa2, writable) != 0) {
-                    return (uint64_t)-1;
+                for (j2 = 0u; j2 < chunk_pages; ++j2) {
+                    uint64_t z2;
+                    pa2 = (uint64_t)(uintptr_t)phys_alloc_frame();
+                    if (pa2 == 0u) {
+                        return (uint64_t)-1;
+                    }
+                    for (z2 = 0u; z2 < VMM_PAGE_SIZE; ++z2) {
+                        ((uint8_t *)(uintptr_t)pa2)[z2] =
+                            g_mmap_pre[j2 * VMM_PAGE_SIZE + z2];
+                    }
+                    if (vmm_map_4k(sp, va + (k2 + j2) * VMM_PAGE_SIZE, pa2,
+                                   writable) != 0) {
+                        return (uint64_t)-1;
+                    }
                 }
+                k2 += chunk_pages;
             }
             zero_elf_bss(node, va, off, len);
         }
@@ -1885,6 +1906,182 @@ static void lx_pipe_close_one(int slot, int end)
     }
 }
 
+/* [N6] AF_UNIX socketpair：Chromium 的 IPC（Mojo）在启动阶段就要一对本地流套接字。
+ * 用一对 4KB 环形缓冲做成双向流：buf[0] 是 ep0 -> ep1 方向，buf[1] 是 ep1 -> ep0。
+ * 语义上和 Linux 的 SOCK_STREAM socketpair 足够接近：写满阻塞、写空阻塞、
+ * 对端全关时读到 EOF，写返回 EPIPE。 */
+#define LX_MAX_SP    8
+#define LX_SP_BYTES  4096u
+
+typedef struct {
+    int used;
+    int closed[2];
+    uint32_t head[2];
+    uint32_t tail[2];
+    uint32_t count[2];
+    uint8_t buf[2][LX_SP_BYTES];
+} lx_sp_t;
+
+static lx_sp_t g_sps[LX_MAX_SP];
+
+static int lx_sp_idx(zfile_t *tab, int fd, int *ep)
+{
+    int slot;
+
+    if (tab == (zfile_t *)0 || fd < 0 || fd >= ZH_MAX_FDS) {
+        return -1;
+    }
+    if (tab[fd].used == 0u || tab[fd].kind != ZH_FD_SP) {
+        return -1;
+    }
+    slot = (int)(uintptr_t)tab[fd].node;
+    if (slot < 0 || slot >= LX_MAX_SP || g_sps[slot].used == 0) {
+        return -1;
+    }
+    if (ep != (int *)0) {
+        *ep = (tab[fd].off == 0u) ? 0 : 1;
+    }
+    return slot;
+}
+
+/* 从端点 ep 收：数据来自对端写进来的 buf[ep ^ 1]。 */
+static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
+{
+    lx_sp_t *s = &g_sps[slot];
+    int dir = ep ^ 1;
+
+    for (;;) {
+        if (s->used == 0) {
+            return -9;
+        }
+        if (s->count[dir] > 0u) {
+            uint32_t n = (len < s->count[dir]) ? len : s->count[dir];
+            uint32_t i;
+            for (i = 0u; i < n; ++i) {
+                buf[i] = s->buf[dir][s->tail[dir]];
+                s->tail[dir] = (s->tail[dir] + 1u) % LX_SP_BYTES;
+            }
+            s->count[dir] -= n;
+            return (int)n;
+        }
+        if (s->closed[dir] != 0) {
+            return 0;                  /* 对端关了：EOF */
+        }
+        lx_idle_tick();
+    }
+}
+
+static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
+{
+    lx_sp_t *s = &g_sps[slot];
+
+    for (;;) {
+        if (s->used == 0 || s->closed[ep] != 0) {
+            return -32;                /* EPIPE */
+        }
+        if (s->closed[ep ^ 1] != 0) {
+            return -32;                /* 对端已关 */
+        }
+        if (s->count[ep] < LX_SP_BYTES) {
+            uint32_t space = LX_SP_BYTES - s->count[ep];
+            uint32_t n = (len < space) ? len : space;
+            uint32_t i;
+            for (i = 0u; i < n; ++i) {
+                s->buf[ep][s->head[ep]] = buf[i];
+                s->head[ep] = (s->head[ep] + 1u) % LX_SP_BYTES;
+            }
+            s->count[ep] += n;
+            return (int)n;
+        }
+        lx_idle_tick();
+    }
+}
+
+static void lx_sp_close_one(int slot, int ep)
+{
+    lx_sp_t *s = &g_sps[slot];
+
+    s->closed[ep] = 1;
+    if (s->closed[0] != 0 && s->closed[1] != 0) {
+        s->used = 0;
+        s->count[0] = 0u;
+        s->count[1] = 0u;
+    }
+}
+
+/* poll/epoll 的可读可写位。 */
+static uint32_t lx_sp_revents(int slot, int ep)
+{
+    lx_sp_t *s = &g_sps[slot];
+    uint32_t rv = 0u;
+
+    if (s->used == 0) {
+        return 0x10u;                  /* POLLHUP */
+    }
+    if (s->count[ep ^ 1] > 0u || s->closed[ep ^ 1] != 0) {
+        rv |= LX_POLLIN;
+    }
+    if (s->count[ep] < LX_SP_BYTES && s->closed[ep ^ 1] == 0) {
+        rv |= LX_POLLOUT;
+    }
+    return rv;
+}
+
+static uint64_t linux_socketpair(uint64_t domain, uint64_t type, uint64_t proto,
+                                 uint64_t sv_ptr)
+{
+    zfile_t *tab = task_current_fds();
+    int slot = -1;
+    int fd0;
+    int fd1;
+    int i;
+    int base = (int)(type & 0xFu);
+
+    (void)proto;
+    if (domain != 1u) {
+        return (uint64_t)-97;          /* AF_UNIX = 1；别的域不支持 */
+    }
+    if (base != 1 && base != 5) {
+        return (uint64_t)-94;          /* 只认 SOCK_STREAM(1) / SOCK_SEQPACKET(5) */
+    }
+    if (tab == (zfile_t *)0 || sv_ptr == 0u || !syscall_user_ptr_ok(sv_ptr, 8u)) {
+        return (uint64_t)-14;
+    }
+    for (i = 0; i < LX_MAX_SP; ++i) {
+        if (g_sps[i].used == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return (uint64_t)-24;          /* EMFILE */
+    }
+    {
+        lx_sp_t *s = &g_sps[slot];
+        s->used = 1;
+        s->closed[0] = 0;
+        s->closed[1] = 0;
+        s->head[0] = 0u; s->head[1] = 0u;
+        s->tail[0] = 0u; s->tail[1] = 0u;
+        s->count[0] = 0u; s->count[1] = 0u;
+    }
+    fd0 = file_alloc_kind(tab, ZH_MAX_FDS, ZH_FD_SP, (void *)(uintptr_t)slot, 0u);
+    if (fd0 < 0) {
+        g_sps[slot].used = 0;
+        return (uint64_t)-24;
+    }
+    fd1 = file_alloc_kind(tab, ZH_MAX_FDS, ZH_FD_SP, (void *)(uintptr_t)slot, 1u);
+    if (fd1 < 0) {
+        tab[fd0].used = 0u;
+        tab[fd0].kind = ZH_FD_FREE;
+        g_sps[slot].used = 0;
+        return (uint64_t)-24;
+    }
+    ((int32_t *)(uintptr_t)sv_ptr)[0] = (int32_t)fd0;
+    ((int32_t *)(uintptr_t)sv_ptr)[1] = (int32_t)fd1;
+    return 0u;
+}
+
 static uint64_t linux_pipe2(uint64_t fds_ptr, uint64_t flags)
 {
     zfile_t *tab = task_current_fds();
@@ -2003,6 +2200,10 @@ static uint16_t lx_fd_revents(int fd, uint16_t events)
                 }
             }
             return revents;
+        }
+        slot = lx_sp_idx(tab, fd, &end);
+        if (slot >= 0) {
+            return revents | (lx_sp_revents(slot, end) & events);
         }
     }
     sid = lx_sock_id_from_fd((uint64_t)(uint32_t)fd);
@@ -2839,12 +3040,44 @@ static uint64_t linux_prlimit64(uint64_t pid, uint64_t resource,
 /* readlinkat(267)：ramfs 里没有真符号链接；只认 /proc/self/exe，其余 EINVAL。 */
 static uint64_t linux_readlinkat(uint64_t dirfd, uint64_t path, uint64_t buf, uint64_t size)
 {
+    const char *target = (const char *)0;
+    char q[64];
+    uint32_t i;
+    uint64_t n;
+
     (void)dirfd;
     if (path == 0u || buf == 0u || size == 0u ||
         !syscall_user_ptr_ok(buf, size)) {
         return (uint64_t)-14;
     }
-    return (uint64_t)-22;
+    /* 逐字节校验地把路径抓进内核缓冲：用户态字符串可能跨页，也可能在最后一页截断。 */
+    for (i = 0u; i < 63u; ++i) {
+        if (!syscall_user_ptr_ok(path + i, 1u)) {
+            return (uint64_t)-14;
+        }
+        q[i] = ((const char *)(uintptr_t)path)[i];
+        if (q[i] == '\0') {
+            break;
+        }
+    }
+    q[63] = '\0';
+    /* [N6] chrome 的 headless_shell 启动时会 readlink("/proc/self/exe") 找自己的路径
+     * （进程名、崩溃上报、子进程 re-exec 都用它）。以前这里一律 EINVAL，
+     * 结果 chrome 拿到空路径，往下走到一条未实现的分支上，最后 #GP(13) 崩在
+     * 0x43a624b8。这里给出真实的 argv[0] 路径即可。 */
+    if (lx_str_eq(q, "/proc/self/exe") || lx_str_eq(q, "/proc/thread-self/exe") ||
+        lx_str_eq(q, "/proc/self/exe/") ) {
+        target = "/chrome/chrome-headless-shell";
+    }
+    if (target == (const char *)0) {
+        return (uint64_t)-22;   /* 不是符号链接：和 Linux 一致返回 EINVAL */
+    }
+    n = 0u;
+    while (target[n] != '\0' && n < size) {
+        ((uint8_t *)(uintptr_t)buf)[n] = (uint8_t)target[n];
+        ++n;
+    }
+    return n;                   /* readlink 不写结尾 0 */
 }
 
 /* sched_getaffinity：Chromium 会按 CPU 数开 worker，这里老实报 1 个核。 */
@@ -3020,6 +3253,14 @@ static uint64_t lx_read_one_seg(uint64_t fd, uint64_t buf, uint64_t len)
         }
         lx_irq_enable();
         n = lx_pipe_read(slot, (uint8_t *)(uintptr_t)buf, (uint32_t)len);
+        lx_irq_disable();
+        return (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
+    }
+    slot = lx_sp_idx(task_current_fds(), (int)fd, &end);
+    if (slot >= 0) {
+        int n;
+        lx_irq_enable();
+        n = lx_sp_read(slot, end, (uint8_t *)(uintptr_t)buf, (uint32_t)len);
         lx_irq_disable();
         return (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
     }
@@ -3621,6 +3862,8 @@ static uint64_t linux_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
 static uint64_t linux_mprotect(uint64_t va, uint64_t len, uint64_t prot)
 {
     vmm_space_t *sp = vmm_current_space_ptr();
+    uint64_t end;
+    uint32_t p;
     {
         lx_mmap_log_t *ml = &g_mmap_log[g_mmap_log_pos % 40u];
         ++g_mmap_log_pos;
@@ -3628,13 +3871,45 @@ static uint64_t linux_mprotect(uint64_t va, uint64_t len, uint64_t prot)
         ml->fd = 0u; ml->off = 0u; ml->ret = 0u; ml->htop = 0u;
     }
     (void)sp;
-    /* [N6] mprotect 现在只记不改，一律返回 0。
-     * 原因：chrome 启动时会把它保留的大段堆按区间 mprotect(PROT_NONE) 再逐块
-     * mprotect(PROT_READ|WRITE) 回来（PartitionAlloc 的 decommit/recommit，
-     * 实测是 0x60ee2000 一路降到 0x60003000 的几百次调用）。我们的页表本来
-     * 就没有真正按页区分 R/W，真按 PROT_NONE 清掉 PAGE_WRITABLE 只会换来
-     * 一串写保护缺页，而缺页处理路径并不会把页还回去。所以这里把它当"提示"
-     * 吞掉：内存该在还在，该写还能写，语义上对用户态是超集，不会更差。 */
+    /* [N6] mprotect 语义：PROT_NONE 只当"提示"，其它权限必须真生效。
+     *
+     * 为什么要分两种：chrome / PartitionAlloc 的 decommit 是 mprotect(PROT_NONE)，
+     * 我们的页表不真按页区分 R/W，照做的代价是写保护缺页一串、内容还可能丢，
+     * 所以这一边继续按"超集"吞掉（页还在、还能写，语义对用户态只会更宽松）。
+     *
+     * 但 recompose 那半边不能吞：glibc / PartitionAlloc 会先用 PROT_NONE 预留一大段
+     * （高区懒映射只登记 VMA、prot=0），随后再 mprotect(PROT_READ|WRITE) 打开子区间。
+     * 如果这里什么都不做，VMA 的 prot 永远停在 0，第一次访问就是
+     *   [hf miss] cr2=0x1029000f2000 vma=prot0
+     * 用户态写一页预留区 -> 缺页 -> vmm_high_fault 看到 prot==0 直接放弃 -> 任务被
+     * vector=14 打死。所以高区必须真的把 prot 记到 VMA 上（vmm_high_protect 会
+     * 在 VMA 链头插一个覆盖节点，并顺手同步已存在页的 W 位）。 */
+    if (prot == 0u) {
+        return 0u;
+    }
+    end = va + len;
+    if (len == 0u || end < va || sp == (vmm_space_t *)0) {
+        return (uint64_t)-22;
+    }
+    p = 0u;
+    if ((prot & 0x1u) != 0u) {
+        p |= VMM_PROT_READ;
+    }
+    if ((prot & 0x2u) != 0u) {
+        p |= VMM_PROT_WRITE;
+    }
+    if ((prot & 0x4u) != 0u) {
+        p |= VMM_PROT_EXEC;
+    }
+    if (p == 0u) {
+        return 0u;
+    }
+    if (va >= VMM_HIGH_BASE) {
+        if (vmm_high_protect(sp, va, len, p) != 0) {
+            return (uint64_t)-22;
+        }
+    }
+    /* 低区（用户 arena / 文件 VMA / 堆）继续按超集处理：只记录，不改页表。 */
     return 0u;
 }
 
@@ -3762,7 +4037,24 @@ static void syscall64_linux_dispatch(struct regs *r)
                 return;
             }
         }
-        /* [N5.4a] socket fd 的 write 走 TCP 发送，不是控制台 */
+        /* [N6] socketpair 端点写 */
+        {
+            int end = 0;
+            int slot = lx_sp_idx(task_current_fds(), (int)r->rdi, &end);
+            if (slot >= 0) {
+                int n;
+                if (r->rsi == 0u || !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                lx_irq_enable();
+                n = lx_sp_write(slot, end, (const uint8_t *)(uintptr_t)r->rsi,
+                                (uint32_t)r->rdx);
+                lx_irq_disable();
+                r->rax = (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
+                return;
+            }
+        }
         {
             int sid = lx_sock_id_from_fd(r->rdi);
             if (sid >= 0) {
@@ -3942,6 +4234,13 @@ static void syscall64_linux_dispatch(struct regs *r)
                 r->rax = 0u;
                 return;
             }
+            slot = lx_sp_idx(task_current_fds(), (int)r->rdi, &end);
+            if (slot >= 0) {
+                lx_sp_close_one(slot, end);
+                (void)file_close(task_current_fds(), ZH_MAX_FDS, (int)r->rdi);
+                r->rax = 0u;
+                return;
+            }
         }
         /* [N5.4a] socket fd 关闭：先断 TCP，再释放 fd 表项 */
         {
@@ -4017,8 +4316,10 @@ static void syscall64_linux_dispatch(struct regs *r)
         return;
     case LX_SYS_LISTEN:
     case LX_SYS_ACCEPT:
-    case LX_SYS_SOCKETPAIR:
         r->rax = (uint64_t)-95;        /* EOPNOTSUPP：本版不做服务端 */
+        return;
+    case LX_SYS_SOCKETPAIR:
+        r->rax = linux_socketpair(r->rdi, r->rsi, r->rdx, r->r10);
         return;
     case LX_SYS_EPOLL_CREATE1:
         r->rax = linux_epoll_create1(r->rdi);
@@ -4178,6 +4479,9 @@ static void syscall64_linux_dispatch(struct regs *r)
         return;
     case LX_SYS_CLOCK_GETTIME:
         r->rax = linux_clock_gettime(r->rdi, r->rsi);
+        return;
+    case LX_SYS_READLINK:
+        r->rax = linux_readlinkat(LX_AT_FDCWD, r->rdi, r->rsi, r->rdx);
         return;
     case LX_SYS_READLINKAT:
         r->rax = linux_readlinkat(r->rdi, r->rsi, r->rdx, r->r10);

@@ -80,6 +80,24 @@ int file_alloc_socket(zfile_t *tab, int n, void *sock)
     return fd;
 }
 
+/* [N6] 通用 fd 分配：kind/node/off 由调用方指定，供 socketpair 之类的新类型用。 */
+int file_alloc_kind(zfile_t *tab, int n, uint32_t kind, void *node, uint64_t off)
+{
+    int fd;
+
+    if (tab == (zfile_t *)0) {
+        return -1;
+    }
+    fd = fd_alloc(tab, n);
+    if (fd < 0) {
+        return -1;
+    }
+    tab[fd].kind = kind;
+    tab[fd].node = node;
+    tab[fd].off = off;
+    return fd;
+}
+
 /* [N6] 伪设备 fd：/dev/null、/dev/zero、/dev/urandom。
  * node 里只存设备编号，读写语义全在 syscall64.c 里按编号分流。 */
 int file_alloc_dev(zfile_t *tab, int n, uint32_t dev_id)
