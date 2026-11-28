@@ -320,6 +320,17 @@ int vmm_space_create(vmm_space_t *s, uint64_t va_base)
     }
     s->high_top = 0u;
     s->vmas = (struct vmm_vma *)0;
+    /* [N6] 文件 VMA 表必须清零：vmm_space_t 是 kmalloc 出来的，不清零的话
+     * used 字段是随机值，vmm_file_find() 会把任何缺页误判成"文件页"，
+     * 用垃圾 node 指针去读文件，整机就崩在毫无关系的地址上。 */
+    for (k = 0u; k < (uint32_t)VMM_FILE_VMA_MAX; ++k) {
+        s->file_vmas[k].used = 0u;
+        s->file_vmas[k].va = 0u;
+        s->file_vmas[k].len = 0u;
+        s->file_vmas[k].file_off = 0u;
+        s->file_vmas[k].node = (void *)0;
+        s->file_vmas[k].writable = 0u;
+    }
 
     return 0;
 }
@@ -600,6 +611,196 @@ static int vmm_high_fault(vmm_space_t *s, uint64_t va, uint64_t err)
     return 1;
 }
 
+/* ===== [N6] 文件页按需映射 =====
+ * mmap 一个文件时只登记 VMA（va -> node + file_off），一帧都不分配；
+ * 用户第一次碰某页，vmm_file_fault() 才从 ramfs 读那一页进物理帧。
+ * 这是 216MB 的 chrome-headless-shell 能装进来的前提。
+ */
+
+static vmm_file_reader_t g_file_reader;
+static uint32_t g_file_faults;
+
+uint32_t vmm_file_fault_count(void)
+{
+    return g_file_faults;
+}
+
+void vmm_set_file_reader(vmm_file_reader_t fn)
+{
+    g_file_reader = fn;
+}
+
+static vmm_file_vma_t *vmm_file_slot(vmm_space_t *s, uint64_t va, uint64_t len)
+{
+    uint32_t i;
+    uint64_t end = va + len;
+
+    /* ld.so 会把同一个 .so 的几个段用 MAP_FIXED 拼在一起，重叠就复用同一项。 */
+    for (i = 0u; i < (uint32_t)VMM_FILE_VMA_MAX; ++i) {
+        vmm_file_vma_t *v = &s->file_vmas[i];
+        if (v->used != 0u && va < v->va + v->len && end > v->va) {
+            return v;
+        }
+    }
+    for (i = 0u; i < (uint32_t)VMM_FILE_VMA_MAX; ++i) {
+        if (s->file_vmas[i].used == 0u) {
+            return &s->file_vmas[i];
+        }
+    }
+    return (vmm_file_vma_t *)0;
+}
+
+static vmm_file_vma_t *vmm_file_find(vmm_space_t *s, uint64_t va)
+{
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)VMM_FILE_VMA_MAX; ++i) {
+        vmm_file_vma_t *v = &s->file_vmas[i];
+        if (v->used != 0u && va >= v->va && va < v->va + v->len) {
+            return v;
+        }
+    }
+    return (vmm_file_vma_t *)0;
+}
+
+/* 释放这一页已有的帧并撤掉按需登记，给新 VMA 让位。 */
+static void vmm_file_clear_page(vmm_space_t *s, uint64_t va)
+{
+    uint64_t *pt = vmm_pte_page(s, va, 0);
+    uint64_t idx = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+
+    if (pt != (uint64_t *)0 && (pt[idx] & PAGE_PRESENT) != 0u) {
+        (void)phys_release_frame(pt[idx] & PHYS_MASK);
+        pt[idx] = 0u;
+    }
+    if (s->desire != (uint8_t *)0) {
+        vmm_want_set(s->desire, (va - s->va_base) >> 12, 0u);
+    }
+}
+
+int vmm_file_map(vmm_space_t *s, uint64_t va, uint64_t len, void *node,
+                 uint64_t file_off, int writable)
+{
+    uint64_t rounded;
+    uint64_t i;
+    vmm_file_vma_t *v;
+
+    if (s == (vmm_space_t *)0 || node == (void *)0 || len == 0u ||
+        s->pd_pa == 0u) {
+        return -1;
+    }
+    if ((va & (VMM_PAGE_SIZE - 1u)) != 0u || va < s->va_base ||
+        va + len > s->va_base + VMM_USER_ARENA_SPAN) {
+        return -1;
+    }
+    rounded = (len + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
+    v = vmm_file_slot(s, va, rounded);
+    if (v == (vmm_file_vma_t *)0) {
+        return -1;                  /* 表满：调用方退回老的预拷贝路径 */
+    }
+    v->va = va;
+    v->len = rounded;
+    v->file_off = file_off;
+    v->node = node;
+    v->writable = (uint32_t)((writable != 0) ? 1u : 0u);
+    v->used = 1u;
+
+    /* [N6] 这里**故意**不清已有页。ld.so 用 MAP_FIXED 把 libc 摆到它算好的地址，
+     * 而那些地址和 elf_load_at 预装的主程序段是重叠的：清页会把主程序的 .data
+     * 整个释放掉，随后第一次访问就从 libc 文件的错误偏移读内容，进程直接崩在
+     * 0x40040358 这种毫无关系的地址上。保留已有 PTE，缺页只在页不存在时才填。 */
+    (void)i;
+    return 0;
+}
+
+int vmm_file_unmap(vmm_space_t *s, uint64_t va, uint64_t len)
+{
+    uint32_t i;
+    uint64_t end;
+
+    if (s == (vmm_space_t *)0 || len == 0u) {
+        return -1;
+    }
+    end = va + len;
+    for (i = 0u; i < (uint32_t)VMM_FILE_VMA_MAX; ++i) {
+        vmm_file_vma_t *v = &s->file_vmas[i];
+        if (v->used == 0u) {
+            continue;
+        }
+        if (va >= v->va + v->len || end <= v->va) {
+            continue;
+        }
+        if (va <= v->va && end >= v->va + v->len) {
+            v->used = 0u;
+            v->node = (void *)0;
+        }
+        /* 部分重叠：这一段还没被真正用到，先把 VMA 截到不重叠的部分之外 */
+        else if (va <= v->va) {
+            v->va = end;
+            v->len = (v->va + v->len) - end;
+            v->file_off += (end - v->va);
+        } else {
+            v->len = va - v->va;
+        }
+    }
+    return 0;
+}
+
+/* 缺页时读一页：命中文件 VMA 返回 1，否则返回 0 交给按需/异常路径。 */
+static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
+{
+    vmm_file_vma_t *v;
+    uint64_t *pt;
+    uint64_t pte_index;
+    uint64_t pa;
+    uint64_t flags;
+    uint64_t pos;
+    uint64_t z;
+    int got;
+
+    if ((err & 0x1u) != 0u) {
+        return 0;                   /* 页已经存在：不是文件缺页 */
+    }
+    v = vmm_file_find(s, va);
+    if (v == (vmm_file_vma_t *)0) {
+        return 0;
+    }
+    pt = vmm_pte_page(s, va, 1);
+    if (pt == (uint64_t *)0) {
+        return 0;
+    }
+    pte_index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+    if ((pt[pte_index] & PAGE_PRESENT) != 0u) {
+        return 0;
+    }
+    pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+    if (pa == 0u) {
+        return 0;
+    }
+    /* 先整页清零，再把文件里能读到的部分盖上去；超出文件尾的部分保持零（.bss）。 */
+    for (z = 0u; z < VMM_PAGE_SIZE; ++z) {
+        ((uint8_t *)(uintptr_t)pa)[z] = 0u;
+    }
+    pos = v->file_off + (va - v->va);
+    got = 0;
+    if (g_file_reader != (vmm_file_reader_t)0) {
+        got = g_file_reader(v->node, pos, (uint8_t *)(uintptr_t)pa, VMM_PAGE_SIZE);
+    }
+    if (got < 0) {
+        got = 0;                   /* 读失败当零页，至少不把进程打死 */
+    }
+    flags = PAGE_PRESENT | PAGE_USER;
+    if (v->writable != 0u) {
+        flags |= PAGE_WRITABLE;
+    }
+    pt[pte_index] = (pa & PHYS_MASK) | flags;
+    if (s->desire != (uint8_t *)0) {
+        vmm_want_set(s->desire, (va - s->va_base) >> 12, 0u);
+    }
+    ++g_file_faults;
+    return 1;
+}
+
 /*
  * [ADD] M16：按需分配分支，这一页你从没碰过，但装载时答应过它存在。判据是页不存在
  * （err bit0=0）、落在私有窗口内、desire[index] 非零（装载器用 vmm_space_want() 登记过）。
@@ -677,6 +878,10 @@ int vmm_page_fault(uint64_t va, uint64_t err)
     }
     if (va >= VMM_HIGH_BASE && va < VMM_HIGH_END) {
         return vmm_high_fault(space, va, err);
+    }
+    fixed = vmm_file_fault(space, va, err);
+    if (fixed != 0) {
+        return fixed;
     }
     return vmm_demand_fault_here(space, va, err);
 }
@@ -958,6 +1163,13 @@ static int vmm_vma_clone(vmm_space_t *dst, const vmm_space_t *src)
         v = v->next;
     }
     dst->vmas = head;
+    /* [N6] 文件 VMA 也要继承：否则 fork 出来的子进程碰到文件页会找不到来源，被当野指针打死。 */
+    {
+        uint32_t k;
+        for (k = 0u; k < (uint32_t)VMM_FILE_VMA_MAX; ++k) {
+            dst->file_vmas[k] = src->file_vmas[k];
+        }
+    }
     return 0;
 }
 
@@ -975,6 +1187,7 @@ int vmm_unmap_range(vmm_space_t *s, uint64_t va, uint64_t len)
     if (va < s->va_base || va + len > s->va_base + VMM_USER_ARENA_SPAN) {
         return -1;
     }
+    (void)vmm_file_unmap(s, va, len);   /* [N6] 文件 VMA 跟着一起失效 */
     end = va + len;
     for (i = va; i < end; i += VMM_PAGE_SIZE) {
         uint64_t desire_idx = (i - s->va_base) >> 12;

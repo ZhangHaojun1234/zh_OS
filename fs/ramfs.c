@@ -6,6 +6,7 @@
 
 #include "../users/users.h"   /* user_current / user_is_root：权限判断 */
 #include "../mm/heap.h"       /* kmalloc / kfree：节点与文件内容分配 */
+#include "../drivers/ata.h"   /* [N6] ata_read_sector_slave：磁盘 pak 后备 */
 
 /* 本地常量与工具                                                     */
 
@@ -793,17 +794,110 @@ int ramfs_node_read_at(ramfs_node_t *node, uint64_t off, uint8_t *buf,
     if (node->type != RAMFS_FILE) {
         return RAMFS_ERR_ISDIR;
     }
-    if (off >= node->size || node->data == 0) {
+    if (off >= node->size) {
         return RAMFS_OK;   /* 越过文件尾：读 0 字节，就是 EOF */
     }
     n = node->size - off;
     if (n > maxlen) {
         n = maxlen;
     }
+    if (node->on_disk != 0u) {
+        /* [N6] 磁盘 pak 后备：按扇区拼，扇区内偏移不一定为 0。 */
+        uint64_t pos = node->disk_off + off;
+        uint64_t done = 0u;
+        uint8_t sec[512];
+        while (done < n) {
+            uint32_t in_sec = (uint32_t)(pos & 511u);
+            uint64_t chunk = 512u - (uint64_t)in_sec;
+            uint64_t i;
+            if (chunk > n - done) {
+                chunk = n - done;
+            }
+            if (ata_read_sector_slave((uint32_t)(node->disk_lba + (pos >> 9)),
+                                      sec) != ATA_OK) {
+                return RAMFS_ERR_INVAL;
+            }
+            for (i = 0u; i < chunk; ++i) {
+                buf[done + i] = sec[in_sec + i];
+            }
+            done += chunk;
+            pos += chunk;
+        }
+        *outlen = n;
+        return RAMFS_OK;
+    }
+    if (node->data == 0) {
+        return RAMFS_OK;
+    }
     for (uint64_t i = 0; i < n; ++i) {
         buf[i] = node->data[off + i];
     }
     *outlen = n;
+    return RAMFS_OK;
+}
+
+/* [N6] 内核态建目录：跳过 can_write 权限检查。
+ * pakfs 挂载时 shell 用户是 zh（uid=1000），根目录对普通用户不可写，
+ * ramfs_mkdir("/chrome") 会返回 PERM。装载镜像属于内核行为，应当放行。 */
+int ramfs_register_dir(const char *path)
+{
+    int err = RAMFS_OK;
+    char name[RAMFS_COMP_SZ];
+    ramfs_node_t *parent = resolve_parent(path, name, &err);
+    ramfs_node_t *nd;
+
+    if (parent == 0) {
+        return err;
+    }
+    if (parent->type != RAMFS_DIR) {
+        return RAMFS_ERR_NOTDIR;
+    }
+    if (node_find_child(parent, name) != 0) {
+        return RAMFS_ERR_EXIST;
+    }
+    nd = ramfs_node_new(name, RAMFS_DIR);
+    if (nd == 0) {
+        return RAMFS_ERR_NOMEM;
+    }
+    node_attach(parent, nd);
+    return RAMFS_OK;
+}
+
+/* [N6] 挂磁盘后备文件：内容留在 pak 镜像里，节点只记 size/lba/off。 */
+int ramfs_register_disk_file(const char *path, uint64_t disk_off, uint64_t size,
+                             uint32_t lba)
+{
+    int err = RAMFS_OK;
+    char name[RAMFS_COMP_SZ];
+    ramfs_node_t *parent = resolve_parent(path, name, &err);
+    ramfs_node_t *child;
+
+    if (parent == 0) {
+        return err;
+    }
+    if (parent->type != RAMFS_DIR) {
+        return RAMFS_ERR_NOTDIR;
+    }
+    child = node_find_child(parent, name);
+    if (child != 0) {
+        if (child->type != RAMFS_FILE) {
+            return RAMFS_ERR_EXIST;
+        }
+    } else {
+        child = ramfs_node_new(name, RAMFS_FILE);
+        if (child == 0) {
+            return RAMFS_ERR_NOMEM;
+        }
+        child->parent = parent;
+        child->next = parent->children;
+        parent->children = child;
+    }
+    child->size = size;
+    child->data = 0;
+    child->owns_data = 0u;
+    child->on_disk = 1u;
+    child->disk_lba = lba;
+    child->disk_off = disk_off;
     return RAMFS_OK;
 }
 

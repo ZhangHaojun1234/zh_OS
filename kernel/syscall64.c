@@ -567,6 +567,21 @@ static void zero_elf_bss(ramfs_node_t *node, uint64_t va, uint64_t off, uint64_t
     }
 }
 
+/* [N6] 给 vmm 的文件页回调：读 node 的一段进物理帧，返回实际读到的字节数。
+ * vmm 不认识 ramfs，靠这个回调把两层接起来。 */
+static int lx_fs_read_page(void *node, uint64_t off, uint8_t *buf, uint64_t len)
+{
+    uint64_t got = 0u;
+
+    if (node == (void *)0) {
+        return -1;
+    }
+    if (ramfs_node_read_at((ramfs_node_t *)node, off, buf, len, &got) != RAMFS_OK) {
+        return -1;
+    }
+    return (int)got;
+}
+
 static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                            uint64_t flags, uint64_t fd, uint64_t off)
 {
@@ -721,29 +736,40 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         if (va == 0u) {
             return (uint64_t)-1;
         }
-        pages = (len + VMM_PAGE_SIZE - 1u) / VMM_PAGE_SIZE;
-        for (i = 0u; i < pages; ++i) {
-            pa = (uint64_t)(uintptr_t)phys_alloc_frame();
-            if (pa == 0u) {
-                return (uint64_t)-1;
-            }
-            for (got = 0u; got < VMM_PAGE_SIZE; ++got) {
-                ((uint8_t *)(uintptr_t)pa)[got] = 0u;
-            }
-            copy = 0u;
-            if (off + i * VMM_PAGE_SIZE < size) {
-                copy = size - (off + i * VMM_PAGE_SIZE);
-                if (copy > VMM_PAGE_SIZE) {
-                    copy = VMM_PAGE_SIZE;
+        /* [N6] 这里保持逐页预拷贝。为什么不用按需：
+         * ld.so 用 MAP_FIXED 把同一个 .so 的多个段拼到它自己算出来的基址上，
+         * 那些地址与 elf_load_at 预装的主程序段/库段是重叠的。按需映射一旦
+         * 清掉已有页（或反过来保留旧页），第一次访问读到的就是别的段的文件
+         * 偏移，进程直接跑飞（实测 cr2=0 或 cr2=0x40040358）。文件页按需留给
+         * ELF 装载路径（elf.c 的 elf_load_at），那条路没有 MAP_FIXED 复用。 */
+        {
+            uint64_t pages2 = (len + VMM_PAGE_SIZE - 1u) / VMM_PAGE_SIZE;
+            uint64_t k2;
+            for (k2 = 0u; k2 < pages2; ++k2) {
+                uint64_t pa2 = (uint64_t)(uintptr_t)phys_alloc_frame();
+                uint64_t z2 = 0u;
+                uint64_t n2 = 0u;
+                uint64_t got2 = 0u;
+                if (pa2 == 0u) {
+                    return (uint64_t)-1;
                 }
-                (void)ramfs_node_read_at(node, off + i * VMM_PAGE_SIZE,
-                                         (uint8_t *)(uintptr_t)pa, copy, &got);
+                for (z2 = 0u; z2 < VMM_PAGE_SIZE; ++z2) {
+                    ((uint8_t *)(uintptr_t)pa2)[z2] = 0u;
+                }
+                if (off + k2 * VMM_PAGE_SIZE < size) {
+                    n2 = size - (off + k2 * VMM_PAGE_SIZE);
+                    if (n2 > VMM_PAGE_SIZE) {
+                        n2 = VMM_PAGE_SIZE;
+                    }
+                    (void)ramfs_node_read_at(node, off + k2 * VMM_PAGE_SIZE,
+                                             (uint8_t *)(uintptr_t)pa2, n2, &got2);
+                }
+                if (vmm_map_4k(sp, va + k2 * VMM_PAGE_SIZE, pa2, writable) != 0) {
+                    return (uint64_t)-1;
+                }
             }
-            if (vmm_map_4k(sp, va + i * VMM_PAGE_SIZE, pa, writable) != 0) {
-                return (uint64_t)-1;
-            }
+            zero_elf_bss(node, va, off, len);
         }
-        zero_elf_bss(node, va, off, len);
         if (g_mmap_log_pos != 0u) {
             g_mmap_log[(g_mmap_log_pos - 1u) % 40u].ret = va;
         }

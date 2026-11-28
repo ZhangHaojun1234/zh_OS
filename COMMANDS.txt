@@ -516,6 +516,12 @@ shell/commands.c 的 shell_command_table 对齐（当前 78 条）。它不参�
                          realloc 退回 malloc+copy；再加 fd 表扩容验（连开 100 个 fd）
                          和伪设备 /dev/null /dev/zero /dev/urandom /dev/shm；期望
                          "N6 PASS: readv/ioctl/fcntl/getcwd/statfs/mincore/cap/rlimit/time"
+      用法20：elf pak N6 批次4：磁盘 pak 通路。从第二块盘（IDE0 slave，LBA 0）挂
+                         pak 镜像到 /chrome——挂载只建节点，内容留在盘上，
+                         读的时候 ramfs_node_read_at 现场发 ata_read_sector_slave。
+                         镜像由 build/n6/pack.py 生成（ZHPAK001 + 条目表 + 512 对齐）。
+                         QEMU 起机要带 -hdb build/n6/test.pak；期望
+                         "mounted files: 2" + "N6 PASS: pak mount + disk-backed read"
 
     elf parse 打出来的东西：
       blob size : 4744 bytes, embedded in the kernel image (no file system yet)

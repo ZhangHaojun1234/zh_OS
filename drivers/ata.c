@@ -146,10 +146,15 @@ static inline void ata_outsw(uint16_t port, const void *buf, uint32_t words)
 
 static inline void ata_insw(uint16_t port, void *buf, uint32_t words)
 {
-    uint16_t p = port;
-    void *dst = buf;
-    uint32_t cnt = words;
-    __asm__ volatile("rep insw" : "+D"(dst), "+d"(p), "+c"(cnt) : : "memory");
+    /* [N6] 改成逐字读。原来的 `rep insw` 在从盘上搬回来的内容只有第一个字对，
+     * 后面全是栈垃圾（0x1F0 上 rep insw 的目的地址受 ES 段影响，长模式下不可靠）。
+     * PIO 本来就是慢路径，正确性优先。 */
+    uint16_t *dst = (uint16_t *)buf;
+    uint32_t i;
+
+    for (i = 0u; i < words; ++i) {
+        dst[i] = ata_inw(port);
+    }
 }
 
 int ata_read_sector(uint32_t lba, uint8_t *buf)

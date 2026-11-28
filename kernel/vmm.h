@@ -49,6 +49,26 @@
 
 struct vmm_vma;   /* [N5.2d] 高地址区间的权限/存在记录，定义在 vmm.c */
 
+/*
+ * [N6] 文件映射 VMA：只记"这段虚拟区间对应哪个文件的哪一段"，
+ * 真正的读盘推迟到缺页。这是 chrome 那种 216MB 单体的前提：
+ * mmap 时不能把 216MB 一次性拷进物理内存。
+ */
+#define VMM_FILE_VMA_MAX 24
+
+typedef struct {
+    uint64_t va;        /* 起始虚拟地址（页对齐） */
+    uint64_t len;       /* 长度（页对齐后的字节数） */
+    uint64_t file_off;  /* 在文件里的起始偏移 */
+    void    *node;      /* ramfs_node_t *，由 syscall 层给 */
+    uint32_t used;
+    uint32_t writable;
+} vmm_file_vma_t;
+
+/* 读一页文件内容的回调：vmm 不认识 ramfs，由 syscall64.c 注册。 */
+typedef int (*vmm_file_reader_t)(void *node, uint64_t off, uint8_t *buf,
+                                 uint64_t len);
+
 /* 一个进程的地址空间。四个 *_pa 只是把页表的物理地址留着，方便 `vmspace` 打印。 */
 typedef struct {
     uint64_t cr3;        /* PML4 的物理地址，换进程时 mov cr3 */
@@ -69,6 +89,8 @@ typedef struct {
     uint64_t high_pdpt_pa[VMM_HIGH_PML4_COUNT];
     uint64_t high_top;
     struct vmm_vma *vmas;
+    /* [N6] 文件映射表：每项一段"va 对应 node 的某段"，缺页时按页读。 */
+    vmm_file_vma_t file_vmas[VMM_FILE_VMA_MAX];
 } vmm_space_t;
 
 /* [M16] 按需页的"愿望位"：告诉 #PF 处理函数这一页该不该可写。 */
@@ -140,6 +162,15 @@ int vmm_current_space(vmm_space_t *out);
 
 /* [M16] 统一的缺页入口：M15 的 COW 分支 + 新的"按需分配"分支都在这里。 */
 int vmm_page_fault(uint64_t va, uint64_t err);
+
+/* [N6] 文件页按需映射：登记一段 va -> node/file_off 的区间，不分配帧；
+ * 第一次读写某页时由 vmm_page_fault 走 vmm_file_fault，读那一页进物理帧。
+ * 返回 0 成功，-1 失败（表满 / 区间非法）。 */
+void vmm_set_file_reader(vmm_file_reader_t fn);
+int vmm_file_map(vmm_space_t *s, uint64_t va, uint64_t len, void *node,
+                 uint64_t file_off, int writable);
+int vmm_file_unmap(vmm_space_t *s, uint64_t va, uint64_t len);
+uint32_t vmm_file_fault_count(void);
 
 uint64_t vmm_probe(const vmm_space_t *s, uint64_t va);
 

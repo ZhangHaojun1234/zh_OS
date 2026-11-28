@@ -22,6 +22,9 @@ typedef struct ramfs_node {
     uint64_t size;                 /* 文件字节数；目录恒为 0 */
     uint8_t *data;                 /* 文件内容，kmalloc 分配；目录为 NULL */
     uint8_t owns_data;             /* 1 = data 由 ramfs 分配，删除时 kfree；0 = 外部只读 blob */
+    uint8_t on_disk;               /* [N6] 1 = 内容在磁盘 pak 镜像里，data 为 NULL */
+    uint32_t disk_lba;             /* [N6] pak 镜像起始扇区（ata_read_sector_slave） */
+    uint64_t disk_off;             /* [N6] pak 镜像内该文件的字节偏移 */
     struct ramfs_node *parent;     /* 父目录；根节点的 parent 为 NULL */
     struct ramfs_node *children;   /* 目录子节点单向链表（头插） */
     struct ramfs_node *next;       /* 同级下一个 */
@@ -78,6 +81,15 @@ int ramfs_open_check(const char *path, ramfs_node_t **out);
 uint64_t ramfs_node_size(const ramfs_node_t *node);
 int ramfs_node_read_at(ramfs_node_t *node, uint64_t off, uint8_t *buf,
                        uint64_t maxlen, uint64_t *outlen);
+
+/* [N6] 挂一个「内容在磁盘 pak 镜像里」的文件：节点不分配内存，data 保持 NULL，
+ * 读的时候按需从 ata_read_sector_slave(lba + disk_off/512) 取。
+ * path 支持多级（中间目录必须已存在，pakfs 负责先 mkdir）。 */
+int ramfs_register_disk_file(const char *path, uint64_t disk_off, uint64_t size,
+                             uint32_t lba);
+
+/* [N6] 内核态建目录（跳过普通用户权限），pakfs 挂载点用。 */
+int ramfs_register_dir(const char *path);
 
 /* [ADD] M10：可写文件 ， creat（截断/新建）与追加写。 */
 int ramfs_create_file(const char *path, ramfs_node_t **out);

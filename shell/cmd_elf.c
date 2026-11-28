@@ -8,6 +8,9 @@
 #include "../fs/ramfs.h"   /* [ADD] M8：按路径读 ELF */
 #include "../kernel/task.h"
 #include "../kernel/syscall64.h"   /* [N4] 普通 ELF 走 Linux ABI */
+#include "../kernel/vmm.h"         /* [N6] vmm_file_fault_count() */
+#include "../fs/pakfs.h"           /* [N6] 磁盘 pak 镜像挂载 */
+#include "../drivers/ata.h"        /* [N6] ata_read_sector_slave 诊断 */
 
 /*
  * build.sh 用 ld -r -b binary hello.elf 把这个 ELF 原样嵌成内核里的一个目标文件，链接器会
@@ -52,6 +55,8 @@ extern const uint8_t _binary_minitest_elf_start[];     /* [ADD] N5.5 */
 extern const uint8_t _binary_minitest_elf_end[];
 extern const uint8_t _binary_n6sys_elf_start[];        /* [ADD] N6 */
 extern const uint8_t _binary_n6sys_elf_end[];
+extern const uint8_t _binary_filemap_elf_start[];      /* [ADD] N6 文件页按需 */
+extern const uint8_t _binary_filemap_elf_end[];
 extern const uint8_t _binary_ptest_elf_start[];       /* [ADD] N5.5b */
 extern const uint8_t _binary_ptest_elf_end[];
 extern void socket_debug(int on);                     /* [ADD] N5.4b */
@@ -1166,6 +1171,170 @@ static int run_n6sys(void)
     return SHELL_CONTINUE;
 }
 
+/* [N6] `elf filemap`：文件页按需映射。程序只碰 3 页，跑完这里打印内核缺页计数：
+ * 老的逐页预拷贝是 0（根本没走缺页），按需应该是 3。 */
+static int run_filemap(void)
+{
+    const uint8_t *blob = _binary_filemap_elf_start;
+    const uint64_t size =
+        (uint64_t)(uintptr_t)(_binary_filemap_elf_end - _binary_filemap_elf_start);
+    const uint8_t *interp = _binary_ldso_elf_start;
+    const uint64_t interp_size =
+        (uint64_t)(uintptr_t)(_binary_ldso_elf_end - _binary_ldso_elf_start);
+    const uint64_t libc_size =
+        (uint64_t)(uintptr_t)(_binary_libc_elf_end - _binary_libc_elf_start);
+    elf_image_t img;
+    const task_t *t;
+    int pid;
+
+    task_reset();
+    syscall_set_write_log(0);
+    info("N6 filemap: on-demand file pages (touch 3 pages of libc)");
+    syscall64_set_trace(0);
+    syscall64_mmap_log_reset();
+    socket_debug(0);
+
+    if (ramfs_mkdir("/lib64") != RAMFS_OK &&
+        ramfs_lookup("/lib64") == (ramfs_node_t *)0) {
+        err("elf filemap: cannot create /lib64");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+    if (ramfs_bind_file("/lib64/ld-linux-x86-64.so.2", interp, interp_size) != RAMFS_OK ||
+        ramfs_bind_file("/lib/libc.so.6", _binary_libc_elf_start, libc_size) != RAMFS_OK) {
+        err("elf filemap: cannot install ld.so / libc");
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    pid = task_create_elf_dyn("filemap", blob, size, interp, interp_size, &img);
+    if (pid < 0) {
+        err("elf filemap: could not create the dynamic process");
+        plain(elf_last_error());
+        syscall_set_write_log(1);
+        return SHELL_CONTINUE;
+    }
+
+    syscall64_set_linux_abi(1);
+    task_run_all();
+    syscall64_set_linux_abi(0);
+    syscall_set_write_log(1);
+
+    t = task_lookup((uint32_t)pid);
+    sh_print(SH_PLAIN, "  file page faults  : ");
+    sh_print_u32(SH_PLAIN, vmm_file_fault_count());
+    sh_newline();
+
+    if (t == (const task_t *)0 || t->fault_vector != 0u ||
+        t->state != TASK_DEAD || t->exit_code != 0) {
+        sh_print(SH_PLAIN, "  after run        : state=");
+        sh_print(SH_PLAIN, (t != (const task_t *)0 && t->state == TASK_DEAD) ? "DEAD" : "??");
+        sh_print(SH_PLAIN, "  exit code=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->exit_code : 0u));
+        sh_print(SH_PLAIN, "  faults=");
+        sh_print_u32(SH_PLAIN, (uint32_t)((t != (const task_t *)0) ? t->fault_vector : 0u));
+        sh_newline();
+        err("elf filemap: on-demand file pages did not exit cleanly (expected 0)");
+        return SHELL_CONTINUE;
+    }
+    if (vmm_file_fault_count() != 3u) {
+        err("elf filemap: expected 3 file page faults, see the number above");
+        return SHELL_CONTINUE;
+    }
+    ok("N6 PASS: on-demand file pages (3 faults for 3 touched pages)");
+    return SHELL_CONTINUE;
+}
+
+/* [N6] `elf pak`：从第二块盘（IDE0 slave，LBA 0）挂 pak 镜像，验证「只建节点、
+ * 内容留在盘上」这条路。读内容时 ramfs_node_read_at 现场发 ATA 读。 */
+static int run_pakfs(void)
+{
+    int n;
+    ramfs_node_t *node;
+    uint64_t got;
+    uint8_t buf[256];
+
+    info("N6 pak: mount the second disk (IDE0 slave, LBA 0) at /chrome");
+    {
+        int mk = ramfs_register_dir("/chrome");
+        sh_print(SH_PLAIN, "  mkdir /chrome     : rc=");
+        sh_print_u32(SH_PLAIN, (uint32_t)mk);
+        sh_newline();
+    }
+    {
+        uint8_t raw[512];
+        int rc = ata_read_sector_slave(0u, raw);
+        uint32_t i;
+        static const char hexd[] = "0123456789abcdef";
+        char hx[3];
+        sh_print(SH_PLAIN, "  ata slave lba0    : rc=");
+        sh_print_u32(SH_PLAIN, (uint32_t)rc);
+        sh_print(SH_PLAIN, "  hex=");
+        for (i = 0u; i < 16u; ++i) {
+            hx[0] = hexd[(raw[i] >> 4) & 0x0Fu];
+            hx[1] = hexd[raw[i] & 0x0Fu];
+            hx[2] = '\0';
+            sh_print(SH_PLAIN, hx);
+            sh_print(SH_PLAIN, " ");
+        }
+        sh_newline();
+    }
+    n = pakfs_mount(0u, "/chrome");
+    if (n <= 0) {
+        sh_print(SH_PLAIN, "  mount rc          : ");
+        sh_print_u32(SH_PLAIN, (uint32_t)n);
+        sh_newline();
+        err("elf pak: mount failed (see the rc above: -2 disk, -3 magic, -4 count, -5 entry, -6 mkdir, -7 register)");
+        return SHELL_CONTINUE;
+    }
+    sh_print(SH_PLAIN, "  mounted files     : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)n);
+    sh_newline();
+
+    node = ramfs_lookup("/chrome/hello.txt");
+    if (node == (ramfs_node_t *)0) {
+        err("elf pak: /chrome/hello.txt missing");
+        return SHELL_CONTINUE;
+    }
+    got = 0u;
+    (void)ramfs_node_read_at(node, 0u, buf, 200u, &got);
+    if (got >= sizeof(buf)) {
+        got = sizeof(buf) - 1u;
+    }
+    buf[got] = '\0';
+    sh_print(SH_PLAIN, "  hello.txt size    : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)node->size);
+    sh_print(SH_PLAIN, "  bytes=");
+    sh_print_u32(SH_PLAIN, (uint32_t)got);
+    sh_newline();
+    sh_print(SH_PLAIN, "  hello.txt content : ");
+    sh_print(SH_PLAIN, (const char *)buf);
+    sh_newline();
+
+    node = ramfs_lookup("/chrome/big.bin");
+    if (node == (ramfs_node_t *)0) {
+        err("elf pak: /chrome/big.bin missing");
+        return SHELL_CONTINUE;
+    }
+    got = 0u;
+    (void)ramfs_node_read_at(node, 100000u, buf, 1u, &got);
+    sh_print(SH_PLAIN, "  big.bin size      : ");
+    sh_print_u32(SH_PLAIN, (uint32_t)node->size);
+    sh_print(SH_PLAIN, "  byte[100000]=");
+    sh_print_u32(SH_PLAIN, (got == 1u) ? (uint32_t)buf[0] : 0u);
+    sh_print(SH_PLAIN, " (want ");
+    sh_print_u32(SH_PLAIN, (uint32_t)((100000u * 7u) & 0xFFu));
+    sh_print(SH_PLAIN, ")");
+    sh_newline();
+
+    if (got != 1u || (uint32_t)buf[0] != ((100000u * 7u) & 0xFFu)) {
+        err("elf pak: big.bin byte at 100000 is wrong");
+        return SHELL_CONTINUE;
+    }
+    ok("N6 PASS: pak mount + disk-backed read");
+    return SHELL_CONTINUE;
+}
+
 /* [N5.5b] `elf ptest`：pthread 栈尺寸诊断（glibc 默认栈 vs mmap 实际）。 */
 static int run_ptest(void)
 {
@@ -1293,6 +1462,9 @@ int cmd_elf(int argc, char **argv)
 
     /* `elf parse`：只解析不装载。目的很实际 ， VGA 文本只有 25 行，
      * 完整流程的输出会把"解析"那一段滚出屏幕，单独跑一次才看得见。 */
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'f' && argv[1][1] == 'i') {
+        return run_filemap();       /* [ADD] N6：elf filemap 文件页按需 */
+    }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'f') {
         return run_forkdemo();      /* [ADD] M7：elf fork */
     }
@@ -1338,6 +1510,9 @@ int cmd_elf(int argc, char **argv)
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'm') {
         return run_mmapbig();       /* [ADD] N5.2d：elf mmapbig */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 'a') {
+        return run_pakfs();         /* [ADD] N6：elf pak 磁盘 pak 镜像 */
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'p' && argv[1][1] == 't' &&
         argv[1][2] == 'e') {

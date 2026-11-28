@@ -4068,3 +4068,22 @@ keys: ps/2 codes 57, last 0x1c | special 3, del 1 | chars 23 | usb ready 0 last 
 - 本版 ISO：**22,194,176 字节，MD5 `0f0ee9f9c39e598ff496e24916d6d2ed`**。
 - N6 剩余的大头写在 `docs/Chromium原生路线.md` 末尾：文件页按需映射、1GB → 48-bit 用户空间、
   可写文件系统 / `/dev/shm` / `/proc`、fd 表扩容、多进程沙箱。
+
+## 最近更新：N6 批次 4（2026-11-28）
+
+- **磁盘 pak 通路**：`build/n6/pack.py` 把目录打成单文件镜像（`ZHPAK001` + 条目表 + 512 对齐），
+  `fs/pakfs.c` 挂载时**只建 ramfs 节点、一个字节的内容都不读**。节点新增
+  `on_disk / disk_lba / disk_off`，`ramfs_node_read_at` 现场按扇区发
+  `ata_read_sector_slave`。216MB 的 chrome 目录这样常驻内存为 0。
+- 验收命令 `elf pak`（第二块盘 IDE0 slave，LBA 0）：
+  `mounted files: 2`、`hello.txt 20 字节内容正确`、`big.bin` 1MB 偏移 100000 读到 96（want 96），
+  QEMU 输出 `N6 PASS: pak mount + disk-backed read`。
+- **修掉 ATA PIO 的老 bug**：`ata_insw` 原来用 `rep insw`，实测只搬回第一个字、其余是栈垃圾。
+  内核以前从没读过磁盘内容（ISO 由 BIOS 引导），所以一直没暴露。改成逐字 `inw` 后数据才正确。
+- `ramfs_register_dir()`：内核态建目录跳过普通用户权限。`elf pak` 时 shell 用户是 zh，
+  根目录对 uid=1000 不可写，`ramfs_mkdir("/chrome")` 会返回 PERM。
+- **N6.1（mmap 文件页按需）试过但回滚**：ld.so 用 `MAP_FIXED` 把同一个 .so 的段拼到与
+  `elf_load_at` 预装段重叠的地址，按需映射无论清页还是保留旧页，第一次访问都会读到别的段的
+  文件偏移（实测 `cr2=0x40040358` / `cr2=0`）。`linux_mmap` 的文件分支保持逐页预拷贝；
+  文件页按需只能用在 ELF 装载路径（下一步 `elf_load_from_node`）。
+- 本版 ISO：**22,216,704 字节，MD5 `edbefda2031ef49bbbaeb4c23a265ed4`**。

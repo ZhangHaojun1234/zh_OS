@@ -194,7 +194,7 @@ compile_sources() {
 build_user_programs() {
   # [ADD] M7：用户程序清单。每加一个 user/*.c，这里加一个名字即可
   #              （hello = M6 的回归例子；forkdemo = M7 的 fork/wait 演示）。
-  local progs=(hello forkdemo execdemo fddemo wrdemo spawndemo argvdemo reexec zhsh3 ls cat cowdemo demanddemo spin sigdemo sigcatch jobdemo piedemo auxdemo dyndemo interp glibcdemo dynglibc pthreaddemo pthreadbig mmapbig execdyn nettest dnstest eventtest timerfdtest sigtest minitest ptest n6sys ldso libc)
+  local progs=(hello forkdemo execdemo fddemo wrdemo spawndemo argvdemo reexec zhsh3 ls cat cowdemo demanddemo spin sigdemo sigcatch jobdemo piedemo auxdemo dyndemo interp glibcdemo dynglibc pthreaddemo pthreadbig mmapbig execdyn nettest dnstest eventtest timerfdtest sigtest minitest ptest n6sys filemap ldso libc)
   local prog
 
   mkdir -p "$BUILD_DIR/user"
@@ -241,7 +241,7 @@ build_user_programs() {
       run_cmd "$CC" -m64 -O2 -no-pie -pthread \
         -Wl,-Ttext-segment=0x40000000 -Wl,-z,noexecstack \
         -o "$BUILD_DIR/$prog.elf" "$ROOT/user/$prog.c"
-    elif [[ "$prog" == "execdyn" || "$prog" == "nettest" || "$prog" == "dnstest" || "$prog" == "eventtest" || "$prog" == "timerfdtest" || "$prog" == "sigtest" || "$prog" == "minitest" || "$prog" == "ptest" || "$prog" == "n6sys" ]]; then
+    elif [[ "$prog" == "execdyn" || "$prog" == "nettest" || "$prog" == "dnstest" || "$prog" == "eventtest" || "$prog" == "timerfdtest" || "$prog" == "sigtest" || "$prog" == "minitest" || "$prog" == "ptest" || "$prog" == "n6sys" || "$prog" == "filemap" ]]; then
       # N5.3/N5.4：正常动态 glibc 程序（走 crt0 + __libc_start_main）。
       info "链接用户程序 $prog（dynamic glibc，0x40000000）..."
       run_cmd "$CC" -m64 -O2 -no-pie \
@@ -495,6 +495,7 @@ main() {
   collect_sources
   SOURCES+=("$ROOT/arch/cpuinfo.c")  # [ADD] 显式登记新目录 arch/ 下的源码，不改 collect_sources
   SOURCES+=("$ROOT/fs/ramfs.c")  # [ADD] 显式登记新目录 fs/ 下的源码，不改 collect_sources
+  SOURCES+=("$ROOT/fs/pakfs.c")  # [N6] 磁盘 pak 镜像挂载（chrome 这类大文件按需读）
   SOURCES+=("$ROOT/fs/fat16.c")  # [ADD] B 组第 3 个功能：fs/ 不在自动扫描列表，显式登记 FAT16
   SOURCES+=("$ROOT/fs/initrd.c")  # [ADD] M8：把嵌入的 ELF 铺进 ramfs（fs/ 同样不在自动扫描列表）
   SOURCES+=("$ROOT/fs/file.c")  # [ADD] M9：每进程 fd 表
