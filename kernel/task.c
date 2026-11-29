@@ -2912,7 +2912,40 @@ void task_fault(struct regs *r)
         sh_print(SH_ERR, " err=");
         show_hex64((uint64_t)r->error_code);
     }
-    sh_print(SH_ERR, "  (that task only; the machine keeps running)");
+    /*
+     * [N7] Linux 语义纠偏：致命信号的默认动作是"终止整个进程"，不是只杀当前线程。
+     * 以前这里只把出错的那一条线程标 DEAD，剩下的照跑。Chrome 的 CHECK 失败走的是
+     * int3 -> IMMEDIATE_CRASH（vector=3），死的是 renderer 线程；它手里攥着的锁和
+     * 条件变量再没有人放，剩下 27 条线程全部睡在 futex/epoll 上，整机看上去"全员静止"，
+     * 连 --dump-dom 超时都不触发，每轮实验白等十分钟。
+     * 改成按 cr3 找到同一线程组整组收掉（cr3==0 的内核/Shell 路径不动），run 立刻结束、
+     * 控制权回到 Shell，失败结论马上能读到。
+     */
+    {
+        uint32_t group_killed = 0u;
+        uint32_t k;
+        if (cur->cr3 != 0u) {
+            for (k = 0u; k < (uint32_t)TASK_MAX; ++k) {
+                if (k == (uint32_t)g_current) {
+                    continue;
+                }
+                if (g_tasks[k].state == TASK_FREE ||
+                    g_tasks[k].state == TASK_DEAD ||
+                    g_tasks[k].cr3 != cur->cr3) {
+                    continue;
+                }
+                g_tasks[k].state = TASK_DEAD;
+                g_tasks[k].exit_code = -1;
+                g_tasks[k].term_sig = (r->vector == 3u) ? 5u : 11u;  /* SIGTRAP / SIGSEGV */
+                ++group_killed;
+            }
+        }
+        if (group_killed != 0u) {
+            sh_print(SH_ERR, " [group] also_killed=");
+            sh_print_u32(SH_ERR, group_killed);
+        }
+    }
+    sh_print(SH_ERR, "  (fatal: whole thread group torn down)");
     sh_newline();
 
     notify_parent(cur, -1);            /* [M7] 父进程的 wait() 会拿到 -1 */

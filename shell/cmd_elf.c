@@ -1511,6 +1511,13 @@ static const char *const g_chrome_argv[] = {
     "--single-process",
     "--no-zygote",
     "--disable-gpu",
+    /* [N7] ANGLE 就算 --disable-gpu，仍然会自己挑 Vulkan physical device
+     * （串口里 angle_platform_impl.cc:39 "Preferred device ICD not found"），
+     * 之后再去建 VkDevice 时没有任何 ICD JSON，整条线程就钉在那儿不动。
+     * 强制走 SwiftShader，ANGLE 完全不碰 Vulkan。 */
+    "--use-angle=swiftshader",
+    "--use-gl=angle",
+    "--disable-vulkan-surface",
     "--disable-breakpad",
     "--disable-crash-reporter",
     "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,AudioServiceOutOfProcess,WebBluetooth,Bluetooth",

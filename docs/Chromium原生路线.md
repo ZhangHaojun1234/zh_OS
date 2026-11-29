@@ -1589,3 +1589,73 @@ dbus/object_proxy.cc:572 Failed to call method: ...NameHasOwner...
   让它走"连接被拒绝"的快速失败分支（而不是解析失败这条不确定路径）；
 - 或者直接合成一个最小的 `/run/dbus/system_bus_socket`，让连接立刻 ECONNREFUSED。
 先把这句日志消掉，再看停点会不会后移。
+
+## 批次 26：致命异常改成"整进程收尸"，ANGLE 绕开 Vulkan
+
+### 26.1 现象：不是"静止"，是我们的内核把死锁伪装成了静止
+
+批次 25 停在 chrome 自身时钟 233～247 秒，最后是 dbus 地址解析失败，然后 28 条线程全灭活性。
+串口里唯一能解释"机器还活着但什么都不动"的线索是 `chrome watch: rip=0x10fb2a` 反复打印 ——
+反汇编 `0x10fb2a` 落在 `lx_idle_tick+0x2e0` 的 `pause` 自旋段（批次 21 加的那个 4000 次兜底）。
+也就是说 CPU 一直在"某个无限 syscall（`ppoll` / `epoll_wait(-1)`）→ `lx_idle_tick` 自旋 → 回来 → 再进"
+这个环里空转，其余线程全睡死。**它不是崩了，是我们把一个合法的阻塞当成了活着。**
+
+同一份日志里还捞到一个此前被漏掉的事实：
+
+```
+[task] killed: pid=26 name=/chrome/chrome-headless-shell vector=3 rip=0x00000000453f3d6a ...
+```
+
+`0x453f3d6a`（文件偏移 `0x53f3d6a`）是 `ud2`，紧挨着前一条 `0x53f3d69` 的 `int3` —— 这正是
+Chromium `IMMEDIATE_CRASH()` 的机器码形状（`int3` 打点、`ud2` 兜底），也就是某个 `CHECK()` 断言
+失败。它前面一条指令是 `syscall(202, ...)` = `FUTEX_WAIT`。
+
+**这里暴露的是内核的一个语义错误**：致命异常（`#BP` / `#UD` / `#GP` / 页错误）在 Linux 上是
+"发信号给**整个线程组**"，默认动作直接终止**进程**。我们以前只把出错的那一条线程标 `TASK_DEAD`，
+"the machine keeps running"。于是那条线程攥着的锁、条件变量、引用计数全部悬空，剩下 27 条线程
+永远等不到 wake —— 真正的死锁是我们自己造出来的，而且它还伪装成"整机静止"，每轮实验白等十分钟。
+
+修法（`kernel/task.c` 的 `task_fault()`，打印完诊断之后）：
+
+- 按 `cr3` 找出同一线程组的所有任务（`cr3 != 0` 才是用户进程，内核/Shell 路径不动）；
+- 除当前这条外的 `TASK_FREE` / 已 `TASK_DEAD` 之外全部标 `TASK_DEAD`，`exit_code = -1`，
+  `term_sig` 按异常分（vector 3 记 SIGTRAP(5)，其余记 SIGSEGV(11)）；
+- 打印 `[group] also_killed=N`，末尾那行改成 `(fatal: whole thread group torn down)`。
+
+**实测**（QEMU，`elf cr`，tag `gr1`）：早期那个间歇性 libc 空指针
+（`vector=14 cr2=0x0 err=0x5 rip=0x60b80436`，`err=0x5` = 页存在但被特权挡住，说明我们有
+"页 0 映射成 supervisor"这种和 Linux 不一致的边角）一发生，`[group] also_killed=9`，
+`cr: task_run_all returned`，`t_run_end 10852`，Shell 提示符立刻回来。
+**同一份 ISO 在改之前是永久卡死**，改之后 20 秒内出结论。
+
+### 26.2 复跑对照：停点不是崩溃，是真死锁
+
+`gr2`（同一 ISO，400s 窗口）走到了 chrome `000247.78`，最后两条是
+`ui/gl/angle_platform_impl.cc:39 vulkan_icd.cpp:391 ChoosePhysicalDevice: Preferred device ICD not found`
+和 `media/gpu/vaapi/vaapi_wrapper.cc:1652 drmGetDevices2() has not found any devices`，
+然后又是 `chrome watch: rip=0x10fb2a` 空转，没有 `[task] killed`、没有 `[group]`、没有回 Shell。
+→ **说明 233～247 秒处的停点不是异常，是"全员合法阻塞 + 没有任何事件源"**，和 int3 是两件独立的事。
+
+顺带确认：`--disable-features=Vulkan,...` 并不阻止 ANGLE 自己去挑 Vulkan physical device，
+所以坐标轴上多了一个嫌疑点 —— ANGLE 建 `VkDevice` 时没有任何 ICD JSON，可能钉死在那里。
+
+### 26.3 试改：强制 ANGLE 走 SwiftShader（未验证出效果）
+
+`shell/cmd_elf.c` 的 `g_chrome_argv[]` 在 `--disable-gpu` 之后插入
+`--use-angle=swiftshader --use-gl=angle --disable-vulkan-surface`，让 ANGLE 完全不碰 Vulkan。
+
+`ss1` 复跑没走到 247 秒就在 `vector=13`（#GP）死在 `0x42ba6848`（文件 `0x2ba6848`，
+`mov 0x98(%rcx),%rdi`，`rcx` 非规范地址 → #GP 而非 #PF），`t_run_end 9917`，
+`[group] also_killed=10`，Shell 正常回来。**这一刀的效果无法归因**：三次同 ISO 复跑分别死在
+libc 空指针（tick 10852）、247 秒死锁、V8 inspector 非法指针（tick 9917），位置和时刻全不重合 ——
+这是"跑一次一个样"的内存/时序问题，不是某个 flag 能解释的。flag 先留着（无害），但结论只认下一批。
+
+### 26.4 本批结论与下一步
+
+1. **内核语义修正（已生效）**：致命异常整组收尸。这是本批唯一确定的改进，且它把"十分钟白等"
+   变成了"二十秒出结论"，后面每一轮实验的迭代速度直接提上来了。
+2. **N6 仍未达成**：`--dump-dom` 依旧没有输出过 DOM。
+3. 下一步优先级：(a) 查"页 0 在用户地址空间里是 supervisor 映射"这个不一致（`err=0x5` vs Linux
+   的 `err=0x4`）；(b) 给 233～247 秒的死锁找事件源 —— 现在有了 `[group]` 这条快速反馈通道，
+   可以放心大胆地加探针而不用担心又白等十分钟；(c) 那个"一次一个样"的随机崩溃需要先定性：
+   把同一 ISO 连跑五次、记录每次死点，看它到底是随机还是有个共同的触发条件。
