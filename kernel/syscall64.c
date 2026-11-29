@@ -2100,6 +2100,30 @@ void syscall64_event_stats(void)
     sh_print(SH_PLAIN, " futex_wake=");
     sh_print_u32(SH_PLAIN, g_futex_wakes);
     sh_newline();
+    /* [N6] epoll 集合内容：卡死时最想知道的是"timerfd / eventfd 到底挂没挂进去"。 */
+    {
+        int e;
+        int shown = 0;
+        for (e = 0; e < LX_MAX_EPOLL && shown < 4; ++e) {
+            int k;
+            if (g_epolls[e].used == 0) {
+                continue;
+            }
+            ++shown;
+            sh_print(SH_PLAIN, "  [ep] idx=");
+            sh_print_u32(SH_PLAIN, (uint32_t)e);
+            sh_print(SH_PLAIN, " n=");
+            sh_print_u32(SH_PLAIN, g_epolls[e].n);
+            sh_print(SH_PLAIN, " fds=");
+            for (k = 0; k < g_epolls[e].n && k < 8; ++k) {
+                sh_print_u32(SH_PLAIN, (uint32_t)g_epolls[e].fd[k]);
+                sh_print(SH_PLAIN, "/");
+                sh_print_u32(SH_PLAIN, g_epolls[e].ev[k]);
+                sh_print(SH_PLAIN, ",");
+            }
+            sh_newline();
+        }
+    }
 }
 
 typedef struct {

@@ -1239,3 +1239,21 @@ exit=-2 不是 chrome 的退出码，是 task.c 里 12000 tick 超时看门狗�
 - 抓到一次真崩：`[task] killed: pid=1 vector=13 rip=0x42d48518`（文件 vaddr `0x2d48518`，`int3` + `ud2`，形似 switch/default 的 `__builtin_trap()`），栈上返回地址 `0x42d47aa2`（`0x2d47aa2`）。同一进程在另一次运行里不崩，只是 90s 零 syscall 被 TSC 空闲看门狗收尸。
 - 修正 `exit_group`：原来按单线程退出处理，chrome 主线程死后 10+ 个 worker 还挂在 futex 上，`task_run_all` 永不返回。新增 `task_exit_group()`，整组标 DEAD。
 - 任务超时看门狗 12000 → 60000 tick（chrome 初始化在本机要 100s+，120s 会误杀）。
+
+## 批次 15（2026-11-29）：栈只有 64KB —— 挖到一个真凶
+
+给崩溃现场加了 rbp 链（6 层）和"最近 12 次用户态 RIP 采样"后，抓到一次干净的 #PF：
+
+```
+[task] killed: pid=1 vector=14 rip=0x4203addf rsp=0x5ffeff90 cr2=0x5ffeff98 err=0x6
+```
+
+`err=0x6`（页不存在 + 写 + 用户态），`cr2` 比栈底（`0x5fff0000`）低 104 字节：chrome 主线程的 `operator new[]` 一路压栈，**64KB 初始栈不够用，写穿到栈外的未映射页**。之前那些"随机 int3 / 随机野指针"很可能就是栈溢出把返回地址踩了。
+
+改动：初始栈 16 页（64KB）→ **256 页（1MB）**，其余按原布局贴着 1GB arena 顶。
+
+改完之后行为明显变化：不再在主线程早期炸，chrome 能跑到 144s（VAAPI/dbus 阶段），只剩两条收尾问题：
+1. 偶发 `cr2=0x4f00000010 err=0x4` 的读故障（落在 ld.so 映射区上方，形似坏函数指针/reloc 空洞）；
+2. 90s 零 syscall 的空转（TSC 空闲看门狗收尸）。
+
+同时把 epoll 集合内容打进统计：`[ep] idx=n fds=<fd>/<events>`，能直接看出 timerfd / eventfd 有没有挂进等待集。

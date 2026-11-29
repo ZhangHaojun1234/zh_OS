@@ -60,6 +60,11 @@ static uint32_t g_created;
 static uint32_t g_thread_count; /* [N2.1] */
 static uint32_t g_last_wait_pid; /* [N5.3] Linux wait4 返回的子进程 pid */
 
+/* [N6] 每个任务最近 16 次"用户态被时钟打断"的 RIP：只为崩溃时看清它是怎么
+ * 一路跳进 int3 填充区的（0x2d48518 这种地址本身是块间填充，正常执行到不了）。 */
+static uint64_t g_rip_ring[TASK_MAX][16];
+static uint32_t g_rip_pos[TASK_MAX];
+
 static uint64_t read_fs_base(void);
 static void write_fs_base(uint64_t base);
 static int user_word_ok(uint64_t addr);
@@ -273,6 +278,7 @@ void task_reset(void)
         g_tasks[i].futex_waiting = 0u;
         g_tasks[i].dbg_nr = 0u;
         g_tasks[i].dbg_rip = 0u;
+        g_rip_pos[i] = 0u;
         g_tasks[i].linux_wait_status = 0u;
         g_tasks[i].linux_wait_pid = 0u;
         g_tasks[i].linux_wait_active = 0u;
@@ -851,8 +857,9 @@ int task_create_elf_node(const char *name, ramfs_node_t *main_node,
             err("task: no frames left for a 4-level page table");
             return -1;
         }
-        /* 16 页 64KB 栈，贴着 1GB arena 顶 */
-        for (k = 1u; k <= 16u; ++k) {
+        /* [N6] 1MB 栈（256 页）：原来只有 64KB，chrome 主线程的 operator new
+         * 一深就踩出栈底（实测 cr2=0x5ffeff98，正好比栈底低 104 字节，#PF err=6）。 */
+        for (k = 1u; k <= 256u; ++k) {
             uint64_t pa = (uint64_t)(uintptr_t)phys_alloc_frame();
             if (pa == 0u) {
                 err("task: no frames left for the user stack");
@@ -2188,6 +2195,11 @@ void sched_tick(struct regs *r)
     ++g_watch_total;
     if ((r->cs & 3u) == 3u) {
         cur->dbg_rip = r->rip;        /* 用户态被时钟打断的位置：卡死时唯一线索 */
+        {
+            uint32_t pos = g_rip_pos[g_current] & 15u;
+            g_rip_ring[g_current][pos] = r->rip;
+            g_rip_pos[g_current] = pos + 1u;
+        }
     }
 
     /* [N6] 临时看门狗：按**全局** tick 采样（按任务计数会因为每次时间片切换
@@ -2479,6 +2491,30 @@ void task_fault(struct regs *r)
             for (k = 0u; k < 6u; ++k) {
                 sh_print(SH_ERR, " ");
                 show_hex64(*(uint64_t *)(uintptr_t)(r->rsp + (uint64_t)k * 8u));
+            }
+        }
+        /* [N6] rbp 链往上爬 6 层：0x2d48518 那块是块间填充，正常执行根本到不了，
+         * 只有"跳到上一个块尾巴 / 返回地址被改"才会落进去，链路比单个地址有用。 */
+        {
+            uint64_t fp = r->rbp;
+            uint32_t lvl;
+            for (lvl = 0u; lvl < 6u; ++lvl) {
+                if (fp == 0u || vmm_probe(dsp, fp) == 0u ||
+                    vmm_probe(dsp, fp + 8u) == 0u) {
+                    break;
+                }
+                sh_print(SH_ERR, " [fp");
+                sh_print_u32(SH_ERR, lvl);
+                sh_print(SH_ERR, "]=");
+                show_hex64(*(uint64_t *)(uintptr_t)(fp + 8u));
+                fp = *(uint64_t *)(uintptr_t)fp;
+            }
+            /* 最近 12 次用户态采样：看看是不是"一路正常、最后一跳进坑"。 */
+            sh_print(SH_ERR, " [rips]");
+            for (lvl = 0u; lvl < 12u; ++lvl) {
+                uint32_t pos = (g_rip_pos[g_current] + 16u - 12u + lvl) & 15u;
+                sh_print(SH_ERR, " ");
+                show_hex64(g_rip_ring[g_current][pos]);
             }
         }
     }
