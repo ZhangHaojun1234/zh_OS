@@ -2975,6 +2975,54 @@ void syscall64_idle_watchdog_set(int on)
     g_irq_fix_lines = 0;
 }
 
+/* [N7] 每 4 秒一行的"全任务定格"。
+ * 以前这个块藏在 540 秒的杀任务分支里，跑 400 秒的实验永远看不到它 —— 而它恰恰是
+ * 唯一能回答"247 秒以后到底谁在等谁"的东西。挪成常态输出，顺带把用户态 RIP 和
+ * futex 等待地址一起带上：有了这两列，rcx/rax 里的野指针和"等一个永远不会来的
+ * 消息"就能分开看。 */
+static void lx_wd_hex(uint64_t v)
+{
+    char b[19];
+    uint32_t i;
+    b[0] = '0';
+    b[1] = 'x';
+    for (i = 0u; i < 16u; ++i) {
+        uint32_t nib = (uint32_t)((v >> (60u - 4u * i)) & 0xFu);
+        b[2u + i] = (char)((nib < 10u) ? ((char)('0' + nib))
+                                       : ((char)('a' + (nib - 10u))));
+    }
+    b[18] = 0;
+    sh_print(SH_PLAIN, b);
+}
+
+static void lx_wd_tasks(void)
+{
+    uint32_t pi;
+    for (pi = 1u; pi < (uint32_t)TASK_MAX; ++pi) {
+        const task_t *tt = task_lookup(pi);
+        if (tt == (const task_t *)0 || tt->state == TASK_FREE) {
+            continue;
+        }
+        sh_print(SH_PLAIN, "  [wd] pid=");
+        sh_print_u32(SH_PLAIN, pi);
+        sh_print(SH_PLAIN, " st=");
+        sh_print_u32(SH_PLAIN, (uint32_t)tt->state);
+        sh_print(SH_PLAIN, " last_nr=");
+        sh_print_u32(SH_PLAIN, g_task_last_nr[pi]);
+        sh_print(SH_PLAIN, " urip=");
+        lx_wd_hex((tt->syscall_rip != 0u) ? tt->syscall_rip : tt->dbg_rip);
+        if (tt->state == TASK_FUTEX) {
+            sh_print(SH_PLAIN, " futex=");
+            lx_wd_hex(tt->futex_addr);
+        }
+        if (tt->state == TASK_DEAD) {
+            sh_print(SH_PLAIN, " dead=");
+            sh_print_u32(SH_PLAIN, (uint32_t)tt->exit_code);
+        }
+        sh_newline();
+    }
+}
+
 /* 等下一个时间片：开中断 + hlt，把 CPU 真正让出去。
  * 纯自旋会把单核跑满，而 Chromium 的 epoll_wait 是常驻的，必须先解决这个。 */
 static void lx_idle_tick(void)
@@ -2987,45 +3035,17 @@ static void lx_idle_tick(void)
         }
         if (now - g_idle_tsc_last > LX_TSC_4S) {
             g_idle_tsc_last = now;
-            if (g_idle_dumps < 8) {
-                ++g_idle_dumps;
+            ++g_idle_dumps;
+            if (g_idle_dumps <= 3) {
                 err("idle 4s: last syscalls nr/rip:");
                 syscall64_trace_dump();
             }
+            lx_wd_tasks();
         }
         if (now - g_idle_tsc0 > LX_TSC_30S) {
             /* [N6] 杀之前把每个任务停在哪个系统调用上打出来：
              * 只剩"两个线程都在等事件"这种状态时，这是唯一能定位的线索。 */
-            {
-                uint32_t pi;
-                for (pi = 1u; pi < (uint32_t)TASK_MAX; ++pi) {
-                    const task_t *tt = task_lookup(pi);
-                    if (tt == (const task_t *)0 || tt->state == TASK_FREE) {
-                        continue;
-                    }
-                    sh_print(SH_PLAIN, "  [wd] pid=");
-                    sh_print_u32(SH_PLAIN, pi);
-                    sh_print(SH_PLAIN, " st=");
-                    sh_print_u32(SH_PLAIN, (uint32_t)tt->state);
-                    sh_print(SH_PLAIN, " last_nr=");
-                    sh_print_u32(SH_PLAIN, g_task_last_nr[pi]);
-                    sh_print(SH_PLAIN, " hist=");
-                    {
-                        uint32_t h;
-                        uint32_t p = g_task_nr_pos[pi];
-                        for (h = 0u; h < 8u; ++h) {
-                            sh_print_u32(SH_PLAIN,
-                                         g_task_nr_ring[pi][(p + h) & 7u]);
-                            sh_print(SH_PLAIN, ",");
-                        }
-                    }
-                    if (tt->state == TASK_DEAD) {
-                        sh_print(SH_PLAIN, " dead=");
-                        sh_print_u32(SH_PLAIN, (uint32_t)tt->exit_code);
-                    }
-                    sh_newline();
-                }
-            }
+            lx_wd_tasks();
             err("idle watchdog: 90s stuck, killing all tasks");
             task_dbg_take_snapshot();
             task_kill_all();
