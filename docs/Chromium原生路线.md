@@ -1220,3 +1220,13 @@ N6 n6sys: ok   /dev/shm roundtrip     write+read back
 - idle watchdog 30s → 90s。
 
 结果：chrome 不再崩在 ld.so，也不会被 watchdog 杀掉；一路过 Fontconfig / dbus / NETLINK(97) / inotify(38) / VAAPI，最后 exit=-2 静默结束，仍未打印 DOM。
+
+## 批次 13（2026-11-29）：定位 exit=-2 —— 其实是看门狗
+
+exit=-2 不是 chrome 的退出码，是 task.c 里 12000 tick 超时看门狗打上的标记。也就是说 chrome 不会崩，是**卡住了**。
+
+加了超时快照（task_dbg_take_snapshot / task_dbg_dump），跑完在 shell 上下文打印每个任务：pid / tgid / state / 最后 syscall / futex 地址。实测：chrome 主线程 pid1 与 10+ 个线程停在 futex（地址规律地落在各线程栈顶 +0x3d0），另有 3 个线程停在 epoll_wait(232)，主线程最后是 futex(202)。整机 4s 内零 syscall —— 是用户态自旋或纯等锁，不是内核死循环。
+
+同时把 LX_MAX_EPOLL 8→32、EPOLL_ITEMS 32→128、EVENTFD 8→64、TIMERFD 8→32（chrome 的线程池队列数远超 8），池子耗尽会打印 "pool exhausted" —— 这轮没有打出来，说明不是 fd 池不够。
+
+多进程路线（去掉 --single-process/--no-zygote）仍死在同一处：ld.so dl-machine.h:498 elf_machine_rela_relative 断言，exit=127。单进程路线继续。
