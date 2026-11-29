@@ -29,7 +29,6 @@
 #include "../drivers/vga.h"
 #include "../drivers/http.h"
 #include "../drivers/image.h"
-#include "../drivers/rfb.h"
 #include "../drivers/e1000.h"
 #include "../users/users.h"
 #include "../users/users_persist.h"
@@ -38,8 +37,7 @@
 #define TOPBAR_H 30
 #define DOCK_H   64
 #define TITLE_H  34
-#define EDGE_BAR_H 26
-#define APP_COUNT 6
+#define APP_COUNT 5
 #define WS_COUNT  2
 #define TERM_ROWS 18
 #define TERM_LINE 52
@@ -53,7 +51,7 @@
 #define BROW_IMG_MAX 4
 #define BROW_IMG_FETCH_MAX 1048576u
 
-enum app_id { APP_TERMINAL = 0, APP_FILES, APP_SETTINGS, APP_ABOUT, APP_BROWSER, APP_EDGE };
+enum app_id { APP_TERMINAL = 0, APP_FILES, APP_SETTINGS, APP_ABOUT, APP_BROWSER };
 enum drag_mode { DRAG_NONE = 0, DRAG_MOVE, DRAG_RESIZE };
 enum popover { POP_NONE = 0, POP_CALENDAR, POP_QUICK, POP_NOTIF };
 
@@ -164,12 +162,6 @@ static char g_brow_hero[BROW_URL_MAX];
 static char g_brow_hist[BROW_HIST][BROW_URL_MAX];
 static int g_brow_hist_len;
 static int g_brow_hist_pos;
-
-/* Remote Edge：RFB 帧缓冲 + 当前显示视口（用于把鼠标坐标映射回 640x480 远端） */
-static int g_edge_vx, g_edge_vy, g_edge_vw, g_edge_vh;
-static int g_edge_motion_x = -1, g_edge_motion_y = -1;
-static uint64_t g_edge_last_refresh;
-static int g_edge_url_mode;
 
 /* 指针：经典箭头 28x40，Adwaita 轮廓 + 金边，热点在左上尖端 */
 static uint32_t g_cur_bg[CUR_W * CUR_H];
@@ -590,10 +582,6 @@ static void draw_app_icon(int app, int x, int y, int size, int with_bg)
         fb_draw_circle(cx, cy, size / 3, 0xD8EEFFu);
         fb_draw_line(cx - size / 3, cy, cx + size / 3, cy, 0xD8EEFFu);
         fb_draw_line(cx, cy - size / 3, cx, cy + size / 3, 0xD8EEFFu);
-    } else if (app == APP_EDGE) {
-        fill_circle(cx, cy, size / 3, 0x0F6CBDu);
-        fb_draw_circle(cx, cy, size / 3, 0x9CD2FFu);
-        draw_text_center(cx, cy - 7, "e", 0xFFFFFFu, 2u);
     } else {
         fill_circle(cx, cy, size / 3, 0x68B7E8u);
         draw_text_center(cx, cy - 6, "i", 0xFFFFFFu, 1u);
@@ -2137,266 +2125,6 @@ static void browser_wheel(int32_t dz)
     g_dirty = 1;
 }
 
-static void edge_viewport(struct window *win, int *vx, int *vy, int *vw, int *vh)
-{
-    int bx = win->x + 2;
-    int by = win->y + TITLE_H + EDGE_BAR_H + 2;
-    int bw = win->w - 4;
-    int bh = win->h - TITLE_H - EDGE_BAR_H - 22;
-    if (bw < 1) bw = 1;
-    if (bh < 1) bh = 1;
-
-    int dw = bw;
-    int dh = dw * RFB_HEIGHT / RFB_WIDTH;
-    if (dh > bh) {
-        dh = bh;
-        dw = dh * RFB_WIDTH / RFB_HEIGHT;
-    }
-    if (dw < 1) dw = 1;
-    if (dh < 1) dh = 1;
-    *vx = bx + (bw - dw) / 2;
-    *vy = by + (bh - dh) / 2;
-    *vw = dw;
-    *vh = dh;
-}
-
-static void edge_connect_now(void)
-{
-    static const char *const hosts[] = {"10.0.2.2", "10.0.2.100"};
-    if (rfb_connected()) return;
-    g_edge_url_mode = 0;
-    /* QEMU user-net exposes the host at 10.0.2.2; the guestfwd test setup
-     * additionally maps 10.0.2.100:5900.  Try both, VBox stops at the first. */
-    for (uint32_t i = 0u; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
-        if (rfb_connect(hosts[i], 5900, 1000u) == 0) {
-            (void)rfb_request_frame(10000u);
-            break;
-        }
-    }
-    g_edge_last_refresh = pit_get_ticks();
-    g_dirty = 1;
-}
-
-static void edge_tick(void)
-{
-    if (!rfb_connected()) return;
-    if (pit_get_ticks() - g_edge_last_refresh < 30u) return; /* 300 ms */
-    g_edge_last_refresh = pit_get_ticks();
-    (void)rfb_request_frame(10000u);
-    g_dirty = 1;
-}
-
-static void edge_draw(struct window *win)
-{
-    const int bar_y = win->y + TITLE_H;
-    fb_fill_rect(win->x + 2, bar_y, (uint32_t)(win->w - 4),
-                 (uint32_t)EDGE_BAR_H, 0x20222Au);
-    draw_text(win->x + 10, bar_y + 5, "Remote Edge", C_TEXT, 1u);
-    if (g_edge_url_mode) {
-        draw_text(win->x + 96, bar_y + 5, "URL> type + Enter", C_GREEN, 1u);
-    }
-
-    const int cbtn_x = win->x + win->w - 28;
-    fb_fill_rect(cbtn_x, bar_y + 4, 20u, 18u, 0x30333Fu);
-    fb_draw_rect(cbtn_x, bar_y + 4, 20u, 18u, 0x555A69u);
-    draw_text_center(cbtn_x + 10, bar_y + 6, "C", 0xFFFFFFu, 1u);
-
-    edge_viewport(win, &g_edge_vx, &g_edge_vy, &g_edge_vw, &g_edge_vh);
-    fb_fill_rect(g_edge_vx, g_edge_vy, (uint32_t)g_edge_vw, (uint32_t)g_edge_vh,
-                 0x101014u);
-
-    if (!rfb_connected()) {
-        draw_text_center(win->x + win->w / 2, win->y + TITLE_H + 92,
-                         "Remote Edge not connected", C_TEXT, 1u);
-        draw_text_center(win->x + win->w / 2, win->y + TITLE_H + 114,
-                         "Click C or press Ctrl+6 to connect", C_TEXT_DIM, 1u);
-        draw_text_center(win->x + win->w / 2, win->y + TITLE_H + 136,
-                         "Host: 10.0.2.2:5900", C_TEXT_DIM, 1u);
-    } else {
-        const uint32_t *fb = rfb_framebuffer();
-        if (g_edge_vw == RFB_WIDTH && g_edge_vh == RFB_HEIGHT) {
-            for (int py = 0; py < RFB_HEIGHT; ++py) {
-                for (int px = 0; px < RFB_WIDTH; ++px) {
-                    fb_draw_pixel((uint32_t)(g_edge_vx + px),
-                                  (uint32_t)(g_edge_vy + py),
-                                  fb[py * RFB_WIDTH + px]);
-                }
-            }
-        } else {
-            for (int py = 0; py < g_edge_vh; ++py) {
-                int sy = py * RFB_HEIGHT / g_edge_vh;
-                for (int px = 0; px < g_edge_vw; ++px) {
-                    int sx = px * RFB_WIDTH / g_edge_vw;
-                    fb_draw_pixel((uint32_t)(g_edge_vx + px),
-                                  (uint32_t)(g_edge_vy + py),
-                                  fb[sy * RFB_WIDTH + sx]);
-                }
-            }
-        }
-    }
-
-    draw_text_max(win->x + 8, win->y + win->h - 17,
-                  rfb_status(), rfb_connected() ? C_GREEN : C_ORANGE,
-                  1u, win->w - 16);
-}
-
-static int edge_map_point(int x, int y, int *rx, int *ry)
-{
-    if (g_edge_vw <= 0 || g_edge_vh <= 0) return 0;
-    if (x < g_edge_vx || y < g_edge_vy ||
-        x >= g_edge_vx + g_edge_vw || y >= g_edge_vy + g_edge_vh) {
-        return 0;
-    }
-    *rx = (x - g_edge_vx) * RFB_WIDTH / g_edge_vw;
-    *ry = (y - g_edge_vy) * RFB_HEIGHT / g_edge_vh;
-    if (*rx < 0) *rx = 0;
-    if (*ry < 0) *ry = 0;
-    if (*rx >= RFB_WIDTH) *rx = RFB_WIDTH - 1;
-    if (*ry >= RFB_HEIGHT) *ry = RFB_HEIGHT - 1;
-    return 1;
-}
-
-static void edge_click(int x, int y)
-{
-    struct window *w = &g_win[APP_EDGE];
-    const int cbtn_x = w->x + w->w - 28;
-    if (in_rect(x, y, cbtn_x, w->y + TITLE_H + 4, 20, 18)) {
-        rfb_close();
-        edge_connect_now();
-        return;
-    }
-    if (!rfb_connected()) {
-        edge_connect_now();
-        return;
-    }
-    int rx, ry;
-    if (edge_map_point(x, y, &rx, &ry)) {
-        (void)rfb_pointer(1u, (uint16_t)rx, (uint16_t)ry);
-        (void)rfb_pointer(0u, (uint16_t)rx, (uint16_t)ry);
-        g_edge_motion_x = x;
-        g_edge_motion_y = y;
-    }
-}
-
-static void edge_motion(int x, int y)
-{
-    if (!rfb_connected()) return;
-    if (x == g_edge_motion_x && y == g_edge_motion_y) return;
-    int rx, ry;
-    if (!edge_map_point(x, y, &rx, &ry)) return;
-    g_edge_motion_x = x;
-    g_edge_motion_y = y;
-    (void)rfb_pointer(0u, (uint16_t)rx, (uint16_t)ry);
-}
-
-static void edge_wheel(int x, int y, int dz)
-{
-    if (!rfb_connected() || dz == 0) return;
-    int rx, ry;
-    if (!edge_map_point(x, y, &rx, &ry)) return;
-    int steps = dz < 0 ? -dz : dz;
-    if (steps > 4) steps = 4;
-    for (int i = 0; i < steps; ++i) {
-        (void)rfb_pointer(dz > 0 ? 0x10u : 0x08u,
-                          (uint16_t)rx, (uint16_t)ry);
-    }
-}
-
-static uint32_t edge_keysym(char ch)
-{
-    switch (ch) {
-        case '\b': return 0xFF08u;
-        case '\n': return 0xFF0Du;
-        case '\t': return 0xFF09u;
-        case 27:   return 0xFF1Bu;
-        default: break;
-    }
-    if (ch >= 32 && ch <= 126) return (uint32_t)ch;
-    return 0u;
-}
-
-static void edge_send_ctrl_l(void)
-{
-    (void)rfb_key(1, 0xFFE3u);
-    (void)rfb_key(1, (uint32_t)'l');
-    (void)rfb_key(0, (uint32_t)'l');
-    (void)rfb_key(0, 0xFFE3u);
-}
-
-static void edge_key_char(char ch)
-{
-    uint32_t ks;
-    if (!rfb_connected()) return;
-
-    /* A local URL mode makes the remote address bar usable even when the
-     * QEMU/HMP test path does not deliver a Ctrl modifier.  Press '/' to
-     * enter it, type the URL, press Enter to send it to real Edge. */
-    if (!g_edge_url_mode && ch == '/') {
-        g_edge_url_mode = 1;
-        edge_send_ctrl_l();
-        g_dirty = 1;
-        return;
-    }
-    if (g_edge_url_mode && ch == '\n') {
-        g_edge_url_mode = 0;
-        (void)rfb_key(1, 0xFF0Du);
-        (void)rfb_key(0, 0xFF0Du);
-        g_dirty = 1;
-        return;
-    }
-    if (g_edge_url_mode && ch == '\b') {
-        (void)rfb_key(1, 0xFF08u);
-        (void)rfb_key(0, 0xFF08u);
-        g_dirty = 1;
-        return;
-    }
-
-    ks = edge_keysym(ch);
-    if (ks == 0u) return;
-
-    if (keyboard_ctrl_down() && ch >= 32 && ch <= 126) {
-        (void)rfb_key(1, 0xFFE3u);  /* Control_L */
-        (void)rfb_key(1, ks);
-        (void)rfb_key(0, ks);
-        (void)rfb_key(0, 0xFFE3u);
-        return;
-    }
-    if ((ch >= 'A' && ch <= 'Z') ||
-        (ch >= '!' && ch <= '~' && edge_keysym(ch) == (uint32_t)ch &&
-         (ch == '!' || ch == '@' || ch == '#' || ch == '$' || ch == '%' ||
-          ch == '^' || ch == '&' || ch == '*' || ch == '(' || ch == ')' ||
-          ch == '_' || ch == '+' || ch == '{' || ch == '}' || ch == '|' ||
-          ch == ':' || ch == '"' || ch == '<' || ch == '>' || ch == '?'))) {
-        (void)rfb_key(1, 0xFFE1u);  /* Shift_L */
-        (void)rfb_key(1, ks);
-        (void)rfb_key(0, ks);
-        (void)rfb_key(0, 0xFFE1u);
-        return;
-    }
-    (void)rfb_key(1, ks);
-    (void)rfb_key(0, ks);
-}
-
-static void edge_key_special(uint8_t key)
-{
-    uint32_t ks = 0u;
-    if (!rfb_connected()) return;
-    if (key == (uint8_t)KEY_UP) ks = 0xFF52u;
-    else if (key == (uint8_t)KEY_DOWN) ks = 0xFF54u;
-    else if (key == (uint8_t)KEY_LEFT) ks = 0xFF51u;
-    else if (key == (uint8_t)KEY_RIGHT) ks = 0xFF53u;
-    else if (key == (uint8_t)KEY_PGUP) ks = 0xFF55u;
-    else if (key == (uint8_t)KEY_PGDN) ks = 0xFF56u;
-    else if (key == (uint8_t)KEY_HOME) ks = 0xFF50u;
-    else if (key == (uint8_t)KEY_END) ks = 0xFF57u;
-    else if (key == (uint8_t)KEY_DEL) ks = 0xFFFFu;
-    else if (key == (uint8_t)KEY_ESC) ks = 0xFF1Bu;
-    if (ks != 0u) {
-        (void)rfb_key(1, ks);
-        (void)rfb_key(0, ks);
-    }
-}
-
 static void draw_files_body(struct window *win)
 {
     const int body_y = win->y + TITLE_H;
@@ -2515,7 +2243,6 @@ static void draw_window(int app)
     if (app == APP_TERMINAL) draw_terminal_body(win);
     else if (app == APP_FILES) draw_files_body(win);
     else if (app == APP_BROWSER) draw_browser_body(win);
-    else if (app == APP_EDGE) edge_draw(win);
     else if (app == APP_SETTINGS) draw_settings_body(win);
     else draw_about_body(win);
 }
@@ -2556,7 +2283,7 @@ static void draw_overview(void)
     g_tile_x = (w - grid_w) / 2;
     g_tile_y = TOPBAR_H + 76 + imax(0, (h - TOPBAR_H - 76 - grid_h) / 4);
     static const char *const names[APP_COUNT] = {
-        "Terminal", "Files", "Settings", "About", "Browser", "Edge"
+        "Terminal", "Files", "Settings", "About", "Browser"
     };
     for (int i = 0; i < APP_COUNT; ++i) {
         const int tx = g_tile_x + (i % cols) * (g_tile_w + g_tile_gap);
@@ -2625,14 +2352,6 @@ static void default_rect(int app, int *x, int *y, int *w, int *h)
         *w = imin(400, sw - 32); *h = imin(230, sh - TOPBAR_H - 80);
     } else if (app == APP_BROWSER) {
         *w = imin(620, sw - 32); *h = imin(420, sh - TOPBAR_H - 80);
-    } else if (app == APP_EDGE) {
-        *w = imin(700, sw - 16);
-        *h = sh - TOPBAR_H - DOCK_H - 12;
-        if (*h > 560) *h = 560;
-        if (*h < 220) *h = sh - TOPBAR_H - 12;
-        *x = (sw - *w) / 2;
-        *y = TOPBAR_H + 8;
-        return;
     } else {
         *w = imin(340, sw - 32); *h = imin(200, sh - TOPBAR_H - 80);
     }
@@ -2662,11 +2381,6 @@ static void raise_app(int app)
     g_focus = app;
     g_overview = 0;
     g_pop = POP_NONE;
-    if (app == APP_EDGE) {
-        g_edge_motion_x = -1;
-        g_edge_motion_y = -1;
-        edge_connect_now();
-    }
     g_dirty = 1;
 }
 
@@ -2847,10 +2561,6 @@ static void handle_mouse_down(int x, int y)
         browser_click(x, y);
         return;
     }
-    if (app == APP_EDGE && y >= w->y + TITLE_H) {
-        edge_click(x, y);
-        return;
-    }
 
     if (!w->maximized) {
         const int edge = 6;
@@ -2944,11 +2654,6 @@ static void key_input(char ch)
         g_dirty = 1;
         return;
     }
-    if (g_win[APP_EDGE].open && !g_win[APP_EDGE].minimized &&
-        g_focus == APP_EDGE && g_win[APP_EDGE].ws == g_ws) {
-        edge_key_char(ch);
-        return;
-    }
     if (g_win[APP_BROWSER].open && !g_win[APP_BROWSER].minimized &&
         g_focus == APP_BROWSER && g_win[APP_BROWSER].ws == g_ws) {
         browser_key(ch);
@@ -3009,7 +2714,6 @@ void desktop_run(void)
     g_win[APP_SETTINGS].title = "Settings";
     g_win[APP_ABOUT].title = "About";
     g_win[APP_BROWSER].title = "Browser";
-    g_win[APP_EDGE].title = "Edge (Remote)";
 
     g_z = 0;
     g_focus = -1;
@@ -3048,20 +2752,9 @@ void desktop_run(void)
             !g_win[APP_BROWSER].minimized && g_win[APP_BROWSER].ws == g_ws) {
             browser_wheel(wheel);
         }
-        if (wheel != 0 && g_focus == APP_EDGE && g_win[APP_EDGE].open &&
-            !g_win[APP_EDGE].minimized && g_win[APP_EDGE].ws == g_ws) {
-            edge_wheel(x, y, wheel);
-        }
 
         while (keyboard_has_special()) {
             key = keyboard_get_special();
-            if (g_focus == APP_EDGE && g_win[APP_EDGE].open &&
-                !g_win[APP_EDGE].minimized && g_win[APP_EDGE].ws == g_ws &&
-                key != (uint8_t)KEY_ESC && key != (uint8_t)KEY_PGUP &&
-                key != (uint8_t)KEY_PGDN) {
-                edge_key_special(key);
-                continue;
-            }
             if (key == (uint8_t)KEY_PGUP) {
                 switch_ws(0);
             } else if (key == (uint8_t)KEY_PGDN) {
@@ -3121,13 +2814,6 @@ void desktop_run(void)
             cursor_draw(x, y);
             last_cursor_x = x;
             last_cursor_y = y;
-        }
-
-        if (g_focus == APP_EDGE && g_win[APP_EDGE].open &&
-            !g_win[APP_EDGE].minimized && g_win[APP_EDGE].ws == g_ws &&
-            g_drag_mode == DRAG_NONE) {
-            edge_motion(x, y);
-            edge_tick();
         }
 
         uint32_t hh = 0, mm = 0, dd = 0, mo = 0, yy = 0;

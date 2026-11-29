@@ -14,8 +14,8 @@ GRUB 菜单项都从它取；build.sh 构建时会拿脚本侧的 VERSION_TEXT �
 ## 浏览器路线
 
 2026-11-22 起，浏览器主线改为**原生 Chromium 长期路线**：先补 Linux x86_64 系统调用门、
-任务/线程、动态 ELF、`mmap` 和网络栈，再运行上游 Chromium。远程 Edge PoC 的代码、ISO 备份
-和截图保留为历史备用方案，但不再作为主线迭代。Gate 计划和第一步见
+任务/线程、动态 ELF、`mmap` 和网络栈，再运行上游 Chromium。远程 Edge 方案已于 2026-11-29
+全部删除（代码、脚本、截图都不再保留）。Gate 计划和第一步见
 `docs/Chromium原生路线.md`。
 
 开发在 Windows 11 上，构建放在 WSL2 的 Ubuntu 里跑。脚本全是 Linux 的 `.sh`，一律在 WSL
