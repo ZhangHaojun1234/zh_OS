@@ -1386,3 +1386,47 @@ chrome 自己的 `--timeout=12000` 从头到尾没触发过 —— 说明**浏�
 2. `fd=9` 是写端却被 `POLLIN` 盯着，怀疑 `socketpair()` 两端的 `off` 标记有问题，
    写个最小用例在 zh_OS 里验一遍 `socketpair` 的读写端语义。
 
+
+---
+
+## 批次 21（2026-11-29 下午）：整机冻结的真凶是 hlt，不是 chrome
+
+**1. 复核上一批的结论时发现两个"记忆与现实不符"**
+
+- `g_chrome_argv[]` 里 `--disable-gpu-compositing` / `--disable-software-rasterizer`
+  其实还在（VBox 截图 `n6dev_vbox_1.png` 的 argv 列表逐条对上了），上一批以为删掉了。
+  本批按原意删除，并把音频线彻底关掉：新增 `--disable-breakpad`、`--disable-crash-reporter`。
+- `qemu_watch.py` 打印的 `ticks=0` 是**读数失效**（全程 0，但串口里 `[pf] tick=17242`
+  明明在涨）。真正有效的观测是 `rip` 和串口。
+
+**2. 整机冻结（本批核心修复）**
+
+现象：`elf cr` 跑到 `[pf] pages=13248 tick=11871` 之后再无任何输出，
+QEMU monitor 采到的 RIP 在 150 秒里钉死在 `0x10f77d`，`[pwait]` 也不再刷新。
+
+定位：`lx_idle_tick()` 结尾原来是无条件 `sti; hlt`。PIT 一旦停摆，CPU 就永远停在
+hlt 上，连它上面那段"100ms 没 tick 就强制 EOI + pit_init"的自愈逻辑都没机会跑第二次
+（自愈逻辑在 hlt 之前，只能执行一次）。
+
+改法：只有"上一轮确实涨过 tick"才允许 `sti; hlt`；否则改成 `sti` + 4000 次 `pause`
+自旋后返回，让调用方转一圈重新进自愈分支。正常情况仍然 hlt 省 CPU。
+改完 RIP 换到 `0x10f799`（自旋那段），整机不再永久停死。
+
+**3. 当前现场（与批次 20 同构，但证据更硬）**
+
+主线程仍是 `ppoll(nfds=2, inf)`：`fd=10` 空 pipe 读端（有写端、零字节）、
+`fd=9` 是 **socketpair 写端**却挂 `POLLIN`。`[pwait]` 每 3 秒刷一次，证明它一直在
+被唤醒-重试的循环里，而不是死在某个原子操作上。
+
+代码层复核了 socketpair 语义：`lx_sp_idx` 用 `tab[fd].off` 区分端点，
+`lx_sp_write` 写 `buf[ep]`、`lx_sp_read` 读 `buf[ep^1]`、`lx_sp_revents` 用 `count[ep^1]`
+算 `POLLIN` —— 三者自洽，"写端挂 POLLIN"在 Linux 里也是合法请求（socketpair 双向），
+所以**不是 revents 算错**，而是确实没有对方来数据。
+
+**4. 结论与下一步**
+
+`--timeout=12000` 全程不触发，说明卡点在浏览器主循环之前，最可能是"等某个子进程握手"：
+空 pipe 有写端却永不写字节，正是"对端进程没起来/没 exec 成功"的形态。
+下一步：把 `[ustk]` 栈里反复出现的 `0x4203e050` 用 rodata 引用扫描定位到具体模块，
+确认它是不是 `SandboxHostLinux` 一类的握手等待；若是，则要么补上那条子进程链路，
+要么绕开（headless shell 上试 `--no-zygote` 之外的组合）。

@@ -2980,7 +2980,25 @@ static void lx_idle_tick(void)
             g_irq_chk_tick = pit_get_ticks();
         }
     }
-    __asm__ volatile("sti; hlt" ::: "memory");
+    /* [N6] 这里以前是无条件 `sti; hlt`。实测 PIT 停摆时（[pf] 停在 tick=17242
+     * 之后再不动，整机 RIP 钉在 lx_idle_tick 的 hlt 上 150 秒），hlt 就再也醒不过来，
+     * 上面那段"100ms 没有 tick 就强制 EOI + pit_init"的自愈逻辑根本没机会跑第二次。
+     * 改法：只有"上一轮确实涨过 tick"才允许 hlt；否则用 pause 自旋一小会儿就返回，
+     * 让调用方转一圈重新进自愈分支。正常情况仍然 hlt 省 CPU。 */
+    {
+        static uint32_t hlt_last_tick;
+        uint32_t tk = pit_get_ticks();
+        if (tk != hlt_last_tick) {
+            hlt_last_tick = tk;
+            __asm__ volatile("sti; hlt" ::: "memory");
+        } else {
+            int spin;
+            __asm__ volatile("sti" ::: "memory");
+            for (spin = 0; spin < 4000; ++spin) {
+                __asm__ volatile("pause" ::: "memory");
+            }
+        }
+    }
 }
 
 /* [N6] 把一个正被 poll 的 fd 归类打出来：pipe 的字节数/读写端计数、
