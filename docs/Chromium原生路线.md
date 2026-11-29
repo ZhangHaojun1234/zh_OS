@@ -1510,3 +1510,46 @@ ABSTIME 时 `expire_tick = value`（与 `clock_gettime` 同刻度），否则维
 `vector=14 #PF cr2=0x0 rip=0x600a2fd0`（libc 里空指针），`t_run_end=5115` 就结束了；
 重跑则正常走到上面的静止态。这类“run-to-run 行为漂移”后面必须在结论里留出余量，
 不能把单次崩点当唯一现场。
+
+---
+
+## 批次 24（2026-11-29 深夜）：Mojo 报错点在报文校验，socketpair 丢了消息边界
+
+**1. 抓到一条决定性的 chrome 自己的日志**
+
+把串口里 chrome 的 stderr 单独筛出来，卡死前的最后一行是：
+
+```
+[0101/000237.740000:ERROR:mojo/public/cpp/bindings/lib/validation_errors.cc:136]
+Invalid message: VALIDATION_ERROR_UNEXPECTED_STRUCT_HEADER
+```
+
+这不是"等不到事件"，而是**收到的报文被 Mojo 判为非法**：结构头对不上，
+说明字节流里消息的边界被打乱了。
+
+**2. 根因：socketpair 是纯字节流，Chrome 用的是 SOCK_SEQPACKET**
+
+`linux_socketpair()` 认了 `SOCK_SEQPACKET(5)`，但 `lx_sp_t` 只有一个字节环，
+`read()` 永远"有多少给多少"。SEQPACKET 的语义是**一次读写正好一条消息**：
+- 两条小消息会被合并成一次 read → 结构头对不上；
+- 一条大消息被切开 → 尾巴被当成新消息头。
+
+于是 Mojo 直接把整条通道判死，浏览器主循环再也收不到启动阶段的回执。
+
+**3. 修法**
+
+`lx_sp_t` 增加每个方向的消息长度队列（`mlen[2][16]`、`mhead/mcount`）和 `seqpacket` 标记：
+
+- 写：一条 `sendmsg` / 一次 `write` 就是一条消息，记长度；放不下就等（不切开），
+  超过 4KB 返回 `EMSGSIZE(-90)`。
+- 读：只返回队首那一条；调用方缓冲比消息小就截断并**把这条剩下的字节整条丢弃**
+  （Linux 的 `MSG_TRUNC` 语义），绝不留到下一次 read。
+
+**4. 效果**
+
+改完后连跑两轮：`VALIDATION_ERROR` 计数 **0**，chrome 的时钟稳定推进到 232s，
+不再在 237s 那里被 Mojo 掐断。
+
+新的停点在 **bluetooth/dbus 之后**（`bluez_dbus_manager` 报完 "Floss manager
+service not available" 就静止），下一批从这里接着查；顺带把 `WebBluetooth,Bluetooth`
+加进 `--disable-features` 做对照。
