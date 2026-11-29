@@ -1499,6 +1499,9 @@ static const char *const g_chrome_argv[] = {
     "--disable-gpu-compositing",
     "--disable-software-rasterizer",
     "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE",
+    "--enable-logging=stderr",
+    "--timeout=12000",
+    "--virtual-time-budget=5000",
     "--dump-dom",
     "data:text/html,<h1>zh_OS</h1>",
 };
@@ -1754,6 +1757,7 @@ static int run_chrome(int do_run){
     syscall64_idle_watchdog_set(0);
     task_watchdog_set(0);
     syscall64_set_linux_abi(0);
+    task_dbg_dump();
 
     t = task_lookup((uint32_t)pid);
     sh_print(SH_PLAIN, "  after run         : state=");

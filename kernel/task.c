@@ -271,6 +271,7 @@ void task_reset(void)
         g_tasks[i].clear_child_tid = 0u;
         g_tasks[i].futex_addr = 0u;
         g_tasks[i].futex_waiting = 0u;
+        g_tasks[i].dbg_nr = 0u;
         g_tasks[i].linux_wait_status = 0u;
         g_tasks[i].linux_wait_pid = 0u;
         g_tasks[i].linux_wait_active = 0u;
@@ -1318,8 +1319,7 @@ static int user_word_ok(uint64_t addr)
 }
 
 int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val)
-{
-    task_t *cur;
+{    task_t *cur;
 
     if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX ||
         r == (struct regs *)0) {
@@ -1365,6 +1365,64 @@ uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
         }
     }
     return woken;
+}
+
+/* [N6] 超时快照：中断上下文里打印会打断 IRQ0，先只存字段，等 task_run_all
+ * 返回后在 shell 上下文里补打。 */
+static uint64_t g_dbg_snap[TASK_MAX][5];   /* pid, tgid, state, nr, futex_addr */
+static int g_dbg_snap_n;
+static int g_dbg_snap_ready;
+
+void task_dbg_set_nr(uint64_t nr)
+{
+    if (g_active && g_current >= 0 && g_current < (int)TASK_MAX) {
+        g_tasks[g_current].dbg_nr = nr;
+    }
+}
+
+void task_dbg_take_snapshot(void)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < (int)TASK_MAX && n < (int)TASK_MAX; ++i) {
+        if (g_tasks[i].state == TASK_FREE || g_tasks[i].state == TASK_DEAD) {
+            continue;
+        }
+        g_dbg_snap[n][0] = (uint64_t)g_tasks[i].pid;
+        g_dbg_snap[n][1] = (uint64_t)g_tasks[i].tgid;
+        g_dbg_snap[n][2] = (uint64_t)g_tasks[i].state;
+        g_dbg_snap[n][3] = g_tasks[i].dbg_nr;
+        g_dbg_snap[n][4] = (g_tasks[i].state == TASK_FUTEX)
+                               ? g_tasks[i].futex_addr : 0u;
+        ++n;
+    }
+    g_dbg_snap_n = n;
+    g_dbg_snap_ready = 1;
+}
+
+void task_dbg_dump(void)
+{
+    int i;
+
+    if (g_dbg_snap_ready == 0) {
+        return;
+    }
+    g_dbg_snap_ready = 0;
+    err("cr: stuck snapshot (pid tgid state nr futex)");
+    for (i = 0; i < g_dbg_snap_n; ++i) {
+        sh_print(SH_PLAIN, "  [stuck] pid=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_dbg_snap[i][0]);
+        sh_print(SH_PLAIN, " tgid=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_dbg_snap[i][1]);
+        sh_print(SH_PLAIN, " st=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_dbg_snap[i][2]);
+        sh_print(SH_PLAIN, " nr=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_dbg_snap[i][3]);
+        sh_print(SH_PLAIN, " futex=");
+        show_hex64(g_dbg_snap[i][4]);
+        sh_newline();
+    }
 }
 
 /* [N2.3] arch_prctl：ARCH_SET_FS=0x1002，ARCH_GET_FS=0x1003。
@@ -2132,12 +2190,12 @@ void sched_tick(struct regs *r)
      * cur->ticks 就归零，按它算永远等不到阈值——上一版就是这么失效的。 */
     if (g_watch_on != 0 && g_watch_total > 12000u) {
         int k;
+        task_dbg_take_snapshot();
         /* [N6] 这里先不打印：实测中断里调 err() 会让 IRQ0 之后再也不来，
          * 先把"超时后能否干净回 shell"这件事单独验证掉。 */
         for (k = 0; k < (int)TASK_MAX; ++k) {
             if (g_tasks[k].state != TASK_FREE) {
-                g_tasks[k].state = TASK_DEAD;
-                g_tasks[k].exit_code = -2;
+                g_tasks[k].state = TASK_DEAD;                g_tasks[k].exit_code = -2;
                 g_tasks[k].term_sig = 0u;
             }
         }

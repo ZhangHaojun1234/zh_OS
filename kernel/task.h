@@ -101,6 +101,7 @@ typedef struct {
     uint64_t clear_child_tid;   /* [N2.2] CLONE_CHILD_CLEARTID 的用户地址 */
     uint64_t futex_addr;        /* [N2.2] 正在等哪个用户地址 */
     uint32_t futex_waiting;     /* [N2.2] 1 = 阻塞在 futex */
+    uint64_t dbg_nr;            /* [N6] 最后进入的 Linux syscall 号（超时快照用） */
 
     /* [M7] fork / wait */
     uint32_t parent_pid;        /* fork 出来的子进程记父进程；0xFFFFFFFF = 无父进程 */
@@ -200,6 +201,11 @@ uint32_t task_thread_count(void);
 /* [N2.2] futex(FUTEX_WAIT/WAKE)：等/唤醒同一个用户地址上的线程。 */
 int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val);
 uint32_t task_futex_wake(uint64_t uaddr, uint32_t count);
+
+/* [N6] chrome 卡死取证：记最后 syscall 号，超时时拍快照，事后打印。 */
+void task_dbg_set_nr(uint64_t nr);
+void task_dbg_take_snapshot(void);
+void task_dbg_dump(void);
 
 /* [N2.3] arch_prctl(ARCH_SET_FS/ARCH_GET_FS)：每线程 FS 基址。 */
 int task_arch_prctl_current(struct regs *r, uint64_t code, uint64_t addr);

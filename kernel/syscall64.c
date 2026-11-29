@@ -1839,9 +1839,9 @@ static uint64_t linux_shutdown(uint64_t fd, uint64_t how)
  * 用高位编号区分：真实 fd 都是小整数，不会撞。 */
 #define LX_EPOLL_FD_BASE   0x5e000000u
 #define LX_EVENTFD_FD_BASE 0x5f000000u
-#define LX_MAX_EPOLL       8
-#define LX_MAX_EPOLL_ITEMS 32
-#define LX_MAX_EVENTFD     8
+#define LX_MAX_EPOLL       32
+#define LX_MAX_EPOLL_ITEMS 128
+#define LX_MAX_EVENTFD     64
 
 typedef struct {
     int used;
@@ -1863,7 +1863,7 @@ static lx_eventfd_t g_efds[LX_MAX_EVENTFD];
 /* [N5.4d] timerfd：Chromium 的 base::Timer / DeadlineTimer 靠它在 epoll 里等超时。
  * 语义按 Linux：settime 布防，到点累加 expirations，read 取走计数。 */
 #define LX_TIMERFD_FD_BASE 0x5d000000u
-#define LX_MAX_TIMERFD     8
+#define LX_MAX_TIMERFD     32
 
 typedef struct {
     int used;
@@ -2829,6 +2829,7 @@ static uint64_t linux_epoll_create1(uint64_t flags)
             return (uint64_t)(LX_EPOLL_FD_BASE + (uint32_t)i);
         }
     }
+    err("lx: epoll pool exhausted");
     return (uint64_t)-24;          /* EMFILE */
 }
 
@@ -2957,6 +2958,7 @@ static uint64_t linux_eventfd2(uint64_t initval, uint64_t flags)
             return (uint64_t)(LX_EVENTFD_FD_BASE + (uint32_t)i);
         }
     }
+    err("lx: eventfd pool exhausted");
     return (uint64_t)-24;
 }
 
@@ -4426,6 +4428,7 @@ static void syscall64_linux_dispatch(struct regs *r)
         uint32_t cur = task_current_pid();
         if (cur < (uint32_t)TASK_MAX) {
             g_task_last_nr[cur] = (uint32_t)r->rax;   /* [N6] 看门狗用：每个线程停在哪个号上 */
+            task_dbg_set_nr((uint64_t)(uint32_t)r->rax);
             g_task_nr_ring[cur][g_task_nr_pos[cur] & 7u] = (uint32_t)r->rax;
             g_task_nr_pos[cur] = (g_task_nr_pos[cur] + 1u) & 7u;
         }
