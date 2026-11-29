@@ -1960,6 +1960,9 @@ typedef struct {
 
 static lx_pipe_t g_pipes[LX_MAX_PIPE];
 
+/* [N6] IPC 取证：pipe / socketpair 谁在写、谁在读、多少字节（声明要放在使用者前面）。 */
+static uint32_t g_pipe_w, g_pipe_r, g_pipe_wb, g_pipe_rb;
+
 static int lx_pipe_idx(zfile_t *tab, int fd, int *end)
 {
     int slot;
@@ -1996,6 +1999,8 @@ static int lx_pipe_read(int slot, uint8_t *buf, uint32_t len)
                 p->tail = (p->tail + 1u) % LX_PIPE_BYTES;
             }
             p->count -= n;
+            ++g_pipe_r;
+            g_pipe_rb += n;
             return (int)n;
         }
         if (p->writers == 0) {
@@ -2022,6 +2027,8 @@ static int lx_pipe_write(int slot, const uint8_t *buf, uint32_t len)
                 p->head = (p->head + 1u) % LX_PIPE_BYTES;
             }
             p->count += n;
+            ++g_pipe_w;
+            g_pipe_wb += n;
             return (int)n;
         }
         lx_idle_tick();
@@ -2070,6 +2077,7 @@ static uint32_t g_futex_waits;
 static uint32_t g_futex_wakes;
 static uint32_t g_tfd_creates;      /* timerfd_create 调用次数 */
 static uint32_t g_ep_adds;          /* epoll_ctl(ADD) 次数 */
+static uint32_t g_sp_w, g_sp_r, g_sp_wb, g_sp_rb;
 
 uint32_t syscall64_ring_get(uint32_t pid, uint32_t back)
 {
@@ -2105,6 +2113,23 @@ void syscall64_event_stats(void)
     sh_print_u32(SH_PLAIN, g_tfd_creates);
     sh_print(SH_PLAIN, " ep_add=");
     sh_print_u32(SH_PLAIN, g_ep_adds);
+    sh_newline();
+    sh_print(SH_PLAIN, "  [ipc] pipe w/r=");
+    sh_print_u32(SH_PLAIN, g_pipe_w);
+    sh_print(SH_PLAIN, "/");
+    sh_print_u32(SH_PLAIN, g_pipe_r);
+    sh_print(SH_PLAIN, " bytes=");
+    sh_print_u32(SH_PLAIN, g_pipe_wb);
+    sh_print(SH_PLAIN, "/");
+    sh_print_u32(SH_PLAIN, g_pipe_rb);
+    sh_print(SH_PLAIN, " sp w/r=");
+    sh_print_u32(SH_PLAIN, g_sp_w);
+    sh_print(SH_PLAIN, "/");
+    sh_print_u32(SH_PLAIN, g_sp_r);
+    sh_print(SH_PLAIN, " bytes=");
+    sh_print_u32(SH_PLAIN, g_sp_wb);
+    sh_print(SH_PLAIN, "/");
+    sh_print_u32(SH_PLAIN, g_sp_rb);
     sh_newline();
     /* [N6] epoll 集合内容：卡死时最想知道的是"timerfd / eventfd 到底挂没挂进去"。 */
     {
@@ -2183,6 +2208,8 @@ static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
                 s->tail[dir] = (s->tail[dir] + 1u) % LX_SP_BYTES;
             }
             s->count[dir] -= n;
+            ++g_sp_r;
+            g_sp_rb += n;
             return (int)n;
         }
         if (s->rd_shut[ep] != 0) {
@@ -2215,6 +2242,8 @@ static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
                 s->head[ep] = (s->head[ep] + 1u) % LX_SP_BYTES;
             }
             s->count[ep] += n;
+            ++g_sp_w;
+            g_sp_wb += n;
             return (int)n;
         }
         lx_idle_tick();

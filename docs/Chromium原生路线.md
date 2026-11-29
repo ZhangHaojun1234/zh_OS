@@ -1265,3 +1265,10 @@ exit=-2 不是 chrome 的退出码，是 task.c 里 12000 tick 超时看门狗�
 - 给 epoll/eventfd 统计加了两个计数器：`tfd_new`（timerfd_create 次数）、`ep_add`（epoll_ctl ADD 次数）。实测 **tfd_new=0** —— chrome-headless-shell 这条路径根本不创建 timerfd，延迟任务靠 `epoll_wait` 的 timeout 走。所以"timerfd 没挂进 epoll"不是 bug，之前那条怀疑可以划掉。
 - 现场 epoll 集合：4 个 epoll，每个 1–2 个 fd，全是 eventfd（`0x5F000000+i`）+ 一根 pipe（fd 14/16，events=0x40000001 = EPOLLIN|EPOLLRDHUP）。`ep_add` 只有 7 次。
 - 剩下的主流死法仍是"90 秒零 syscall 被 TSC 空闲看门狗收尸"，而 chrome 最后一条日志停在 137s 的 VAAPI 阶段。
+
+## 批次 17（2026-11-29）：64MB 栈 + IPC 计数（pipe 只写了 1 字节）
+
+- 栈增长上限从 16MB 提到 **64MB**。原因：16MB 时 chrome 主线程把栈一路压到 `cr2=0x5efffff8`（正好在 `[0x5f000000, 0x60000000)` 这 16MB 之下），崩在 `allocator_shim::DelegatedAllocFn` 的 `mov %rsi,-0x2b8(%rbp)`，`[rips]` 里同一地址重复 12 次 = 原地死循环重试那条指令。放开到 64MB 后本轮不再崩。
+- 说明一下这条的含义：**这次不是野指针，是栈真的往下走了 16MB**，而那块写法是 PartitionAlloc 的分配路径，看起来是"分配失败 → 重试/递归"把栈吃穿了，值得留意。
+- 新增 IPC 计数：`[ipc] pipe w/r=1/0 bytes=1/0 sp w/r=0/0 bytes=0/0`。即：整轮启动只往 pipe 写了 **1 次、1 字节**，没人读；socketpair（zygote/IPC 主通道）**一次都没用过**。这基本坐实了"renderer/utility 那条 IPC 通道没建起来"。
+- 一并确认：`tfd_new=0`（不用 timerfd）、`ep_add=7`、`epoll_in=40 hit=11 timeout=24`。

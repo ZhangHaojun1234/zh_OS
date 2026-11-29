@@ -2465,10 +2465,10 @@ int task_stack_grow(uint64_t cr2, uint64_t err)
     if (cr2 >= g_stack_low_va || cr2 >= g_stack_top_va) {
         return 0;                       /* 不在待增长的窗口里 */
     }
-    limit = (g_stack_top_va > (16ull << 20)) ? (g_stack_top_va - (16ull << 20))
+    limit = (g_stack_top_va > (64ull << 20)) ? (g_stack_top_va - (64ull << 20))
                                              : 0u;
     if (cr2 < limit) {
-        return 0;                       /* 超过 16MB 上限：真的栈溢出，杀 */
+        return 0;                       /* 超过 64MB 上限：真的栈溢出，杀 */
     }
     if (!task_sched_active()) {
         return 0;
