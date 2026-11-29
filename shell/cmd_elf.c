@@ -1496,11 +1496,27 @@ static int run_dy2(void)
  * 我们的 fork/fd 传递这条路到底通不通。 */
 static const char *const g_chrome_argv_mp[] = {
     "--no-sandbox",
+    /* [N7] 多进程路线：不带 --single-process / --no-zygote，让 zygote 正常 fork 出
+     * 独立地址空间的 renderer。这条路线在批次 19 之前被判过死刑（死在 ld.so reloc
+     * 断言），批次 29 复测已经能跑到 chrome 时钟 216 秒。参数和单进程那份对齐，
+     * 免得两条路线的结论互相污染。 */
     "--disable-gpu",
-    "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE",
+    "--use-angle=swiftshader",
+    "--use-gl=angle",
+    "--disable-vulkan-surface",
+    "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,AudioServiceOutOfProcess,WebBluetooth,Bluetooth",
+    "--disable-audio-output",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-extensions",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
     "--enable-logging=stderr",
     "--log-level=0",
-    "--timeout=8000",
+    "--timeout=20000",
     "--virtual-time-budget=5000",
     "--dump-dom",
     "data:text/html,<h1>zh_OS</h1>",

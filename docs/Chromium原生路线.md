@@ -1819,3 +1819,72 @@ chrome 时钟一路走到 `000216.87`，**没有 int3、没有 `[task] killed`�
 如果能，`--dump-dom` 就有了真正的希望。同时把 `g_chrome_argv_mp[]` 补齐
 （`--disable-breakpad`/`--use-angle=swiftshader` 等，和单进程那份对齐），
 免得两条路线参数不一致导致结论互相污染。
+
+## 批次 30：多进程跑满 624 秒，FATAL 文本捞出来了 —— 缺的是 SCM_RIGHTS
+
+### 30.1 参数对齐 + 640 秒窗口
+
+`g_chrome_argv_mp[]` 补齐成和单进程那份一致（`--use-angle=swiftshader`、`--disable-breakpad`、
+`--disable-audio-output`、`--disable-features=...Bluetooth` 等），只是不带
+`--single-process`/`--no-zygote`，`--timeout` 抬到 20000。
+
+### 30.2 结果：`t_run_end 62442`
+
+`elf cm` 跑了 **624 秒**才结束（窗口 640 秒）。对比：
+单进程那条线在 `t_run_end 14777` 就被 Chromium 自己的 CHECK 判死了。
+
+崩溃现场 `vector=3`，pid=12，而 `[stk]` 那六个 qword 是 ASCII 文本：
+
+```
+0x65626d65206e6120  = " an embe"
+0x00000a2e72656464  = "dder.\n"
+0x30302f313031305b  = "[0101/00"
+0x3033392e34323130  = "0124.930"
+0x415441463a303030  = "000:FATA"
+0x702f6f6a6f6d3a4c  = "L:mojo/p"
+```
+
+拼起来就是 Chrome 正在往栈上缓冲区拼的一行 FATAL 日志。按这个线索回串口里 grep，原文拿到了：
+
+```
+[0101/000124.930000:FATAL:mojo/public/c/system/thunks.cc:40]
+Mojo has not been initialized in this process.
+You must call mojo::core::Init() as an embedder.
+```
+
+注意时间轴：chrome 自己的时钟才 124.93 秒，实际墙钟已经 624 秒 —— **多进程比单进程慢约 5 倍**
+（28 条线程变成了几个真进程 + 各自的线程组，还只有一个核在跑）。所以"跑了 624 秒"不是突破，
+是同一个失败点被拖慢了；但它把 FATAL 的原文逼出来了，这比单纯跑得久值钱得多。
+
+### 30.3 根因：子进程拿不到 Mojo 通道 fd，因为 SCM_RIGHTS 没实现
+
+`mojo::core::Init() as an embedder` 在 Linux 上要做的事是：从父进程手里接过一个已经存在的
+Unix socket fd，然后用它建 `Channel`。Chrome 的 zygote 就是靠 **`sendmsg` 的 `SCM_RIGHTS`**
+把 fd 传给子进程的。
+
+我们内核里明明白白写着：
+
+```
+kernel/syscall64.c:2504  SCM_RIGHTS（fd 传递）暂不处理 —— 启动阶段的 getSandboxStatus 用不到。
+kernel/syscall64.c:2632  mh.msg_controllen = 0u;   /* 没有 SCM_RIGHTS：告诉对端"无 fd" */
+```
+
+启动阶段确实用不到，**但多进程的 renderer 一定用得到**。子进程收不到 fd → 它手里没有
+Mojo channel → 任何 Mojo 调用都撞上 `thunks.cc:40` 的 FATAL。
+
+旁证：收尾计数 `[ipc] sp w/r=2/0 bytes=16/0` —— socketpair 上写了 2 次、**读了 0 次**，
+16 字节一直躺在那儿没人取。父进程把东西推出去了，子进程根本不知道该怎么接。
+
+### 30.4 下一步（很明确，就一件事）
+
+在 `sendmsg`/`recvmsg` 上实现 `SCM_RIGHTS`：
+
+1. `sendmsg`：解析 `msg_control` 里的 `cmsghdr`（`SOL_SOCKET(1)` / `SCM_RIGHTS(1)`），
+   把里面每个 fd 号取出，转成"发送方那一侧的 file 节点指针"，跟着数据一起投到 socketpair；
+2. `recvmsg`：按 Linux 语义**按需分配接收方的 fd 号**（写入 `msg_control`，同时更新
+   `msg_controllen`），并把节点挂进接收方 fd 表；
+3. 结构按 x86_64 布局：`cmsghdr {size_t cmsg_len; int cmsg_level; int cmsg_type;}` =
+   8+4+4 共 16 字节，fd 数组紧跟其后，每个 4 字节。
+
+这一条补上，`Mojo has not been initialized` 才有解，多进程才有资格谈 `--dump-dom`。
+在此之前多进程跑多久都没意义 —— 它一定死在同一个 FATAL 上。
