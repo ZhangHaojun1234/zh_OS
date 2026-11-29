@@ -3413,7 +3413,12 @@ static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
      * 等事件，我们的 timerfd/socket 事件源还不全，等不到就永远醒不来（现象是
      * 整机停在 lx_idle_tick 的 hlt，shell 永远拿不回来）。给 10 秒上限，
      * 到点返回 0 让上层重新走一遍事件循环。 */
-    deadline = infinite ? 0u
+    /* [N6] 无限等待也必须有上限。之前给过 10 秒上限、后来为了凑
+     * SandboxIPCHandler 的 CHECK_NE(0, poll(...)) 把它去掉了；但那条限制只该
+     * 针对 poll，不该针对 epoll_wait：MessagePump 的 epoll_wait(-1) 返回 0 是
+     * 完全合法的"这轮没事件"，回来重跑一遍反而能把漏掉的延迟任务/定时器重新
+     * 武装起来。卡死现场里 7 个线程都钉在 epoll_wait(-1) 上，这里给个 2 秒兜底。 */
+    deadline = infinite ? (pit_get_ticks() + 200u)
                         : (pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u);
     for (;;) {
         int i;

@@ -1553,3 +1553,39 @@ Invalid message: VALIDATION_ERROR_UNEXPECTED_STRUCT_HEADER
 新的停点在 **bluetooth/dbus 之后**（`bluez_dbus_manager` 报完 "Floss manager
 service not available" 就静止），下一批从这里接着查；顺带把 `WebBluetooth,Bluetooth`
 加进 `--disable-features` 做对照。
+
+---
+
+## 批次 25（2026-11-29 收尾）：停点稳定在 237s，epoll 兜底无效但暴露了顺序
+
+**1. 停点复现性很好**
+
+bluetooth 关掉（`--disable-features=...,WebBluetooth,Bluetooth`）后连跑多轮，
+chrome 自身的时钟每次都停在 **233～237 秒**之间，最后一到两条日志固定是：
+
+```
+dbus/bus.cc:405 Failed to connect to the bus: Could not parse server address
+device/bluetooth/dbus/bluez_dbus_manager.cc:209 Floss manager service not available
+dbus/object_proxy.cc:572 Failed to call method: ...NameHasOwner...
+```
+
+之后整机进入"全线程静止"。`VALIDATION_ERROR` 保持 0 —— 上一批的 SEQPACKET 修复是稳的。
+
+**2. 试过但无效的一招：给 epoll_wait(-1) 加 2 秒兜底**
+
+理由：卡死现场 7 个线程都钉在 `epoll_wait(-1)`，如果 MessagePump 漏了延迟任务，
+让它定期返回 0 可以重新武装定时器。实测**停点一动不动**（还是 237s），
+说明主循环不是"漏了定时器"，而是真的在等一条不会来的消息。
+
+（这个兜底保留了：`epoll_wait(-1)` 返回 0 在 Linux 语义里完全合法，
+将来修好唤醒源也不会被它影响。）
+
+**3. 下一步的明确目标**
+
+`dbus/bus.cc:405` 那句 `Could not parse server address: Unknown address type`
+是 libdbus 的**地址解析**失败，不是 connect 失败 —— 说明 chrome 拿到的 bus
+地址字符串本身就是空的/非法的。两条路：
+- 给 `DBUS_SESSION_BUS_ADDRESS` / `DBUS_SYSTEM_BUS_ADDRESS` 一个合法但连不通的值，
+  让它走"连接被拒绝"的快速失败分支（而不是解析失败这条不确定路径）；
+- 或者直接合成一个最小的 `/run/dbus/system_bus_socket`，让连接立刻 ECONNREFUSED。
+先把这句日志消掉，再看停点会不会后移。
