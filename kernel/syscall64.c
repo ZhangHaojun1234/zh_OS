@@ -2223,6 +2223,7 @@ static void lx_pipe_close_one(int slot, int end)
  * 对端全关时读到 EOF，写返回 EPIPE。 */
 #define LX_MAX_SP    8
 #define LX_SP_BYTES  4096u
+#define LX_SP_MSGS   16u
 /* [N6] read() 返回 0 的取证计数器（收尾清理）。 */
 static uint32_t g_rd0_dbg;
 /* [N6] 每个任务最后一次进的 Linux 系统调用号，看门狗杀任务前打印。 */
@@ -2356,6 +2357,13 @@ typedef struct {
     uint32_t head[2];
     uint32_t tail[2];
     uint32_t count[2];
+    /* [N6] SOCK_SEQPACKET 必须保消息边界：Chromium 的 Mojo/ipcz 通道就是靠它，
+     * 之前当纯字节流处理，一次 read 会把两条消息拼在一起或者把一条切成两半，
+     * chrome 直接报 VALIDATION_ERROR_UNEXPECTED_STRUCT_HEADER 然后整条 IPC 断掉。 */
+    uint8_t  seqpacket;
+    uint32_t mhead[2];                 /* 每个方向的消息长度队列 */
+    uint32_t mcount[2];
+    uint32_t mlen[2][LX_SP_MSGS];
     uint8_t buf[2][LX_SP_BYTES];
 } lx_sp_t;
 
@@ -2392,13 +2400,29 @@ static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
             return -9;
         }
         if (s->count[dir] > 0u) {
-            uint32_t n = (len < s->count[dir]) ? len : s->count[dir];
+            uint32_t msg = s->count[dir];
+            uint32_t n;
             uint32_t i;
+            if (s->seqpacket != 0u && s->mcount[dir] > 0u) {
+                /* 只取一条消息；调用方缓冲小就把这条消息剩下的字节丢掉
+                 * （Linux 上等价于 MSG_TRUNC 的"截断"语义）。 */
+                msg = s->mlen[dir][s->mhead[dir]];
+                s->mhead[dir] = (s->mhead[dir] + 1u) % LX_SP_MSGS;
+                s->mcount[dir]--;
+                if (msg > s->count[dir]) {
+                    msg = s->count[dir];
+                }
+            }
+            n = (len < msg) ? len : msg;
             for (i = 0u; i < n; ++i) {
                 buf[i] = s->buf[dir][s->tail[dir]];
                 s->tail[dir] = (s->tail[dir] + 1u) % LX_SP_BYTES;
             }
-            s->count[dir] -= n;
+            /* SEQPACKET：消息没读完的部分整条丢弃，绝不留给下一次 read。 */
+            for (i = n; i < msg; ++i) {
+                s->tail[dir] = (s->tail[dir] + 1u) % LX_SP_BYTES;
+            }
+            s->count[dir] -= msg;
             ++g_sp_r;
             g_sp_rb += n;
             return (int)n;
@@ -2424,15 +2448,31 @@ static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
         if (s->closed[ep ^ 1] != 0) {
             return -32;                /* 对端已关 */
         }
-        if (s->count[ep] < LX_SP_BYTES) {
+        if (s->count[ep] < LX_SP_BYTES && s->closed[ep ^ 1] == 0) {
             uint32_t space = LX_SP_BYTES - s->count[ep];
             uint32_t n = (len < space) ? len : space;
             uint32_t i;
+            if (s->seqpacket != 0u) {
+                /* 一条 sendmsg 就是一条消息：放不下就等，绝不切开放两次。 */
+                if (len > LX_SP_BYTES) {
+                    return -90;            /* EMSGSIZE */
+                }
+                if (len > space || s->mcount[ep] >= LX_SP_MSGS) {
+                    lx_idle_tick();
+                    continue;
+                }
+                n = len;
+            }
             for (i = 0u; i < n; ++i) {
                 s->buf[ep][s->head[ep]] = buf[i];
                 s->head[ep] = (s->head[ep] + 1u) % LX_SP_BYTES;
             }
             s->count[ep] += n;
+            if (s->seqpacket != 0u) {
+                uint32_t slot2 = (s->mhead[ep] + s->mcount[ep]) % LX_SP_MSGS;
+                s->mlen[ep][slot2] = n;
+                s->mcount[ep]++;
+            }
             ++g_sp_w;
             g_sp_wb += n;
             return (int)n;
@@ -2717,6 +2757,9 @@ static uint64_t linux_socketpair(uint64_t domain, uint64_t type, uint64_t proto,
         s->head[0] = 0u; s->head[1] = 0u;
         s->tail[0] = 0u; s->tail[1] = 0u;
         s->count[0] = 0u; s->count[1] = 0u;
+        s->seqpacket = (uint8_t)((base == 5) ? 1 : 0);
+        s->mhead[0] = 0u; s->mhead[1] = 0u;
+        s->mcount[0] = 0u; s->mcount[1] = 0u;
     }
     fd0 = file_alloc_kind(tab, ZH_MAX_FDS, ZH_FD_SP, (void *)(uintptr_t)slot, 0u);
     if (fd0 < 0) {
@@ -2891,7 +2934,7 @@ static int g_idle_dumps;
 static int g_idle_wd_on;
 
 #define LX_TSC_4S   12000000000ull     /* 按 ~3GHz 估，只做量级约束 */
-#define LX_TSC_30S  900000000000ull  /* [N6] 300s：取证窗口，别太早收尸 */
+#define LX_TSC_30S  1620000000000ull  /* [N6] 540s：chrome 自身时钟已经跑到 232s，先让它跑够 */
 
 static uint64_t lx_tsc_now(void)
 {

@@ -1513,7 +1513,7 @@ static const char *const g_chrome_argv[] = {
     "--disable-gpu",
     "--disable-breakpad",
     "--disable-crash-reporter",
-    "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,AudioServiceOutOfProcess",
+    "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,AudioServiceOutOfProcess,WebBluetooth,Bluetooth",
     "--disable-audio-output",
     "--disable-background-networking",
     "--disable-component-update",
