@@ -1291,3 +1291,34 @@ exit=-2 不是 chrome 的退出码，是 task.c 里 12000 tick 超时看门狗�
 **顺带发现一个内核侧的解释**：int3 在 ring3 本该是 vector 3（#BP），我们却看到 vector **13**（#GP）——说明 IDT 里 3 号门（#BP）的 DPL 不是 3，ring3 的 int3 直接升级成 #GP。这不影响"chrome 自己 CHECK 失败"的判断，但以后打点会一直显示 13，别被误导。
 
 **结论**：多进程路线的 zygote 老账（ld.so 断言）绕过去了，但子进程还在更早的 CHECK 上挂；单进程路线仍是最远的一条（能到浏览器初始化 137s）。因此默认参数**回退到 `--single-process --no-zygote`**，多进程只留作实验。
+
+## 批次 19（2026-11-29）：把"假 #GP"摘掉以后，真凶是 /dev/shm 的 inode
+
+这一批一共四件事，都是"看起来像死锁、其实是 Chrome 在 CHECK 崩溃/共享内存建不起来"。
+
+**(1) #BP 的 DPL 修好，vector 第一次从 13 变成 3。** `idt_init` 末尾把 3 号（#BP）和 4 号（#OF）门单独重装成 `0xEE`（P=1 + DPL=3）。修之前 ring3 的 `int3` 被 CPU 直接升级成 #GP，日志里永远是 `vector=13`，把 Chrome 自己的 `IMMEDIATE_CRASH` 伪装成"我们的段错误"，白查了好几轮。修之后崩溃现场立刻变成 `vector=3`，并且能确认两处崩溃点（单进程 `0x2d48518`、多进程子进程 `0x48703d28`）都是 **Chrome 主动触发**的，不是页错误。
+
+**(2) `/dev/shm` 每次 open 都新建节点 → inode 不一致 → 共享内存直接放弃。** 这是本轮最关键的一条。Chrome 建共享内存的流程是：`O_CREAT|O_RDWR` 打开 `/dev/shm/.org.chromium.X`，`ftruncate`，然后再用 `O_RDONLY` 打开同一个路径，比较两个 fd 的 `st_ino`。我们以前那个分支是无条件 `file_create_anon()`，每次 open 都是新节点，而 `st_ino` 就是节点指针，必然对不上。Chrome 于是打出
+
+```
+ERROR:base/memory/platform_shared_memory_region_posix.cc:381] Writable and read-only inodes don't match; bailing
+```
+
+然后 `NOTREACHED` 掉。现在改成按名字缓存（`g_shms[48]`，同一个 `/dev/shm/<name>` 拿同一个节点），并补上 `unlink(87)/unlinkat(263)`：`unlink` 只把名字摘掉、节点跟着还开着的 fd 活，正好是 Linux `shm_unlink` 的语义。同一条报错本轮再没出现。
+
+**(3) futex 的 timeout 以前整个被丢掉。** `task_futex_wait_current()` 以前只吃 `(uaddr, val)`，`r10` 指向的 timespec 根本没读。Chrome 里 `base::ConditionVariable` / `TimedWait` / 各种 `WaitableEvent` 的兜底全靠这个超时，被忽略就等于"所有有时限的等待都变成永久阻塞"。现在的做法：把 timespec 按 100Hz（1 tick = 10ms）折成全局 tick（`g_watch_total`），`sched_tick` 每 tick 扫一遍所有 `TASK_FUTEX` 线程，到点就以 `-110`（ETIMEDOUT）唤醒；`FUTEX_WAIT_BITSET` 的绝对时间按 CLOCK_MONOTONIC 处理，已经过点的直接返回不挂起。
+
+**(4) FUTEX_WAIT_BITSET / WAKE_BITSET 的掩码以前是摆设。** 老实现一律"同地址就唤醒"。Chrome 的 `JobTaskSource`（ThreadPool 的 job 状态机）恰恰用不同 bit 区分"有活干"和"要退出"，多余的唤醒会把它推进非法状态——上一批那个 `int3` 就落在引用 `JobTaskSource` / `DataPipeConsumerHelper` 的那团代码里。现在每个等待者记 `futex_bits`，唤醒要求 `(等待者掩码 & 唤醒掩码) != 0`。改完这一条，**主线程不再 CHECK 崩溃**（`vector=3` 那两行消失），第一次稳定停在"等锁"上。
+
+**顺带补的诊断能力**（不然根本看不出上面这些）：
+
+- 超时快照多了三样：用户态 `rsp` 处的返回地址、`rbp` 链 8 层、每线程最近 8 次 syscall 的 `(nr, a, b)` 参数环（`[N6] 每个线程最近 8 次 syscall 的参数环`）。
+- 于是主线程的现场第一次读得出来：`nr=202 futex`，`chain = 0x420ce2a0(pthread_mutex_lock 的调用点) → 0x42f08e2c → 0x449fd09e → 0x449fa51a → 0x4458b487 → …`，也就是**卡在 pthread_mutex_lock 上**，锁字在高区（`0x1024...`，VMM_HIGH 段）。工作线程则清一色停在 `base::ConditionVariable::Wait`（`ret=0x60be42cc`，glibc 的 `pthread_cond_wait`）。
+
+**三个对照实验（都是否定结论，省得以后再试）**：
+
+- `elf cb`（URL 换 `about:blank`）：一样卡到 90 秒看门狗，说明瓶颈在浏览器启动/事件循环，跟 `data:` URL 解析无关。
+- `elf cm`（去掉 `--single-process`，多进程）：两边都 `vector=3` 崩，子进程 `0x48703d28`、主进程 `0x42d48518`，仍是 Chrome 自己的 CHECK。
+- QEMU `-smp 1` 单核跑：结果与 4 核一致。顺便确认 `smp: 1 CPU(s) from MADT` —— **zh_OS 压根没起 AP**，所以之前怀疑的"多核丢唤醒竞态"可以划掉。
+
+**当前卡点（下一步）**：主线程在 `pthread_mutex_lock` 上等一把位于高区的 mutex，15 个工作线程全部空闲在条件变量上。要么这把锁的持有者已经被我们弄死了/永远不跑，要么 lock 字本身被写坏（高区里那个地址正好是共享内存/栈的映射区）。下一步按锁字内容（owner TID）反查是哪个线程持有，再对那个线程的状态下判断。

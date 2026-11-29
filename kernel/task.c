@@ -1329,7 +1329,41 @@ static int user_word_ok(uint64_t addr)
     return 0;
 }
 
-int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val)
+/* [N6] futex 带超时的等待：Chrome 里 base::ConditionVariable / TimedWait 普遍
+ * 靠 FUTEX_WAIT 的 timeout 兜底。老实现把 timeout 整个忽略，任何"等 1ms 之后
+ * 继续"的路径都会变成永久阻塞——这正是 headless 卡在 futex 上再也不动的
+ * 直接原因之一。这里把 timespec 换算成 100Hz 的全局 tick（1 tick = 10ms），
+ * 由 sched_tick 扫一遍到点的线程并以 ETIMEDOUT(-110) 唤醒。
+ * absolute=1（FUTEX_WAIT_BITSET）时 timespec 是 CLOCK_MONOTONIC 绝对时间，
+ * 与 g_watch_total（自启动起的 tick）同一原点。 */
+static unsigned long g_watch_total;      /* 真正的定义在文件末尾附近，先声明 */
+
+static uint64_t futex_deadline_from(uint64_t tp, uint32_t absolute)
+{
+    uint64_t sec;
+    uint64_t nsec;
+    uint64_t ticks;
+
+    if (tp == 0u) {
+        return 0u;                       /* NULL = 无限等待 */
+    }
+    sec = *(volatile uint64_t *)(uintptr_t)tp;
+    nsec = *(volatile uint64_t *)(uintptr_t)(tp + 8u);
+    if (nsec > 999999999ull) {
+        nsec = 999999999ull;
+    }
+    ticks = sec * 100ull + nsec / 10000000ull;
+    if (ticks == 0u) {
+        ticks = 1u;                      /* 0 已被"无限"占用，最少等 1 tick */
+    }
+    if (absolute != 0u) {
+        return ticks;                    /* 已经是绝对 tick 值 */
+    }
+    return (uint64_t)g_watch_total + ticks;
+}
+
+int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val,
+                            uint64_t timeout, uint32_t absolute, uint32_t bits)
 {    task_t *cur;
 
     if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX ||
@@ -1347,13 +1381,28 @@ int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val)
     cur->frame = (uint64_t)(uintptr_t)r;
     cur->futex_addr = uaddr;
     cur->futex_waiting = 1u;
+    cur->futex_deadline = futex_deadline_from(timeout, absolute);
+    cur->futex_bits = (bits == 0u) ? 0xFFFFFFFFu : bits;
+    /* 绝对时间已经过点的，Linux 直接返回 ETIMEDOUT，不会挂一次再醒。 */
+    if (absolute != 0u && cur->futex_deadline != 0u &&
+        cur->futex_deadline <= (uint64_t)g_watch_total) {
+        cur->futex_waiting = 0u;
+        cur->futex_addr = 0u;
+        cur->futex_deadline = 0u;
+        cur->futex_bits = 0u;
+        return -110;
+    }
     cur->state = TASK_FUTEX;
     r->rax = 0u;                       /* 被唤醒时看到 0 */
     schedule_away();                   /* 不返回 */
     return 0;                          /* 不可达 */
 }
 
-uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
+/* [N6] FUTEX_WAIT_BITSET / WAKE_BITSET 的掩码语义：只有当等待者的掩码与
+ * 唤醒者的掩码相交时才允许叫醒。以前一律唤醒，Chrome 的 ThreadPool
+ * JobTaskSource 会把这种"多余的醒"当成状态变化，走到它的 NOTREACHED 分支
+ * （崩在 0x2d48518 那个 int3 上）。 */
+static uint32_t futex_wake_mask(uint64_t uaddr, uint32_t count, uint32_t bits)
 {
     uint32_t i;
     uint32_t woken = 0u;
@@ -1364,8 +1413,13 @@ uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
             t->futex_waiting == 0u) {
             continue;
         }
+        if ((t->futex_bits & bits) == 0u) {
+            continue;
+        }
         t->futex_waiting = 0u;
         t->futex_addr = 0u;
+        t->futex_deadline = 0u;
+        t->futex_bits = 0u;
         t->state = TASK_READY;
         if (t->frame != 0u) {
             ((struct regs *)(uintptr_t)t->frame)->rax = 0u;
@@ -1378,11 +1432,64 @@ uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
     return woken;
 }
 
+uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
+{
+    return futex_wake_mask(uaddr, count, 0xFFFFFFFFu);
+}
+
+uint32_t task_futex_wake_bits(uint64_t uaddr, uint32_t count, uint32_t bits)
+{
+    return futex_wake_mask(uaddr, count, (bits == 0u) ? 0xFFFFFFFFu : bits);
+}
+
 /* [N6] 超时快照：中断上下文里打印会打断 IRQ0，先只存字段，等 task_run_all
  * 返回后在 shell 上下文里补打。 */
-static uint64_t g_dbg_snap[TASK_MAX][7];   /* pid,tgid,state,nr,futex,switches,user_rip */
+/* [N6] 每个线程最近 8 次 syscall 的（号, a, b）参数环：卡死时只看得到号
+ * 是没用的，要看它最后想打开哪个路径、futex 在哪个地址上、write 写哪个 fd。 */
+#define DBG_CALL_RING 8u
+static uint64_t g_call_ring[TASK_MAX][DBG_CALL_RING][3];
+static uint32_t g_call_pos[TASK_MAX];
+static uint64_t g_dbg_calls[TASK_MAX][DBG_CALL_RING][3];
+
+void task_dbg_set_call(uint64_t nr, uint64_t a, uint64_t b)
+{
+    uint32_t cur;
+    uint32_t pos;
+
+    if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX) {
+        return;
+    }
+    cur = (uint32_t)g_current;
+    pos = g_call_pos[cur] & (DBG_CALL_RING - 1u);
+    g_call_ring[cur][pos][0] = nr;
+    g_call_ring[cur][pos][1] = a;
+    g_call_ring[cur][pos][2] = b;
+    g_call_pos[cur] = (pos + 1u) & (DBG_CALL_RING - 1u);
+}
+
+static uint64_t g_dbg_snap[TASK_MAX][18];  /* pid,tgid,state,nr,futex,switches,user_rip,
+                                            * rsp_ret, rbp_ret, user_rsp, 然后 8 层 rbp 链 */
 static int g_dbg_snap_n;
 static int g_dbg_snap_ready;
+
+/* [N6] 在中断上下文（CR3 还是 chrome 的）里安全读一个用户态 8 字节：
+ * 先用 vmm_probe 确认页在，再解引用。拿来从 rsp/rbp 里捞返回地址。 */
+static uint64_t dbg_peek64(uint64_t va)
+{
+    vmm_space_t *sp;
+
+    if (va < 0x1000ull || va >= 0x800000000000ull) {
+        return 0u;
+    }
+    sp = vmm_current_space_ptr();
+    if (sp == (vmm_space_t *)0) {
+        return 0u;
+    }
+    if (vmm_probe(sp, va) == 0u || vmm_probe(sp, va + 7u) == 0u) {
+        return 0u;
+    }
+    return *(volatile uint64_t *)(uintptr_t)va;
+}
 
 void task_dbg_set_nr(uint64_t nr){
     if (g_active && g_current >= 0 && g_current < (int)TASK_MAX) {
@@ -1407,6 +1514,41 @@ void task_dbg_take_snapshot(void)
                                ? g_tasks[i].futex_addr : 0u;
         g_dbg_snap[n][5] = (uint64_t)g_tasks[i].switches;
         g_dbg_snap[n][6] = g_tasks[i].dbg_rip;
+        {
+            struct regs *fr = (struct regs *)(uintptr_t)g_tasks[i].frame;
+            if (fr != (struct regs *)0 && (fr->cs & 3u) == 3u) {
+                uint64_t bp = fr->rbp;
+                int k;
+                g_dbg_snap[n][7] = dbg_peek64(fr->rsp);      /* syscall 后的返回地址 */
+                g_dbg_snap[n][8] = dbg_peek64(fr->rbp + 8u);  /* 当前函数的调用者 */
+                g_dbg_snap[n][9] = fr->rsp;
+                /* rbp 链：往上 8 层，每层取 [rbp+8] 当返回地址。栈必须向高地址
+                 * 走，出现不回走/越界就停。chrome 的调用栈混着 libc，只有这几层
+                 * 才能看到 0x4xxxxxxx 段里的真正业务函数。 */
+                for (k = 0; k < 8; ++k) {
+                    uint64_t nbp;
+                    if (bp < 0x1000ull || bp >= 0x800000000000ull) {
+                        break;
+                    }
+                    g_dbg_snap[n][10 + k] = dbg_peek64(bp + 8u);
+                    nbp = dbg_peek64(bp);
+                    if (nbp <= bp || nbp >= 0x800000000000ull) {
+                        break;
+                    }
+                    bp = nbp;
+                }
+            }
+        }
+        {
+            uint32_t rp = g_call_pos[i] & (DBG_CALL_RING - 1u);
+            uint32_t k;
+            for (k = 0u; k < DBG_CALL_RING; ++k) {
+                uint32_t src_i = (rp + k) & (DBG_CALL_RING - 1u);
+                g_dbg_calls[n][k][0] = g_call_ring[i][src_i][0];
+                g_dbg_calls[n][k][1] = g_call_ring[i][src_i][1];
+                g_dbg_calls[n][k][2] = g_call_ring[i][src_i][2];
+            }
+        }
         ++n;
     }
     g_dbg_snap_n = n;
@@ -1438,6 +1580,44 @@ void task_dbg_dump(void)
         sh_print(SH_PLAIN, " urip=");
         show_hex64(g_dbg_snap[i][6]);
         sh_newline();
+        sh_print(SH_PLAIN, "          ret=");
+        show_hex64(g_dbg_snap[i][7]);
+        sh_print(SH_PLAIN, " call=");
+        show_hex64(g_dbg_snap[i][8]);
+        sh_print(SH_PLAIN, " rsp=");
+        show_hex64(g_dbg_snap[i][9]);
+        sh_newline();
+        {
+            int k;
+            sh_print(SH_PLAIN, "          chain=");
+            for (k = 0; k < 8; ++k) {
+                uint64_t v = g_dbg_snap[i][10 + k];
+                if (v == 0u) {
+                    break;
+                }
+                show_hex64(v);
+                sh_print(SH_PLAIN, " ");
+            }
+            sh_newline();
+        }
+        /* [N6] 最近 8 次 syscall 的参数，老的在前。 */
+        {
+            int k;
+            for (k = 0; k < (int)DBG_CALL_RING; ++k) {
+                if (g_dbg_calls[i][k][0] == 0u) {
+                    continue;
+                }
+                sh_print(SH_PLAIN, "          call");
+                sh_print_u32(SH_PLAIN, (uint32_t)k);
+                sh_print(SH_PLAIN, " nr=");
+                sh_print_u32(SH_PLAIN, (uint32_t)g_dbg_calls[i][k][0]);
+                sh_print(SH_PLAIN, " a=");
+                show_hex64(g_dbg_calls[i][k][1]);
+                sh_print(SH_PLAIN, " b=");
+                show_hex64(g_dbg_calls[i][k][2]);
+                sh_newline();
+            }
+        }
         sh_print(SH_PLAIN, "          ring=");
         {
             uint32_t j;
@@ -2196,6 +2376,31 @@ void sched_tick(struct regs *r)
     cur = &g_tasks[g_current];
     ++cur->ticks;
     ++g_watch_total;
+
+    /* [N6] futex 超时扫描（100Hz，每 tick 扫一遍，TASK_MAX 量级可忽略）：
+     * 到点的 FUTEX_WAIT 线程以 ETIMEDOUT(-110) 唤醒，让 Chrome 的 TimedWait
+     * 能走完它的超时分支，而不是永远挂在 futex 上。 */
+    {
+        uint32_t i;
+        for (i = 0u; i < (uint32_t)TASK_MAX; ++i) {
+            task_t *t = &g_tasks[i];
+            if (t->state != TASK_FUTEX || t->futex_deadline == 0u) {
+                continue;
+            }
+            if (t->futex_deadline > (uint64_t)g_watch_total) {
+                continue;
+            }
+            t->futex_deadline = 0u;
+            t->futex_waiting = 0u;
+            t->futex_addr = 0u;
+            t->futex_bits = 0u;
+            t->state = TASK_READY;
+            if (t->frame != 0u) {
+                ((struct regs *)(uintptr_t)t->frame)->rax =
+                    (uint64_t)(int64_t)-110;
+            }
+        }
+    }
     if ((r->cs & 3u) == 3u) {
         cur->dbg_rip = r->rip;        /* 用户态被时钟打断的位置：卡死时唯一线索 */
         {

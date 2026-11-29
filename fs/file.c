@@ -321,6 +321,26 @@ int file_create_anon(zfile_t *tab, int n)
     return fd;
 }
 
+/* [N6] 把已有的 ramfs 节点绑到一个新 fd 上。给 /dev/shm 用：同一个名字
+ * 重复 open 必须拿到同一个节点，否则 fstat 出来的 st_ino 不一样，Chromium
+ * 的 PlatformSharedMemoryRegion 会判定"读写两端 inode 不一致"直接放弃。 */
+int file_bind_node(zfile_t *tab, int n, void *node)
+{
+    int fd;
+
+    if (tab == (zfile_t *)0 || node == (void *)0) {
+        return -1;
+    }
+    fd = fd_alloc(tab, n);
+    if (fd < 0) {
+        return -1;
+    }
+    tab[fd].kind = ZH_FD_FILE;
+    tab[fd].node = node;
+    tab[fd].off = 0u;
+    return fd;
+}
+
 uint32_t file_creat_count(void)
 {
     return g_creat;

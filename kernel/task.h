@@ -101,6 +101,11 @@ typedef struct {
     uint64_t clear_child_tid;   /* [N2.2] CLONE_CHILD_CLEARTID 的用户地址 */
     uint64_t futex_addr;        /* [N2.2] 正在等哪个用户地址 */
     uint32_t futex_waiting;     /* [N2.2] 1 = 阻塞在 futex */
+    uint64_t futex_deadline;    /* [N6] FUTEX_WAIT 带超时时，到点的全局 tick；0 = 无限等 */
+    uint32_t futex_bits;        /* [N6] FUTEX_WAIT_BITSET 的掩码：只有 WAKE_BITSET 掩码
+                                 * 与它相交才允许叫醒（Chrome 的 JobTaskSource 靠这个
+                                 * 区分“有活干”和“要退出”，一律唤醒会让它的状态机
+                                 * 跳到不该去的分支） */
     uint64_t dbg_nr;            /* [N6] 最后进入的 Linux syscall 号（超时快照用） */
     uint64_t dbg_rip;           /* [N6] 最近一次被时钟打断时的用户态 RIP */
 
@@ -200,11 +205,14 @@ int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
 uint32_t task_thread_count(void);
 
 /* [N2.2] futex(FUTEX_WAIT/WAKE)：等/唤醒同一个用户地址上的线程。 */
-int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val);
+int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val,
+                            uint64_t timeout, uint32_t absolute, uint32_t bits);
 uint32_t task_futex_wake(uint64_t uaddr, uint32_t count);
+uint32_t task_futex_wake_bits(uint64_t uaddr, uint32_t count, uint32_t bits);
 
 /* [N6] chrome 卡死取证：记最后 syscall 号，超时时拍快照，事后打印。 */
 void task_dbg_set_nr(uint64_t nr);
+void task_dbg_set_call(uint64_t nr, uint64_t a, uint64_t b);
 void task_dbg_take_snapshot(void);
 void task_dbg_dump(void);
 

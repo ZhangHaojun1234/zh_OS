@@ -64,6 +64,12 @@ void idt_init(void)
         idt_set_gate((uint8_t)v, isr_stub_table[v], 0, IDT_GATE_INTERRUPT);
     }
 
+    /* [N6] #BP(3) / #OF(4) 必须允许 ring3 用 int3 / into 触发：门描述符 DPL 位
+     * 要设成 3（0x8E | 0x60 = 0xEE）。不然用户态 int3 会被 CPU 升级成 #GP(13)，
+     * 崩溃日志里永远看到 vector=13，把"chrome 自己的 CHECK"误读成段错误。 */
+    idt_set_gate(3u, isr_stub_table[3], 0, (uint8_t)(IDT_GATE_INTERRUPT | 0x60u));
+    idt_set_gate(4u, isr_stub_table[4], 0, (uint8_t)(IDT_GATE_INTERRUPT | 0x60u));
+
     idt_ptr.limit = (uint16_t)(sizeof(idt) - 1);
     idt_ptr.base = (uint64_t)&idt[0];
 

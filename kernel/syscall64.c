@@ -960,6 +960,81 @@ static int lx_has_prefix(const char *s, const char *p)
     return 1;
 }
 
+/* [N6] /dev/shm 的按名字缓存：同一个 "/dev/shm/xxx" 反复 open 必须落在同一个
+ * ramfs 节点上。Chromium 建共享内存的流程是“O_CREAT|O_RDWR 建一个文件，再用
+ * O_RDONLY 打开同一个路径，比较两个 fd 的 st_ino”。我们以前每次 open 都新建
+ * 匿名节点，inode 自然对不上，Chrome 直接报
+ * "Writable and read-only inodes don't match; bailing" 然后 CHECK 崩溃。 */
+#define LX_MAX_SHM 48
+typedef struct {
+    int used;
+    char name[80];
+    ramfs_node_t *node;
+} lx_shm_t;
+
+static lx_shm_t g_shms[LX_MAX_SHM];
+
+static int lx_str_eq(const char *a, const char *b);
+
+static ramfs_node_t *lx_shm_node(const char *path)
+{
+    int i;
+    int free_i = -1;
+    ramfs_node_t *node;
+
+    for (i = 0; i < LX_MAX_SHM; ++i) {
+        if (g_shms[i].used != 0) {
+            if (lx_str_eq(g_shms[i].name, path)) {
+                return g_shms[i].node;
+            }
+        } else if (free_i < 0) {
+            free_i = i;
+        }
+    }
+    if (free_i < 0) {
+        return (ramfs_node_t *)0;
+    }
+    node = ramfs_create_anon_file();
+    if (node == (ramfs_node_t *)0) {
+        return (ramfs_node_t *)0;
+    }
+    g_shms[free_i].used = 1;
+    g_shms[free_i].node = node;
+    {
+        uint32_t k = 0u;
+        while (path[k] != '\0' && k + 1u < sizeof(g_shms[free_i].name)) {
+            g_shms[free_i].name[k] = path[k];
+            ++k;
+        }
+        g_shms[free_i].name[k] = '\0';
+    }
+    return node;
+}
+
+/* unlink("/dev/shm/xxx")：只把名字从表里摘掉，节点本体跟着还开着的 fd 活
+ * （Linux 上 shm_unlink 就是这个语义）。其它路径一律返回 -1。 */
+static uint64_t linux_unlink_path(uint64_t path_ptr)
+{
+    char path[128];
+    int i;
+
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return (uint64_t)-1;
+    }
+    if (lx_has_prefix(path, "/dev/shm/")) {
+        for (i = 0; i < LX_MAX_SHM; ++i) {
+            if (g_shms[i].used != 0 && lx_str_eq(g_shms[i].name, path)) {
+                g_shms[i].used = 0;
+                g_shms[i].node = (ramfs_node_t *)0;
+                g_shms[i].name[0] = '\0';
+                return 0u;
+            }
+        }
+        return 0u;                 /* 本来就不存在：unlink 语义上也算成功 */
+    }
+    return (uint64_t)-1;
+}
+
 static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
                              uint64_t mode)
 {
@@ -1019,8 +1094,11 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
         return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
     }
     if (lx_has_prefix(path, "/dev/shm/")) {
-        /* 每个名字一个匿名文件节点，内容在 ramfs 里，生命周期跟 fd 走 */
-        return (uint64_t)(int64_t)file_create_anon(tab, ZH_MAX_FDS);
+        ramfs_node_t *shm = lx_shm_node(path);
+        if (shm == (ramfs_node_t *)0) {
+            return (uint64_t)-24;
+        }
+        return (uint64_t)(int64_t)file_bind_node(tab, ZH_MAX_FDS, (void *)shm);
     }
     if ((flags & LX_O_DIRECTORY) != 0u) {
         return (uint64_t)file_open_dir(tab, ZH_MAX_FDS, path);
@@ -4554,6 +4632,7 @@ static void syscall64_linux_dispatch(struct regs *r)
         if (cur < (uint32_t)TASK_MAX) {
             g_task_last_nr[cur] = (uint32_t)r->rax;   /* [N6] 看门狗用：每个线程停在哪个号上 */
             task_dbg_set_nr((uint64_t)(uint32_t)r->rax);
+            task_dbg_set_call((uint64_t)(uint32_t)r->rax, r->rdi, r->rsi);
             g_task_nr_ring[cur][g_task_nr_pos[cur] & 7u] = (uint32_t)r->rax;
             g_task_nr_pos[cur] = (g_task_nr_pos[cur] + 1u) & 7u;
         }
@@ -5054,15 +5133,25 @@ static void syscall64_linux_dispatch(struct regs *r)
     case LX_SYS_EXECVE:
         r->rax = linux_execve(r, r->rdi, r->rsi, r->rdx);
         return;
+    case 87u:                       /* unlink */
+        r->rax = linux_unlink_path(r->rdi);
+        return;
+    case 263u:                      /* unlinkat(dirfd, path, flags) */
+        r->rax = linux_unlink_path(r->rsi);
+        return;
     case LX_SYS_FUTEX: {
         /* futex(uaddr, op, val, timeout, uaddr2, val3) */
         const uint64_t op = r->rsi & 0x7Fu;
         if (op == 0u || op == 9u) {      /* FUTEX_WAIT / FUTEX_WAIT_BITSET */
             ++g_futex_waits;
-            r->rax = (uint64_t)(int64_t)task_futex_wait_current(r, r->rdi, r->rdx);
+            /* WAIT 的 timeout 是相对；WAIT_BITSET 的相对/绝对由 CLOCK_REALTIME
+             * 标志位决定，这里按 Linux 默认（CLOCK_MONOTONIC 绝对）处理。 */
+            r->rax = (uint64_t)(int64_t)task_futex_wait_current(
+                r, r->rdi, r->rdx, r->r10, (uint32_t)(op == 9u), (uint32_t)r->r9);
         } else if (op == 1u || op == 10u) { /* FUTEX_WAKE / FUTEX_WAKE_BITSET */
             ++g_futex_wakes;
-            r->rax = (uint64_t)task_futex_wake(r->rdi, (uint32_t)r->rdx);
+            r->rax = (uint64_t)task_futex_wake_bits(r->rdi, (uint32_t)r->rdx,
+                                                    (uint32_t)r->r9);
         } else {
             /* [N6] 未知的 futex 操作（PI/REQUEUE 等）一律当成功：
              * 返回 -1 会被 glibc 当成 EPERM，紧接着

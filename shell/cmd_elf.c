@@ -1491,6 +1491,23 @@ static int run_dy2(void)
  * 它会直接进交互模式从 stdin 读 CDP 命令（表现为内核停在 lx_idle_tick 的 hlt），
  * 所以这里直接给 --dump-dom + 一个 data: URL：不需要网卡，能让它把 DOM 打到
  * stdout 然后自己退出，正好是 N6 验收要看的那条路径。 */
+/* [N6] 多进程对照：去掉 --single-process / --no-zygote，让 content 自己起
+ * renderer 子进程。子进程拿 socketpair 的 fd 靠 fork 继承 + dup2，能验证
+ * 我们的 fork/fd 传递这条路到底通不通。 */
+static const char *const g_chrome_argv_mp[] = {
+    "--no-sandbox",
+    "--disable-gpu",
+    "--disable-gpu-compositing",
+    "--disable-software-rasterizer",
+    "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE",
+    "--enable-logging=stderr",
+    "--log-level=0",
+    "--timeout=8000",
+    "--virtual-time-budget=5000",
+    "--dump-dom",
+    "data:text/html,<h1>zh_OS</h1>",
+};
+
 static const char *const g_chrome_argv[] = {
     "--no-sandbox",
     "--single-process",
@@ -1507,7 +1524,29 @@ static const char *const g_chrome_argv[] = {
     "data:text/html,<h1>zh_OS</h1>",
 };
 
-static int run_chrome(int do_run){
+/* [N6] 对照组：URL 换成 about:blank。如果连 about:blank 都卡死，说明瓶颈在
+ * 浏览器启动/事件循环，不在 data: URL 的解析或页面加载。 */
+static const char *const g_chrome_argv_blank[] = {
+    "--no-sandbox",
+    "--single-process",
+    "--no-zygote",
+    "--disable-gpu",
+    "--disable-gpu-compositing",
+    "--disable-software-rasterizer",
+    "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE",
+    "--enable-logging=stderr",
+    "--log-level=0",
+    "--timeout=8000",
+    "--dump-dom",
+    "about:blank",
+};
+
+static int run_chrome(int do_run, int blank){
+    const char *const *argv_sel = (blank == 2) ? g_chrome_argv_mp
+                                 : (blank ? g_chrome_argv_blank : g_chrome_argv);
+    int argc_sel = (blank == 2) ? (int)(sizeof(g_chrome_argv_mp) / sizeof(g_chrome_argv_mp[0]))
+                  : (blank ? (int)(sizeof(g_chrome_argv_blank) / sizeof(g_chrome_argv_blank[0]))
+                           : (int)(sizeof(g_chrome_argv) / sizeof(g_chrome_argv[0])));
     int n;
     ramfs_node_t *mainn;
     ramfs_node_t *interp;
@@ -1614,9 +1653,7 @@ static int run_chrome(int do_run){
     sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
     sh_newline();
     pid = task_create_elf_node("/chrome/chrome-headless-shell", mainn, interp,
-                               g_chrome_argv,
-                               (int)(sizeof(g_chrome_argv) / sizeof(g_chrome_argv[0])),
-                               &img);
+                               argv_sel, argc_sel, &img);
     if (pid < 0) {
         err("elf ch: could not create the chrome process");
         plain(elf_last_error());
@@ -1902,10 +1939,16 @@ int cmd_elf(int argc, char **argv)
     /* `elf parse`：只解析不装载。目的很实际 ， VGA 文本只有 25 行，
      * 完整流程的输出会把"解析"那一段滚出屏幕，单独跑一次才看得见。 */
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'c' && argv[1][1] == 'h') {
-        return run_chrome(0);       /* [ADD] N6：elf ch 只装载 chrome-headless-shell */
+        return run_chrome(0, 0);       /* [ADD] N6：elf ch 只装载 chrome-headless-shell */
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'c' && argv[1][1] == 'r') {
-        return run_chrome(1);       /* [ADD] N6：elf cr 真跑（30s 后自动收回） */
+        return run_chrome(1, 0);       /* [ADD] N6：elf cr 真跑（30s 后自动收回） */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'c' && argv[1][1] == 'b') {
+        return run_chrome(1, 1);       /* [ADD] N6：elf cb 用 about:blank 做对照 */
+    }
+    if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'c' && argv[1][1] == 'm') {
+        return run_chrome(1, 2);       /* [ADD] N6：elf cm 多进程（不传 --single-process） */
     }
     if (argc >= 2 && argv[1] != 0 && argv[1][0] == 'd' && argv[1][1] == '2') {
         return run_dy2();           /* [ADD] N6：elf d2 隔离实验（同通路的小程序） */

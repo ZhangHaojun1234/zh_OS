@@ -64,6 +64,7 @@ int file_open_dir(zfile_t *tab, int n, const char *path);
 
 /* [N3] memfd_create：分配一个匿名文件节点并占一个 fd。 */
 int file_create_anon(zfile_t *tab, int n);
+int file_bind_node(zfile_t *tab, int n, void *node);
 
 /* [M10] 向 fd 追加写：成功返回写入的字节数，失败 -1（fd 非法 / 只读 / 无权限）。 */
 int64_t file_append(zfile_t *tab, int n, int fd, const uint8_t *buf, uint64_t len);
