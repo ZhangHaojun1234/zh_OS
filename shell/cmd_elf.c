@@ -1494,6 +1494,11 @@ static int run_dy2(void)
 static const char *const g_chrome_argv[] = {
     "--no-sandbox",
     "--single-process",
+    "--no-zygote",
+    "--disable-gpu",
+    "--disable-gpu-compositing",
+    "--disable-software-rasterizer",
+    "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE",
     "--dump-dom",
     "data:text/html,<h1>zh_OS</h1>",
 };

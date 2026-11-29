@@ -8,9 +8,9 @@
 
 #include <stdint.h>
 
-#define ZH_MAX_FDS 128  /* [N6] 每进程最多同时打开 128 个。Chromium 启动就要 100+：
+#define ZH_MAX_FDS 256  /* [N6] 每进程最多同时打开 256 个。Chromium 启动就要 100+：
                          * 每个 socket、管道、eventfd、timerfd、memfd 都占一个。
-                         * 表项 16 字节，64 个任务一共多 96KB BSS，可以接受。 */
+                         * 表项 24 字节，64 个任务一共不到 400KB BSS，可以接受。 */
 
 /* fd 表项类型：Linux 里 fd 可以指普通文件、目录、socket、epoll 等，
  * 这里用 kind 区分，node 的含意随 kind 变。 */

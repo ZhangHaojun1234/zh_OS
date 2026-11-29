@@ -186,6 +186,7 @@ static int g_lx_trace_on;
  * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
 static int g_lx_verbose;
 static uint32_t g_fm_lines;   /* [N6] [fm] 只打前 40 条，防止刷屏 */
+static uint32_t g_lx_fail_lines;  /* [N6] 失败 syscall 只打前 40 条 */
 static uint32_t g_open_fail_lines;  /* [N6] /chrome/ 打开失败，只打前 24 条 */
 static int g_fstat_lines;      /* [N6] fstat 取证行的上限计数器 */
 /* [N6] mmap 预拷贝的 64KB 中转缓冲（16 页一批，一次 ATA 读填满） */
@@ -757,6 +758,13 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
             sh_newline();
         }
         if (va == 0u) {
+            sh_print(SH_PLAIN, "  [mmap fail] va0 name=");
+            sh_print(SH_PLAIN, node->name);
+            sh_print(SH_PLAIN, " len=");
+            sh_print_u32(SH_PLAIN, (uint32_t)len);
+            sh_print(SH_PLAIN, " heap_top=");
+            sh_print_u32(SH_PLAIN, (uint32_t)sp->heap_top);
+            sh_newline();
             return (uint64_t)-1;
         }
         /* [N6] 每个文件映射打一行（chrome 只加载几十个 .so，日志可接受）。
@@ -843,6 +851,11 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                     uint64_t z2;
                     pa2 = (uint64_t)(uintptr_t)phys_alloc_frame();
                     if (pa2 == 0u) {
+                        sh_print(SH_PLAIN, "  [mmap fail] noframe name=");
+                        sh_print(SH_PLAIN, node->name);
+                        sh_print(SH_PLAIN, " len=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)len);
+                        sh_newline();
                         return (uint64_t)-1;
                     }
                     for (z2 = 0u; z2 < VMM_PAGE_SIZE; ++z2) {
@@ -851,6 +864,13 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                     }
                     if (vmm_map_4k(sp, va + (k2 + j2) * VMM_PAGE_SIZE, pa2,
                                    writable) != 0) {
+                        sh_print(SH_PLAIN, "  [mmap fail] pte name=");
+                        sh_print(SH_PLAIN, node->name);
+                        sh_print(SH_PLAIN, " va=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)(va + (k2 + j2) * VMM_PAGE_SIZE));
+                        sh_print(SH_PLAIN, " pf=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)phys_free_frame_count());
+                        sh_newline();
                         return (uint64_t)-1;
                     }
                 }
@@ -1077,9 +1097,12 @@ static uint64_t linux_clock_gettime(uint64_t clock_id, uint64_t tp_ptr)
     int64_t ts[2];
     uint64_t ticks = pit_get_ticks();
 
-    /* CLOCK_REALTIME=0, MONOTONIC=1, MONOTONIC_RAW=4；本版没有 RTC 校准，
-     * 统一用 PIT 100Hz 的 uptime，先让 glibc 的时钟调用返回成功。 */
-    if (clock_id > 4u || tp_ptr == 0u) {
+    /* CLOCK_REALTIME=0, MONOTONIC=1, PROCESS_CPUTIME=2, THREAD_CPUTIME=3,
+     * MONOTONIC_RAW=4, REALTIME_COARSE=5, MONOTONIC_COARSE=6, BOOTTIME=7,
+     * REALTIME_ALARM=8, BOOTTIME_ALARM=9。Chromium 会取 BOOTTIME(7)，
+     * 之前只放到 4，返回 -1 会被上层当成"时钟坏了"。统一用 PIT 100Hz 的
+     * uptime 代替，宁可精度差也不能失败。 */
+    if (clock_id > 9u || tp_ptr == 0u) {
         return (uint64_t)-1;
     }
     ts[0] = (int64_t)(ticks / 100u);
@@ -2574,7 +2597,7 @@ static int g_idle_dumps;
 static int g_idle_wd_on;
 
 #define LX_TSC_4S   12000000000ull     /* 按 ~3GHz 估，只做量级约束 */
-#define LX_TSC_30S  90000000000ull
+#define LX_TSC_30S  270000000000ull   /* 90s：chrome 初始化里有些等待本身就有 60s 级超时 */
 
 static uint64_t lx_tsc_now(void)
 {
@@ -2666,7 +2689,7 @@ static void lx_idle_tick(void)
                     sh_newline();
                 }
             }
-            err("idle watchdog: 30s stuck, killing all tasks");
+            err("idle watchdog: 90s stuck, killing all tasks");
             task_kill_all();
         }
     }
@@ -3132,8 +3155,13 @@ static uint64_t linux_rt_sigaction(uint64_t sig, uint64_t act, uint64_t oldact,
     if (cur == (task_t *)0) {
         return (uint64_t)-1;
     }
-    if (s == 0u || s >= ZH_SIG_MAX || setsize != 8u) {
+    if (s == 0u || setsize != 8u) {
         return (uint64_t)-22;          /* EINVAL */
+    }
+    /* [N6] 33..64 是实时信号（SIGRTMIN+）。本版没有 RT 队列，但 Chrome 会
+     * 给 33/34 装空处理器，回 EINVAL 会让它认为"信号不可用"，所以直接收下。 */
+    if (s >= ZH_SIG_MAX) {
+        return 0u;
     }
     if (oldact != 0u) {
         uint64_t *o;
@@ -4990,6 +5018,9 @@ static void syscall64_linux_dispatch(struct regs *r)
         r->rax = linux_clock_nanosleep(r->rdi, r->rsi, r->rdx, r->r10);
         lx_irq_disable();
         return;
+    case 21u:                    /* access(path, mode)：glibc 的 __access 走这条 */
+        r->rax = linux_faccessat((uint64_t)LX_AT_FDCWD, r->rdi, r->rsi, 0u);
+        return;
     case LX_SYS_FACCESSAT:
     case LX_SYS_FACCESSAT2:
         /* glibc 2.35 先试 faccessat2(439)，没实现才回退 faccessat(269)。直接两条都接。 */
@@ -5104,6 +5135,13 @@ static void syscall64_linux_dispatch(struct regs *r)
         syscall_dispatch(r);
         return;
     default:
+        /* [N6] 编号 >= 64 的一律是 Linux 侧还没实现的调用（landlock 444、
+         * io_uring 425 之类都是探针），必须回 -ENOSYS：回 -1 会被当成 EPERM，
+         * 上层会以为"这个功能存在但被拒绝"，行为比"没实现"糟得多。 */
+        if (r->rax >= 64u) {
+            r->rax = (uint64_t)-38;
+            return;
+        }
         /* 还没建 Linux 号表，未覆盖的号按 zh_OS 私有号处理 */
         syscall_dispatch(r);
         return;
@@ -5120,6 +5158,42 @@ void syscall64_dispatch(struct regs *r)
     if (g_linux_abi != 0) {
         uint32_t slot = g_lx_trace_pos;
         syscall64_linux_dispatch(r);
+        if ((int64_t)r->rax < 0 && (int64_t)r->rax >= -4095 &&
+            g_lx_fail_lines < 40u) {
+            ++g_lx_fail_lines;
+            sh_print(SH_PLAIN, "  [lx fail] pid=");
+            sh_print_u32(SH_PLAIN, task_current_pid());
+            sh_print(SH_PLAIN, " nr=");
+            sh_print_u32(SH_PLAIN, (uint32_t)g_cur_sys_nr);
+            sh_print(SH_PLAIN, " ret=");
+            sh_print_u32(SH_PLAIN, (uint32_t)r->rax);
+            sh_print(SH_PLAIN, " a=");
+            sh_print_u32(SH_PLAIN, (uint32_t)g_cur_sys_a);
+            if (g_cur_sys_nr == 2u || g_cur_sys_nr == 4u ||
+                g_cur_sys_nr == 257u || g_cur_sys_nr == 262u) {
+                uint64_t pp = (g_cur_sys_nr == 2u || g_cur_sys_nr == 4u)
+                                  ? g_cur_sys_a
+                                  : g_cur_sys_b;
+                char pb[80];
+                uint64_t k2;
+                pb[0] = '\0';
+                if (pp != 0u &&
+                    syscall_copy_from_user(pp, (uint8_t *)pb, 79u) == 0) {
+                    pb[79] = '\0';
+                    for (k2 = 0u; k2 < 79u; ++k2) {
+                        if (pb[k2] == '\0') {
+                            break;
+                        }
+                    }
+                    pb[k2] = '\0';
+                    if (pb[0] != '\0') {
+                        sh_print(SH_PLAIN, " path=");
+                        sh_print(SH_PLAIN, pb);
+                    }
+                }
+            }
+            sh_newline();
+        }
     if (g_lx_trace_on != 0) {
         g_lx_trace[slot].ret = r->rax;
     }
