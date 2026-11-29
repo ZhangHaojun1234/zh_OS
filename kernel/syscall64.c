@@ -2113,6 +2113,8 @@ static lx_pipe_t g_pipes[LX_MAX_PIPE];
 
 /* [N6] IPC 取证：pipe / socketpair 谁在写、谁在读、多少字节（声明要放在使用者前面）。 */
 static uint32_t g_pipe_w, g_pipe_r, g_pipe_wb, g_pipe_rb;
+/* [N6] 最近一次 pipe 写用的 fd（配合 [pipe wr] 打出来，判断"写进哪个槽、谁在读"）。 */
+static uint32_t g_pipe_wr_fd;
 
 static int lx_pipe_idx(zfile_t *tab, int fd, int *end)
 {
@@ -2184,6 +2186,8 @@ static int lx_pipe_write(int slot, const uint8_t *buf, uint32_t len)
                 /* [N6] 只写 1 次的 pipe 是谁写的：pid + 首字节。 */
                 sh_print(SH_PLAIN, "  [pipe wr] pid=");
                 sh_print_u32(SH_PLAIN, task_current_pid());
+                sh_print(SH_PLAIN, " fd=");
+                sh_print_u32(SH_PLAIN, g_pipe_wr_fd);
                 sh_print(SH_PLAIN, " slot=");
                 sh_print_u32(SH_PLAIN, (uint32_t)slot);
                 sh_print(SH_PLAIN, " n=");
@@ -3044,7 +3048,9 @@ static void lx_dbg_fd_dump(int fd)
     }
     slot = lx_pipe_idx(tab, fd, &end);
     if (slot >= 0) {
-        sh_print(SH_PLAIN, (end == 0) ? " pipeR n=" : " pipeW n=");
+        sh_print(SH_PLAIN, (end == 0) ? " pipeR slot=" : " pipeW slot=");
+        sh_print_u32(SH_PLAIN, (uint32_t)slot);
+        sh_print(SH_PLAIN, " n=");
         sh_print_u32(SH_PLAIN, g_pipes[slot].count);
         sh_print(SH_PLAIN, " rd=");
         sh_print_u32(SH_PLAIN, (uint32_t)g_pipes[slot].readers);
@@ -4952,8 +4958,10 @@ static void syscall64_linux_dispatch(struct regs *r)
                 }
                 lx_irq_enable();
                 {
-                    int n = lx_pipe_write(slot, (const uint8_t *)(uintptr_t)r->rsi,
-                                          (uint32_t)r->rdx);
+                    int n;
+                    g_pipe_wr_fd = (uint32_t)r->rdi;
+                    n = lx_pipe_write(slot, (const uint8_t *)(uintptr_t)r->rsi,
+                                      (uint32_t)r->rdx);
                     r->rax = (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
                 }
                 lx_irq_disable();
