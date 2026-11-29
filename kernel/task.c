@@ -45,6 +45,11 @@
 typedef char task_frame_size_check[(sizeof(struct regs) == 22u * 8u) ? 1 : -1];
 
 static task_t g_tasks[TASK_MAX];
+
+/* [N7] 前向声明：内核栈封底在任务创建路径（文件前半段）就要用，
+ * 实现放在 sched_tick 附近，所以这里先声明。 */
+static void kstack_seal(task_t *t);
+static void kstack_check(void);
 static uint8_t *g_user_windows[TASK_MAX];   /* N1.2：按需分配的 2MB 用户窗口 */
 static int g_current = -1;        /* 正在跑的任务下标；-1 = 内核（Shell）在跑 */
 
@@ -341,6 +346,7 @@ int task_create(const char *name, uint64_t entry, uint64_t user_sp)
         }
         t->kstack_base = (uint64_t)(uintptr_t)ks;
         t->kstack_top = t->kstack_base + TASK_KSTACK_BYTES;
+        kstack_seal(t);
     }
 
     t->pid = i;
@@ -407,6 +413,7 @@ int task_create_va(const char *name)
         }
         t->kstack_base = (uint64_t)(uintptr_t)ks;
         t->kstack_top = t->kstack_base + TASK_KSTACK_BYTES;
+        kstack_seal(t);
     }
 
     /* 地址空间：PML4 + PDPT + PD + PT 各一帧，再加代码页、栈页 = 6 帧 */
@@ -654,6 +661,7 @@ static int task_create_elf_common(const char *name, const uint8_t *blob, uint64_
         }
         t->kstack_base = (uint64_t)(uintptr_t)ks;
         t->kstack_top = t->kstack_base + TASK_KSTACK_BYTES;
+        kstack_seal(t);
     }
 
     if (!t->space_ready) {
@@ -850,6 +858,7 @@ int task_create_elf_node(const char *name, ramfs_node_t *main_node,
         }
         t->kstack_base = (uint64_t)(uintptr_t)ks;
         t->kstack_top = t->kstack_base + TASK_KSTACK_BYTES;
+        kstack_seal(t);
     }
 
     if (!t->space_ready) {
@@ -1063,6 +1072,7 @@ int task_fork_current(struct regs *r)
         }
         child->kstack_base = (uint64_t)(uintptr_t)ks;
         child->kstack_top = child->kstack_base + TASK_KSTACK_BYTES;
+        kstack_seal(child);
     }
 
     /* 1) 复制地址空间（整页拷贝，不用 COW） */
@@ -1212,6 +1222,7 @@ int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
         }
         child->kstack_base = (uint64_t)(uintptr_t)ks;
         child->kstack_top = child->kstack_base + TASK_KSTACK_BYTES;
+        kstack_seal(child);
     }
 
     /* 共享地址空间：不复制 space，只借用父线程的 CR3。space_ready=0 表示
@@ -2493,6 +2504,13 @@ void sched_tick(struct regs *r)
     ++cur->ticks;
     ++g_watch_total;
 
+    /* [N7] 每 64 tick 扫一遍所有内核栈的封底魔数。放在 sched_tick 里而不是
+     * 每次系统调用返回时，是因为这里天然每 10ms 一定跑到，代价只有 64 次
+     * 读一个 cache line —— 而"栈被吃穿"这类事故越早发现越值钱。 */
+    if ((g_watch_total & 63ull) == 0ull) {
+        kstack_check();
+    }
+
     /* [N6] futex 超时扫描（100Hz，每 tick 扫一遍，TASK_MAX 量级可忽略）：
      * 到点的 FUTEX_WAIT 线程以 ETIMEDOUT(-110) 唤醒，让 Chrome 的 TimedWait
      * 能走完它的超时分支，而不是永远挂在 futex 上。 */
@@ -2821,6 +2839,48 @@ int task_stack_grow(uint64_t cr2, uint64_t err)
         g_stack_low_va = va;
     }
     return (cr2 >= g_stack_low_va) ? 1 : 0;
+}
+
+/* [N7] 内核栈底魔数。栈从 kstack_top 向下长，真踩到栈底就说明整块都用完了，
+ * 也就是说溢出已经发生（会盖住相邻分配的下一块内核栈）。每 64 tick 扫一遍，
+ * 一旦发现魔数被改，就把"哪条线程把栈吃穿了"直接打出来，而不是等它变成
+ * 一条毫不相干的野指针崩溃。 */
+#define KSTACK_MAGIC 0x4B535441434B4D47ull
+
+static void kstack_seal(task_t *t)
+{
+    if (t->kstack_base == 0u) {
+        return;
+    }
+    *(uint64_t *)(uintptr_t)t->kstack_base = KSTACK_MAGIC;
+    *(uint64_t *)(uintptr_t)(t->kstack_base + 8u) = KSTACK_MAGIC;
+}
+
+static int g_kstk_reports;
+
+static void kstack_check(void)
+{
+    uint32_t i;
+    for (i = 0u; i < (uint32_t)TASK_MAX; ++i) {
+        task_t *t = &g_tasks[i];
+        if (t->state == TASK_FREE || t->kstack_base == 0u) {
+            continue;
+        }
+        if (*(uint64_t *)(uintptr_t)t->kstack_base == KSTACK_MAGIC) {
+            continue;
+        }
+        if (g_kstk_reports < 8) {
+            ++g_kstk_reports;
+            sh_print(SH_PLAIN, "  [kstk over] pid=");
+            sh_print_u32(SH_PLAIN, t->pid);
+            sh_print(SH_PLAIN, " st=");
+            sh_print_u32(SH_PLAIN, (uint32_t)t->state);
+            sh_print(SH_PLAIN, " nr=");
+            sh_print_u32(SH_PLAIN, (uint32_t)t->dbg_nr);
+            sh_newline();
+        }
+        kstack_seal(t);        /* 重新封上，避免同一条线程连锁报警 */
+    }
 }
 
 void task_fault(struct regs *r)

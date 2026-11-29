@@ -31,7 +31,13 @@ struct regs;   /* 中断帧，定义在 kernel/isr.h */
  */
 
 #define TASK_MAX            64
-#define TASK_KSTACK_BYTES   8192ull      /* 每任务内核栈：8192 字节，16 字节对齐 */
+#define TASK_KSTACK_BYTES   32768ull     /* 每任务内核栈：32768 字节，16 字节对齐
+                                          * [N7] 原来是 8KB。linux_write() 一个函数
+                                          * 就在栈上开 4KB 缓冲，加上中断帧、struct
+                                          * regs、以及中断里还会调 sched_tick ——
+                                          * 8KB 余量太小，溢出会踩到相邻的下一块内核栈，
+                                          * 表现就是"随机线程随机时刻寄存器变野指针"。
+                                          * 32KB 对 chrome 这种深调用链是安全的余量。 */
 #define TASK_QUANTUM_TICKS  2ull         /* 时间片：100Hz 下 2 tick = 20ms */
 #define TASK_USER_WINDOW    0x200000ull  /* 每任务 2MB 用户窗口（= 一个 2MB 大页） */
 
