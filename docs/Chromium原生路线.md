@@ -1322,3 +1322,67 @@ ERROR:base/memory/platform_shared_memory_region_posix.cc:381] Writable and read-
 - QEMU `-smp 1` 单核跑：结果与 4 核一致。顺便确认 `smp: 1 CPU(s) from MADT` —— **zh_OS 压根没起 AP**，所以之前怀疑的"多核丢唤醒竞态"可以划掉。
 
 **当前卡点（下一步）**：主线程在 `pthread_mutex_lock` 上等一把位于高区的 mutex，15 个工作线程全部空闲在条件变量上。要么这把锁的持有者已经被我们弄死了/永远不跑，要么 lock 字本身被写坏（高区里那个地址正好是共享内存/栈的映射区）。下一步按锁字内容（owner TID）反查是哪个线程持有，再对那个线程的状态下判断。
+
+## 批次 20（2026-11-29）：条件变量背后是 REQUEUE，然后 chrome 开始"等事件"
+
+批次 19 结束时主线程稳定停在 `base::ConditionVariable::Wait`，所有工作线程也停在那里。
+这一批把它拆开了，卡点往前推了两大步。
+
+**1. futex REQUEUE / CMP_REQUEUE 以前是假动作**
+
+glibc 的 `pthread_cond_broadcast` 在切换等待代（G1）时走的是 `FUTEX_REQUEUE` /
+`FUTEX_CMP_REQUEUE`，把等待者从 `__wseq` 搬到 `__g_signals` 上继续睡，而不是直接唤醒。
+我们过去对未知 futex op 一律 `return 0`，等于"报告成功但一个人都没动"，broadcast 之后
+的线程就永远睡死。
+
+现在 `task_futex_requeue()` 真做了：先唤醒最多 `nr_wake` 个，再把最多 `nr_requeue`
+个挪到 `uaddr2`（只改等待地址，状态仍是 `TASK_FUTEX`），返回两者之和；
+`CMP_REQUEUE` 先比对用户字，不符回 `EAGAIN`。
+
+效果：主线程**不再自杀**，也不再卡在 condvar，而是走进浏览器消息循环的 `ppoll`。
+
+**2. 音频这条线整条绕开**
+
+chrome 加了 `--disable-audio-output` 和 `--disable-features=...,AudioServiceOutOfProcess`。
+上一批那个 `gen/media/audio/pulse/pulse_stubs.cc` / `dlopen(` 的等待点再没出现。
+
+**3. 把 `--disable-software-rasterizer` 去掉**
+
+`--disable-gpu --disable-gpu-compositing --disable-software-rasterizer` 三个一起上，
+软件 GL 兜底也没了，viz 永远等不到 GPU 通道。只留 `--disable-gpu` 之后，chrome 从
+`viz_main_impl.cc:87` 一路走到 `configured_proxy_resolution_service.cc:834`（网络上下文
+初始化），日志时间戳从 137s 推到 222s。另外补了 `--disable-background-networking`、
+`--disable-component-update`、`--disable-sync`、`--disable-extensions`、`--no-first-run`
+这些 headless 常规项。
+
+**4. 看门狗从 90s 放到 360s，确认"不是死，是等"**
+
+`LX_TSC_30S` 改成 1080e9（≈360s）。放到 456s 才收，chrome 全程有日志、有缺页，说明它
+不是卡死在内核，而是停在用户态的一个等待上。
+
+**5. 诊断能力（本批新增，后续都靠它）**
+
+- 快照新增 `rips=`：每线程最近 12 次用户态 RIP 采样，静止线程会给出同一个地址，
+  空转线程给出一小撮地址轮转。
+- `poll/ppoll` 干等超过 3 秒时打 `[pwait]`：每个 fd 的 `events`/`revents` 加上归类
+  （pipe 的字节数、eventfd 计数、socketpair 槽位、timerfd 过期数）。
+- `[ustk]`：阻塞在 syscall 里的线程，用 live regs 的 `rsp` 扫用户栈，把落在
+  chrome `.text` / libc 窗口里的值打出来，当"穷人的 backtrace"。
+
+**6. 当前现场（本批结束）**
+
+主线程 `pid=1` 停在 `ppoll(nfds=2, timeout=NULL)`，两个 fd 是：
+
+- `fd=10`：pipe 读端，`n=0`、`rd=1`、`wr=1` —— 一个字节都没人写
+- `fd=9`：**socketpair 的写端**，却挂着 `POLLIN`
+
+其余 5 个线程在 `epoll_wait`，12 个在 futex，`pid=2` 在 `poll(nfds=2)`。
+chrome 自己的 `--timeout=12000` 从头到尾没触发过 —— 说明**浏览器主循环还没跑起来**，
+主线程是在主循环之前的某个等待里（网络上下文 / viz 通道）。
+
+下一步两个方向：
+1. `[ustk]` 已经把调用链捞出来了（`0x4203e050` 反复出现，是消息泵那一层），
+   继续往上解到具体模块；
+2. `fd=9` 是写端却被 `POLLIN` 盯着，怀疑 `socketpair()` 两端的 `off` 标记有问题，
+   写个最小用例在 zh_OS 里验一遍 `socketpair` 的读写端语义。
+

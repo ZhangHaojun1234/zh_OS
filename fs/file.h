@@ -35,6 +35,10 @@ typedef struct {
     uint32_t kind;        /* ZH_FD_*，决定 node 指的是什么 */
     void    *node;        /* kind=FILE/DIR 时指向 ramfs_node_t；SOCKET 时指向 socket 槽 */
     uint64_t off;         /* 当前读偏移，read 后自动前移 */
+    uint32_t flags;       /* [N6] open 时的访问模式（O_RDONLY/WRONLY/RDWR），
+                          * fcntl(F_GETFL) 必须如实回这个值。Chrome 建共享内存时
+                          * 会 fcntl(F_GETFL)&3 跟期望的读写模式比对，对不上就
+                          * "fcntl(fd, F_GETFL) failed" + NOTREACHED */
 } zfile_t;
 
 /* 把整张表清空（进程创建 / 复位时用）。 */
@@ -65,6 +69,7 @@ int file_open_dir(zfile_t *tab, int n, const char *path);
 /* [N3] memfd_create：分配一个匿名文件节点并占一个 fd。 */
 int file_create_anon(zfile_t *tab, int n);
 int file_bind_node(zfile_t *tab, int n, void *node);
+int file_dup_fd(zfile_t *tab, int n, int fd);
 
 /* [M10] 向 fd 追加写：成功返回写入的字节数，失败 -1（fd 非法 / 只读 / 无权限）。 */
 int64_t file_append(zfile_t *tab, int n, int fd, const uint8_t *buf, uint64_t len);

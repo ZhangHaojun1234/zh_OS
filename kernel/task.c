@@ -1437,6 +1437,50 @@ uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
     return futex_wake_mask(uaddr, count, 0xFFFFFFFFu);
 }
 
+/* [N6] FUTEX_REQUEUE / FUTEX_CMP_REQUEUE：glibc 的 pthread_cond_broadcast 在
+ * 把等待者从一个代（G1）整体交给下一段时会 requeue，把等待者搬到另一个
+ * futex 字上。老实现把未知 op 一律当成功返回 0，函数"看起来"成功但没有任何
+ * 线程被搬走或唤醒 —— broadcast 之后的等待线程就永远睡死。
+ * 语义：先唤醒最多 nr_wake 个 wait(uaddr) 的线程，再把最多 nr_requeue 个
+ * 剩下的一起挪到 uaddr2 继续睡，返回"唤醒+搬走"的总数。 */
+uint32_t task_futex_requeue(uint64_t uaddr, uint32_t nr_wake, uint64_t uaddr2,
+                            uint32_t nr_requeue)
+{
+    uint32_t i;
+    uint32_t woken = 0u;
+    uint32_t moved = 0u;
+
+    for (i = 0u; i < (uint32_t)TASK_MAX; ++i) {
+        task_t *t = &g_tasks[i];
+        if (t->state != TASK_FUTEX || t->futex_addr != uaddr ||
+            t->futex_waiting == 0u) {
+            continue;
+        }
+        if ((t->futex_bits & 0xFFFFFFFFu) == 0u) {
+            continue;
+        }
+        if (nr_wake != 0u && woken < nr_wake) {
+            t->futex_waiting = 0u;
+            t->futex_addr = 0u;
+            t->futex_deadline = 0u;
+            t->futex_bits = 0u;
+            t->state = TASK_READY;
+            if (t->frame != 0u) {
+                ((struct regs *)(uintptr_t)t->frame)->rax = 0u;
+            }
+            ++woken;
+            continue;
+        }
+        if (nr_requeue != 0u && moved < nr_requeue) {
+            t->futex_addr = uaddr2;      /* 只换等待地址，状态还是 TASK_FUTEX */
+            ++moved;
+            continue;
+        }
+        break;
+    }
+    return woken + moved;
+}
+
 uint32_t task_futex_wake_bits(uint64_t uaddr, uint32_t count, uint32_t bits)
 {
     return futex_wake_mask(uaddr, count, (bits == 0u) ? 0xFFFFFFFFu : bits);
@@ -1467,8 +1511,11 @@ void task_dbg_set_call(uint64_t nr, uint64_t a, uint64_t b)
     g_call_pos[cur] = (pos + 1u) & (DBG_CALL_RING - 1u);
 }
 
-static uint64_t g_dbg_snap[TASK_MAX][18];  /* pid,tgid,state,nr,futex,switches,user_rip,
+static uint64_t g_dbg_snap[TASK_MAX][19];  /* pid,tgid,state,nr,futex,switches,user_rip,
                                             * rsp_ret, rbp_ret, user_rsp, 然后 8 层 rbp 链 */
+/* [N6] 卡死时的活动轨迹：把每线程最近 12 次用户态 RIP 采样一起抄出来，
+ * 静止线程会给出同一个地址/同一小段，空转线程会给出一个循环的地址集合。 */
+static uint64_t g_dbg_rips[TASK_MAX][12];
 static int g_dbg_snap_n;
 static int g_dbg_snap_ready;
 
@@ -1491,9 +1538,56 @@ static uint64_t dbg_peek64(uint64_t va)
     return *(volatile uint64_t *)(uintptr_t)va;
 }
 
+/* [N6] 阻塞在系统调用里的时候，用户栈上还留着调用链。把栈里落在 chrome
+ * .text 窗口（0x4202c000–0x4c7cc3fc）的值捞出来当"穷人的 backtrace"，
+ * 打印在 pwait 探针后面，用来定位到底卡在哪个模块。 */
+void task_dbg_user_stack(int want)
+{
+    task_t *cur;
+    struct regs *fr;
+    uint64_t sp;
+    int i;
+    int shown = 0;
+
+    if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX) {
+        return;
+    }
+    cur = &g_tasks[g_current];
+    fr = (struct regs *)(uintptr_t)cur->frame;
+    if (fr == (struct regs *)0 || (fr->cs & 3u) != 3u) {
+        return;
+    }
+    sp = fr->rsp;
+    sh_print(SH_PLAIN, "  [ustk] rip=");
+    show_hex64(fr->rip);
+    sh_print(SH_PLAIN, " rsp=");
+    show_hex64(sp);
+    sh_print(SH_PLAIN, " chain:");
+    for (i = 0; i < 768 && shown < want; ++i) {
+        uint64_t v = dbg_peek64(sp + (uint64_t)i * 8u);
+        if ((v >= 0x4202c000ull && v <= 0x4c7cc3fcu) ||
+            (v >= 0x60000000ull && v <= 0x70000000ull) ||
+            (v >= 0x04000000ull && v <= 0x10000000ull)) {
+            sh_print(SH_PLAIN, " ");
+            show_hex64(v);
+            ++shown;
+        }
+    }
+    sh_newline();
+}
+
 void task_dbg_set_nr(uint64_t nr){
     if (g_active && g_current >= 0 && g_current < (int)TASK_MAX) {
         g_tasks[g_current].dbg_nr = nr;
+    }
+}
+
+/* [N6] 每次 syscall 入口把当前 regs 指针记下来：这样阻塞在 poll/futex 里
+ * 也能拿到用户态 rsp/rip，去做"穷人的 backtrace"。 */
+void task_dbg_set_frame(uint64_t frame)
+{
+    if (g_active && g_current >= 0 && g_current < (int)TASK_MAX) {
+        g_tasks[g_current].frame = frame;
     }
 }
 
@@ -1515,6 +1609,13 @@ void task_dbg_take_snapshot(void)
         g_dbg_snap[n][5] = (uint64_t)g_tasks[i].switches;
         g_dbg_snap[n][6] = g_tasks[i].dbg_rip;
         {
+            uint32_t k;
+            for (k = 0u; k < 12u; ++k) {
+                uint32_t pos = (g_rip_pos[i] + 16u - 12u + k) & 15u;
+                g_dbg_rips[n][k] = g_rip_ring[i][pos];
+            }
+        }
+        {
             struct regs *fr = (struct regs *)(uintptr_t)g_tasks[i].frame;
             if (fr != (struct regs *)0 && (fr->cs & 3u) == 3u) {
                 uint64_t bp = fr->rbp;
@@ -1522,6 +1623,8 @@ void task_dbg_take_snapshot(void)
                 g_dbg_snap[n][7] = dbg_peek64(fr->rsp);      /* syscall 后的返回地址 */
                 g_dbg_snap[n][8] = dbg_peek64(fr->rbp + 8u);  /* 当前函数的调用者 */
                 g_dbg_snap[n][9] = fr->rsp;
+                g_dbg_snap[n][18] = (g_tasks[i].state == TASK_FUTEX)
+                                       ? dbg_peek64((g_tasks[i].futex_addr & ~7ull)) : 0u;
                 /* rbp 链：往上 8 层，每层取 [rbp+8] 当返回地址。栈必须向高地址
                  * 走，出现不回走/越界就停。chrome 的调用栈混着 libc，只有这几层
                  * 才能看到 0x4xxxxxxx 段里的真正业务函数。 */
@@ -1584,6 +1687,8 @@ void task_dbg_dump(void)
         show_hex64(g_dbg_snap[i][7]);
         sh_print(SH_PLAIN, " call=");
         show_hex64(g_dbg_snap[i][8]);
+        sh_print(SH_PLAIN, " lock=");
+        show_hex64(g_dbg_snap[i][18]);
         sh_print(SH_PLAIN, " rsp=");
         show_hex64(g_dbg_snap[i][9]);
         sh_newline();
@@ -1622,6 +1727,7 @@ void task_dbg_dump(void)
         {
             uint32_t j;
             uint32_t pid = (uint32_t)g_dbg_snap[i][0];
+
             for (j = 8u; j > 0u; --j) {
                 uint32_t nr = syscall64_ring_get(pid, j - 1u);
                 if (nr == 0xFFFFFFFFu) {
@@ -1634,6 +1740,16 @@ void task_dbg_dump(void)
             }
         }
         sh_newline();
+        /* [N6] 最近 12 次用户态采样：静止 = 同一地址反复；空转 = 一小撮地址轮转。 */
+        {
+            uint32_t k;
+            sh_print(SH_PLAIN, "          rips=");
+            for (k = 0u; k < 12u; ++k) {
+                show_hex64(g_dbg_rips[i][k]);
+                sh_print(SH_PLAIN, " ");
+            }
+            sh_newline();
+        }
     }
 }
 

@@ -209,12 +209,18 @@ int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val,
                             uint64_t timeout, uint32_t absolute, uint32_t bits);
 uint32_t task_futex_wake(uint64_t uaddr, uint32_t count);
 uint32_t task_futex_wake_bits(uint64_t uaddr, uint32_t count, uint32_t bits);
+/* [N6] glibc condvar 的 broadcast 走 REQUEUE：搬等待者到另一个 futex 字上。 */
+uint32_t task_futex_requeue(uint64_t uaddr, uint32_t nr_wake, uint64_t uaddr2,
+                            uint32_t nr_requeue);
 
 /* [N6] chrome 卡死取证：记最后 syscall 号，超时时拍快照，事后打印。 */
 void task_dbg_set_nr(uint64_t nr);
 void task_dbg_set_call(uint64_t nr, uint64_t a, uint64_t b);
 void task_dbg_take_snapshot(void);
 void task_dbg_dump(void);
+/* [N6] 阻塞在 syscall 里的线程：从用户栈里捞调用链。 */
+void task_dbg_user_stack(int want);
+void task_dbg_set_frame(uint64_t frame);
 
 /* [N2.3] arch_prctl(ARCH_SET_FS/ARCH_GET_FS)：每线程 FS 基址。 */
 int task_arch_prctl_current(struct regs *r, uint64_t code, uint64_t addr);

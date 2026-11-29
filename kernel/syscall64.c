@@ -1035,6 +1035,52 @@ static uint64_t linux_unlink_path(uint64_t path_ptr)
     return (uint64_t)-1;
 }
 
+static void lx_sp_retain_fd(zfile_t *tab, int fd);   /* 定义在后面，先声明 */
+
+/* [N6] "/proc/self/fd/<n>" 的语义就是 dup(fd)：它不是一个真文件路径，而是
+ * 内核替你复制一份 fd。Chromium 的 PlatformSharedMemoryRegion::ConvertToReadOnly
+ * 就是靠这条路把可写句柄换成只读句柄（随后再比较两个 inode）。以前这里按普通
+ * 路径处理，必然 open 失败，Chrome 直接 NOTREACHED（崩在 base/memory/
+ * platform_shared_memory_region_posix.cc 的那串代码里）。 */
+static int lx_procfd_dup(uint64_t path_ptr, uint64_t flags)
+{    char path[128];
+    uint32_t i;
+    uint32_t v = 0u;
+    int fd;
+    zfile_t *tab = task_current_fds();
+
+    if (tab == (zfile_t *)0) {
+        return -1;
+    }
+    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+        return -1;
+    }
+    if (lx_has_prefix(path, "/proc/self/fd/")) {
+        i = 12u;                        /* 跳过 "/proc/self/fd/" */
+    } else if (lx_has_prefix(path, "self/fd/")) {
+        i = 8u;
+    } else {
+        return -1;
+    }
+    if (path[i] < '0' || path[i] > '9') {
+        return -1;
+    }
+    while (path[i] >= '0' && path[i] <= '9') {
+        v = v * 10u + (uint32_t)(path[i] - '0');
+        ++i;
+    }
+    if (path[i] != '\0' || v >= (uint32_t)ZH_MAX_FDS || tab[v].used == 0u) {
+        return -1;
+    }
+    fd = file_dup_fd(tab, ZH_MAX_FDS, (int)v);
+    if (fd < 0) {
+        return -1;
+    }
+    lx_sp_retain_fd(tab, fd);
+    (void)flags;
+    return fd;
+}
+
 static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
                              uint64_t mode)
 {
@@ -1062,6 +1108,12 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx open] ");
         sh_println(SH_PLAIN, path);
+    }
+    {
+        int dupfd = lx_procfd_dup(path_ptr, flags);
+        if (dupfd >= 0) {
+            return (uint64_t)(uint32_t)dupfd;
+        }
     }
     if (lx_str_eq(path, "/proc/self/maps")) {
         return linux_proc_maps_fd(tab);
@@ -1098,7 +1150,13 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
         if (shm == (ramfs_node_t *)0) {
             return (uint64_t)-24;
         }
-        return (uint64_t)(int64_t)file_bind_node(tab, ZH_MAX_FDS, (void *)shm);
+        {
+            int sfd = file_bind_node(tab, ZH_MAX_FDS, (void *)shm);
+            if (sfd >= 0) {
+                tab[sfd].flags = (uint32_t)(flags & 3u);
+            }
+            return (uint64_t)(int64_t)sfd;
+        }
     }
     if ((flags & LX_O_DIRECTORY) != 0u) {
         return (uint64_t)file_open_dir(tab, ZH_MAX_FDS, path);
@@ -1107,12 +1165,21 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     if (fd >= 0) {
         if ((flags & LX_O_TRUNC) != 0u) {
             (void)file_close(tab, ZH_MAX_FDS, fd);
-            return (uint64_t)file_creat(tab, ZH_MAX_FDS, path);
+            fd = file_creat(tab, ZH_MAX_FDS, path);
+            if (fd >= 0) {
+                tab[fd].flags = (uint32_t)(flags & 3u);
+            }
+            return (uint64_t)fd;
         }
+        tab[fd].flags = (uint32_t)(flags & 3u);
         return (uint64_t)fd;
     }
     if ((flags & LX_O_CREAT) != 0u) {
-        return (uint64_t)file_creat(tab, ZH_MAX_FDS, path);
+        fd = file_creat(tab, ZH_MAX_FDS, path);
+        if (fd >= 0) {
+            tab[fd].flags = (uint32_t)(flags & 3u);
+        }
+        return (uint64_t)fd;
     }
     /* [N6] ld.so 的 "cannot open shared object file" 只是警告，不一定会打到串口；
      * 但少了某个 .so 之后 _dl_check_map_versions 会直接 assert（needed != NULL）。
@@ -1575,7 +1642,13 @@ static uint64_t linux_memfd_create(uint64_t name_ptr, uint64_t flags)
     if (tab == (zfile_t *)0) {
         return (uint64_t)-1;
     }
-    return (uint64_t)file_create_anon(tab, ZH_MAX_FDS);
+    {
+        int mfd = file_create_anon(tab, ZH_MAX_FDS);
+        if (mfd >= 0) {
+            tab[mfd].flags = 2u;          /* memfd_create 一律 O_RDWR */
+        }
+        return (uint64_t)mfd;
+    }
 }
 
 /* [N5.3] execve(path, argv, envp)：Linux 59。
@@ -2790,7 +2863,7 @@ static int g_idle_dumps;
 static int g_idle_wd_on;
 
 #define LX_TSC_4S   12000000000ull     /* 按 ~3GHz 估，只做量级约束 */
-#define LX_TSC_30S  270000000000ull   /* 90s：chrome 初始化里有些等待本身就有 60s 级超时 */
+#define LX_TSC_30S  1080000000000ull  /* [N6] 360s：先确认到底是慢还是死，别提前杀 */
 
 static uint64_t lx_tsc_now(void)
 {
@@ -2910,6 +2983,111 @@ static void lx_idle_tick(void)
     __asm__ volatile("sti; hlt" ::: "memory");
 }
 
+/* [N6] 把一个正被 poll 的 fd 归类打出来：pipe 的字节数/读写端计数、
+ * eventfd 的计数、socketpair 的槽位。判断"唤醒 fd 一直 r=0"到底是
+ * 根本没人写，还是我们 revents 算错。 */
+static void lx_dbg_fd_dump(int fd)
+{
+    zfile_t *tab = task_current_fds();
+    int end = 0;
+    int slot;
+
+    sh_print(SH_PLAIN, " fd=");
+    sh_print_u32(SH_PLAIN, (uint32_t)fd);
+    slot = lx_eventfd_idx((uint64_t)(uint32_t)fd);
+    if (slot >= 0) {
+        sh_print(SH_PLAIN, " ev cnt=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_efds[slot].count);
+        return;
+    }
+    slot = lx_pipe_idx(tab, fd, &end);
+    if (slot >= 0) {
+        sh_print(SH_PLAIN, (end == 0) ? " pipeR n=" : " pipeW n=");
+        sh_print_u32(SH_PLAIN, g_pipes[slot].count);
+        sh_print(SH_PLAIN, " rd=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_pipes[slot].readers);
+        sh_print(SH_PLAIN, " wr=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_pipes[slot].writers);
+        return;
+    }
+    slot = lx_sp_idx(tab, fd, &end);
+    if (slot >= 0) {
+        sh_print(SH_PLAIN, (end == 0) ? " spR slot=" : " spW slot=");
+        sh_print_u32(SH_PLAIN, (uint32_t)slot);
+        return;
+    }
+    slot = lx_timerfd_idx((uint64_t)(uint32_t)fd);
+    if (slot >= 0) {
+        sh_print(SH_PLAIN, " tfd exp=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_tfds[slot].expirations);
+        return;
+    }
+    sh_print(SH_PLAIN, " other");
+}
+
+static void lx_p16(uint64_t v)
+{
+    char b[17];
+    int i;
+
+    for (i = 0; i < 16; ++i) {
+        uint8_t d = (uint8_t)((v >> ((15 - i) * 4)) & 0xFu);
+        b[i] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
+    }
+    b[16] = '\0';
+    sh_print(SH_PLAIN, "0x");
+    sh_print(SH_PLAIN, b);
+}
+
+/* [N6] 当前系统调用的 regs：poll 阻塞时用它拿用户态 rsp/rip 去扫栈。 */
+static struct regs *g_lx_regs;
+static uint32_t g_ustk_prints;
+
+static void lx_dbg_user_stack(uint32_t want)
+{
+    uint64_t sp;
+    uint64_t p;
+    uint32_t i;
+    uint32_t shown = 0u;
+
+    if (g_lx_regs == (struct regs *)0 || (g_lx_regs->cs & 3u) != 3u) {
+        return;
+    }
+    if (g_ustk_prints >= 4u) {
+        return;
+    }
+    ++g_ustk_prints;
+    sp = g_lx_regs->rsp;
+    sh_newline();
+    sh_print(SH_PLAIN, "  [u] rip=");
+    lx_p16(g_lx_regs->rip);
+    sh_print(SH_PLAIN, " rsp=");
+    lx_p16(sp);
+    for (i = 0u; i < 1024u && shown < want; ++i) {
+        uint64_t va = sp + (uint64_t)i * 8u;
+        vmm_space_t *vsp;
+        uint64_t v;
+
+        vsp = vmm_current_space_ptr();
+        if (vsp == (vmm_space_t *)0) {
+            break;
+        }
+        if (vmm_probe(vsp, va) == 0u || vmm_probe(vsp, va + 7u) == 0u) {
+            continue;
+        }
+        v = *(volatile uint64_t *)(uintptr_t)va;
+        if ((v >= 0x4202c000ull && v <= 0x4c7cc3fcu) ||
+            (v >= 0x60000000ull && v <= 0x70000000ull) ||
+            (v >= 0x04000000ull && v <= 0x10000000ull)) {
+            sh_newline();
+            sh_print(SH_PLAIN, "  [u] ");
+            lx_p16(v);
+            ++shown;
+        }
+    }
+    sh_newline();
+}
+
 static uint64_t linux_poll(uint64_t fds, uint64_t nfds, uint64_t timeout_ms)
 {
     uint64_t i;
@@ -2983,6 +3161,39 @@ static uint64_t linux_poll(uint64_t fds, uint64_t nfds, uint64_t timeout_ms)
             *(uint16_t *)(p + 6u) = revents;
             if (revents != 0u) {
                 ready++;
+            }
+        }
+        /* [N6] 一个 poll 干等超过 3 秒还没事件时，把它盯的是哪几个 fd 打出来。
+         * 主线程一整轮"clock_gettime + ppoll"地空转、别的线程全在 epoll/futex
+         * 上，最可能就是某个唤醒 fd 的 revents 算错了（写有、醒没有）。 */
+        {
+            static uint32_t wait_dbg;
+            static uint64_t wait_t0;
+            if (ready == 0 && wait_dbg < 8u) {
+                if (wait_t0 == 0u) {
+                    wait_t0 = pit_get_ticks();
+                } else if (pit_get_ticks() - wait_t0 > 300u) {
+                    uint32_t k;
+                    wait_t0 = pit_get_ticks();
+                    ++wait_dbg;
+                    sh_print(SH_PLAIN, "[pwait] nfds=");
+                    sh_print_u32(SH_PLAIN, (uint32_t)nfds);
+                    sh_print(SH_PLAIN, " inf=");
+                    sh_print_u32(SH_PLAIN, (uint32_t)infinite);
+                    for (k = 0u; k < nfds && k < 6u; ++k) {
+                        uint8_t *pp = (uint8_t *)(uintptr_t)(fds + k * 8u);
+                        sh_print(SH_PLAIN, " |");
+                        lx_dbg_fd_dump(*(int *)pp);
+                        sh_print(SH_PLAIN, " e=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)(*(uint16_t *)(pp + 4u)));
+                        sh_print(SH_PLAIN, " r=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)(*(uint16_t *)(pp + 6u)));
+                    }
+                    sh_newline();
+                    lx_dbg_user_stack(8u);
+                }
+            } else if (ready != 0) {
+                wait_t0 = 0u;
             }
         }
         if (ready > 0) {
@@ -4089,12 +4300,14 @@ static uint64_t linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
     case 2u:                           /* F_SETFD */
         return 0u;
     case 3u:                           /* F_GETFL */
-        /* 控制台的 1/2 是"只写"，0 是"只读"；Chromium 的 logging 会看这个位。 */
+        /* [N6] 必须回 fd 真实的访问模式：Chrome 建共享内存时会
+         * fcntl(fd, F_GETFL) & 3 跟期望值比对，回错了它直接判失败。 */
         if (fd == 1u || fd == 2u) {
-            return 1u;                 /* O_WRONLY */
+            return 1u;                 /* 控制台标准输出：O_WRONLY */
         }
-        return 0u;                     /* O_RDONLY */
+        return (uint64_t)(tab[fd].flags & 3u);
     case 4u:                           /* F_SETFL */
+        tab[fd].flags = (tab[fd].flags & 3u) | (uint32_t)(arg & 0x800u);
         return 0u;
     case 5u:                           /* F_GETLK */
         if (arg != 0u && syscall_user_ptr_ok(arg, 16u)) {
@@ -4633,6 +4846,8 @@ static void syscall64_linux_dispatch(struct regs *r)
             g_task_last_nr[cur] = (uint32_t)r->rax;   /* [N6] 看门狗用：每个线程停在哪个号上 */
             task_dbg_set_nr((uint64_t)(uint32_t)r->rax);
             task_dbg_set_call((uint64_t)(uint32_t)r->rax, r->rdi, r->rsi);
+            task_dbg_set_frame((uint64_t)(uintptr_t)r);
+            g_lx_regs = r;
             g_task_nr_ring[cur][g_task_nr_pos[cur] & 7u] = (uint32_t)r->rax;
             g_task_nr_pos[cur] = (g_task_nr_pos[cur] + 1u) & 7u;
         }
@@ -5152,6 +5367,17 @@ static void syscall64_linux_dispatch(struct regs *r)
             ++g_futex_wakes;
             r->rax = (uint64_t)task_futex_wake_bits(r->rdi, (uint32_t)r->rdx,
                                                     (uint32_t)r->r9);
+        } else if (op == 3u) {          /* FUTEX_REQUEUE(uaddr,3,nr_wake,val2,nr_requeue) */
+            r->rax = (uint64_t)task_futex_requeue(r->rdi, (uint32_t)r->rdx,
+                                                  r->r8, (uint32_t)r->r10);
+        } else if (op == 4u) {          /* FUTEX_CMP_REQUEUE：先比对 uaddr 的值 */
+            if (syscall_user_ptr_ok(r->rdi, 4u) &&
+                *(volatile uint32_t *)(uintptr_t)r->rdi != (uint32_t)r->rdx) {
+                r->rax = (uint64_t)(int64_t)-11;   /* EAGAIN */
+            } else {
+                r->rax = (uint64_t)task_futex_requeue(r->rdi, (uint32_t)r->r10,
+                                                      r->r8, (uint32_t)r->r9);
+            }
         } else {
             /* [N6] 未知的 futex 操作（PI/REQUEUE 等）一律当成功：
              * 返回 -1 会被 glibc 当成 EPERM，紧接着

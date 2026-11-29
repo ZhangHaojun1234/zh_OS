@@ -321,6 +321,24 @@ int file_create_anon(zfile_t *tab, int n)
     return fd;
 }
 
+/* [N6] 复制一份 fd 表项（/proc/self/fd/<n> 用）。 */
+int file_dup_fd(zfile_t *tab, int n, int fd)
+{
+    int i;
+
+    if (tab == (zfile_t *)0 || fd < 0 || fd >= n || tab[fd].used == 0u) {
+        return -1;
+    }
+    for (i = 3; i < n; ++i) {
+        if (tab[i].used == 0u) {
+            tab[i] = tab[fd];
+            tab[i].used = 1u;
+            return i;
+        }
+    }
+    return -1;
+}
+
 /* [N6] 把已有的 ramfs 节点绑到一个新 fd 上。给 /dev/shm 用：同一个名字
  * 重复 open 必须拿到同一个节点，否则 fstat 出来的 st_ino 不一样，Chromium
  * 的 PlatformSharedMemoryRegion 会判定"读写两端 inode 不一致"直接放弃。 */
