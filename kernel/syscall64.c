@@ -2058,6 +2058,50 @@ static uint32_t g_task_last_nr[64];
 static uint32_t g_task_nr_ring[64][8];
 static uint32_t g_task_nr_pos[64];
 
+/* [N6] 跨线程唤醒取证：eventfd 写了几次、epoll 被唤醒几次、futex 等/醒各几次。
+ * chrome 卡住时如果"写有、醒没有"，问题就在 lx_fd_revents / epoll 集合。 */
+static uint32_t g_evfd_writes;
+static uint32_t g_evfd_reads;
+static uint32_t g_evfd_bytes;
+static uint32_t g_epoll_enters;
+static uint32_t g_epoll_hits;
+static uint32_t g_epoll_timeouts;
+static uint32_t g_futex_waits;
+static uint32_t g_futex_wakes;
+
+uint32_t syscall64_ring_get(uint32_t pid, uint32_t back)
+{
+    uint32_t pos;
+    if (pid >= 64u || back >= 8u) {
+        return 0xFFFFFFFFu;
+    }
+    pos = g_task_nr_pos[pid];
+    return g_task_nr_ring[pid][(pos + 8u - 1u - back) & 7u];
+}
+
+void syscall64_event_stats(void)
+{
+    err("lx: eventfd/ epoll / futex counters");
+    sh_print(SH_PLAIN, "  [ev] evfd_write=");
+    sh_print_u32(SH_PLAIN, g_evfd_writes);
+    sh_print(SH_PLAIN, " bytes=");
+    sh_print_u32(SH_PLAIN, g_evfd_bytes);
+    sh_print(SH_PLAIN, " evfd_read=");
+    sh_print_u32(SH_PLAIN, g_evfd_reads);
+    sh_newline();
+    sh_print(SH_PLAIN, "  [ev] epoll_in=");
+    sh_print_u32(SH_PLAIN, g_epoll_enters);
+    sh_print(SH_PLAIN, " hit=");
+    sh_print_u32(SH_PLAIN, g_epoll_hits);
+    sh_print(SH_PLAIN, " timeout=");
+    sh_print_u32(SH_PLAIN, g_epoll_timeouts);
+    sh_print(SH_PLAIN, " futex_wait=");
+    sh_print_u32(SH_PLAIN, g_futex_waits);
+    sh_print(SH_PLAIN, " futex_wake=");
+    sh_print_u32(SH_PLAIN, g_futex_wakes);
+    sh_newline();
+}
+
 typedef struct {
     int used;
     int closed[2];
@@ -2690,6 +2734,7 @@ static void lx_idle_tick(void)
                 }
             }
             err("idle watchdog: 90s stuck, killing all tasks");
+            task_dbg_take_snapshot();
             task_kill_all();
         }
     }
@@ -2899,6 +2944,8 @@ static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
     uint64_t deadline;
     uint32_t cap;
 
+    ++g_epoll_enters;
+
     if (idx < 0) {
         return (uint64_t)-9;
     }
@@ -2936,9 +2983,11 @@ static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
             }
         }
         if (cnt > 0u) {
+            ++g_epoll_hits;
             return (uint64_t)cnt;
         }
         if (deadline != 0u && pit_get_ticks() > deadline) {
+            ++g_epoll_timeouts;
             return 0u;
         }
         lx_idle_tick();
@@ -2969,6 +3018,7 @@ static int lx_eventfd_read(int idx, uint8_t *buf, uint32_t len)
     }
     *(uint64_t *)buf = g_efds[idx].count;
     g_efds[idx].count = 0u;
+    ++g_evfd_reads;
     return 8;
 }
 
@@ -2978,6 +3028,8 @@ static int lx_eventfd_write(int idx, const uint8_t *buf, uint32_t len)
         return -22;
     }
     g_efds[idx].count += *(const uint64_t *)buf;
+    ++g_evfd_writes;
+    g_evfd_bytes += (uint32_t)*(const uint64_t *)buf;
     return 8;
 }
 
@@ -4933,8 +4985,10 @@ static void syscall64_linux_dispatch(struct regs *r)
         /* futex(uaddr, op, val, timeout, uaddr2, val3) */
         const uint64_t op = r->rsi & 0x7Fu;
         if (op == 0u || op == 9u) {      /* FUTEX_WAIT / FUTEX_WAIT_BITSET */
+            ++g_futex_waits;
             r->rax = (uint64_t)(int64_t)task_futex_wait_current(r, r->rdi, r->rdx);
         } else if (op == 1u || op == 10u) { /* FUTEX_WAKE / FUTEX_WAKE_BITSET */
+            ++g_futex_wakes;
             r->rax = (uint64_t)task_futex_wake(r->rdi, (uint32_t)r->rdx);
         } else {
             /* [N6] 未知的 futex 操作（PI/REQUEUE 等）一律当成功：
@@ -5133,9 +5187,13 @@ static void syscall64_linux_dispatch(struct regs *r)
         r->rax = (uint64_t)-38;   /* -ENOSYS */
         return;
     case LX_SYS_EXIT:
-    case LX_SYS_EXIT_GROUP:
         r->rax = ZH_SYS_EXIT;
         syscall_dispatch(r);
+        return;
+    case LX_SYS_EXIT_GROUP:
+        /* [N6] 线程组退出：chrome 主线程结束时要连带收掉所有 worker，
+         * 否则 task_run_all 会一直等那些还在 futex 上的线程。 */
+        task_exit_group((int)r->rdi);
         return;
     default:
         /* [N6] 编号 >= 64 的一律是 Linux 侧还没实现的调用（landlock 444、

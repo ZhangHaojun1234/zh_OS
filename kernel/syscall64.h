@@ -44,6 +44,10 @@ void syscall64_set_verbose(int on);   /* [N6] 逐条打印 mmap/open，慢，默
 int syscall64_verbose_on(void);
 void syscall64_idle_watchdog_set(int on);   /* [N6] rdtsc 空闲看门狗 */
 void syscall64_trace_dump(void);
+
+/* [N6] 每线程最近 8 个 syscall 号；跨线程唤醒/等待计数器。 */
+uint32_t syscall64_ring_get(uint32_t pid, uint32_t back);
+void syscall64_event_stats(void);
 void syscall64_mmap_log_reset(void);
 void syscall64_mmap_dump(void);
 

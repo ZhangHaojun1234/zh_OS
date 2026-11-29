@@ -272,6 +272,7 @@ void task_reset(void)
         g_tasks[i].futex_addr = 0u;
         g_tasks[i].futex_waiting = 0u;
         g_tasks[i].dbg_nr = 0u;
+        g_tasks[i].dbg_rip = 0u;
         g_tasks[i].linux_wait_status = 0u;
         g_tasks[i].linux_wait_pid = 0u;
         g_tasks[i].linux_wait_active = 0u;
@@ -1369,12 +1370,11 @@ uint32_t task_futex_wake(uint64_t uaddr, uint32_t count)
 
 /* [N6] 超时快照：中断上下文里打印会打断 IRQ0，先只存字段，等 task_run_all
  * 返回后在 shell 上下文里补打。 */
-static uint64_t g_dbg_snap[TASK_MAX][5];   /* pid, tgid, state, nr, futex_addr */
+static uint64_t g_dbg_snap[TASK_MAX][7];   /* pid,tgid,state,nr,futex,switches,user_rip */
 static int g_dbg_snap_n;
 static int g_dbg_snap_ready;
 
-void task_dbg_set_nr(uint64_t nr)
-{
+void task_dbg_set_nr(uint64_t nr){
     if (g_active && g_current >= 0 && g_current < (int)TASK_MAX) {
         g_tasks[g_current].dbg_nr = nr;
     }
@@ -1395,6 +1395,8 @@ void task_dbg_take_snapshot(void)
         g_dbg_snap[n][3] = g_tasks[i].dbg_nr;
         g_dbg_snap[n][4] = (g_tasks[i].state == TASK_FUTEX)
                                ? g_tasks[i].futex_addr : 0u;
+        g_dbg_snap[n][5] = (uint64_t)g_tasks[i].switches;
+        g_dbg_snap[n][6] = g_tasks[i].dbg_rip;
         ++n;
     }
     g_dbg_snap_n = n;
@@ -1421,6 +1423,26 @@ void task_dbg_dump(void)
         sh_print_u32(SH_PLAIN, (uint32_t)g_dbg_snap[i][3]);
         sh_print(SH_PLAIN, " futex=");
         show_hex64(g_dbg_snap[i][4]);
+        sh_print(SH_PLAIN, " sw=");
+        sh_print_u32(SH_PLAIN, (uint32_t)g_dbg_snap[i][5]);
+        sh_print(SH_PLAIN, " urip=");
+        show_hex64(g_dbg_snap[i][6]);
+        sh_newline();
+        sh_print(SH_PLAIN, "          ring=");
+        {
+            uint32_t j;
+            uint32_t pid = (uint32_t)g_dbg_snap[i][0];
+            for (j = 8u; j > 0u; --j) {
+                uint32_t nr = syscall64_ring_get(pid, j - 1u);
+                if (nr == 0xFFFFFFFFu) {
+                    continue;
+                }
+                sh_print_u32(SH_PLAIN, nr);
+                if (j > 1u) {
+                    sh_print(SH_PLAIN, ",");
+                }
+            }
+        }
         sh_newline();
     }
 }
@@ -2164,6 +2186,9 @@ void sched_tick(struct regs *r)
     cur = &g_tasks[g_current];
     ++cur->ticks;
     ++g_watch_total;
+    if ((r->cs & 3u) == 3u) {
+        cur->dbg_rip = r->rip;        /* 用户态被时钟打断的位置：卡死时唯一线索 */
+    }
 
     /* [N6] 临时看门狗：按**全局** tick 采样（按任务计数会因为每次时间片切换
      * 把计数清零，永远打不出第二行）。每 500 tick 打一次当前任务的用户态
@@ -2188,7 +2213,7 @@ void sched_tick(struct regs *r)
      * 跑过 30 秒（3000 tick）就把它标死，走和异常退出一样的路径切回 shell。 */
     /* 注意用的是全局 tick（g_watch_total），不是 cur->ticks：时间片一切换
      * cur->ticks 就归零，按它算永远等不到阈值——上一版就是这么失效的。 */
-    if (g_watch_on != 0 && g_watch_total > 12000u) {
+    if (g_watch_on != 0 && g_watch_total > 60000u) {
         int k;
         task_dbg_take_snapshot();
         /* [N6] 这里先不打印：实测中断里调 err() 会让 IRQ0 之后再也不来，
@@ -2352,10 +2377,39 @@ static void notify_parent(task_t *cur, int code)
     cur->has_wait_code = 0u;           /* 退出码已经被取走 */
 }
 
+/* [N6] exit_group：Linux 语义是整个线程组退出，不是只退当前这一条。
+ * 之前退化成单线程退出，chrome 主线程死后 10+ 个 worker 还活着，
+ * task_run_all 永远不返回（现场就是"卡住 90 秒被看门狗收尸"）。 */
+void task_exit_group(int code)
+{
+    uint32_t g = (g_tasks[g_current].tgid != 0u) ? g_tasks[g_current].tgid
+                                                 : g_tasks[g_current].pid;
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)TASK_MAX; ++i) {
+        task_t *t = &g_tasks[i];
+        if ((int)i == g_current || t->state == TASK_FREE ||
+            t->state == TASK_DEAD) {
+            continue;
+        }
+        if (t->tgid != g) {
+            continue;
+        }
+        if (t->clear_child_tid != 0u && user_word_ok(t->clear_child_tid)) {
+            *(uint32_t *)(uintptr_t)t->clear_child_tid = 0u;
+            (void)task_futex_wake(t->clear_child_tid, 1u);
+            t->clear_child_tid = 0u;
+        }
+        t->state = TASK_DEAD;
+        t->exit_code = code;
+        t->futex_waiting = 0u;
+    }
+    task_exit(code);
+}
+
 void task_exit(int code)
 {
     task_t *cur = &g_tasks[g_current];
-
     /* [N2.2] pthread_join 的退出握手：CLONE_CHILD_CLEARTID 把 ctid 清零，
      * 再 futex_wake 等在它上面的 join 线程。清零必须在标 DEAD 之前做。 */
     if (cur->clear_child_tid != 0u && user_word_ok(cur->clear_child_tid)) {

@@ -1230,3 +1230,12 @@ exit=-2 不是 chrome 的退出码，是 task.c 里 12000 tick 超时看门狗�
 同时把 LX_MAX_EPOLL 8→32、EPOLL_ITEMS 32→128、EVENTFD 8→64、TIMERFD 8→32（chrome 的线程池队列数远超 8），池子耗尽会打印 "pool exhausted" —— 这轮没有打出来，说明不是 fd 池不够。
 
 多进程路线（去掉 --single-process/--no-zygote）仍死在同一处：ld.so dl-machine.h:498 elf_machine_rela_relative 断言，exit=127。单进程路线继续。
+
+## 批次 14（2026-11-29）：线程取证 + exit_group 语义修正
+
+- 快照扩到 7 列：pid / tgid / state / 最后 syscall / futex 地址 / 调度次数 / 用户态 RIP（每次时钟中断写 `dbg_rip`）。中断里不打印，跑完补打。
+- 加了计数器：`evfd_write` / `evfd_read` / `epoll_in` / `epoll_hit` / `epoll_timeout` / `futex_wait` / `futex_wake`。实测一轮：11 写 / 10 读 / 41 进 / 10 命中 / 26 超时 / 44 等 / 67 醒 —— **eventfd、epoll、futex 三条链路都是通的**，不是丢了唤醒。
+- 调度次数（sw）证明 4 核下各线程都在被轮转（主线程 1000+ 次），不是"饿死某个线程"。
+- 抓到一次真崩：`[task] killed: pid=1 vector=13 rip=0x42d48518`（文件 vaddr `0x2d48518`，`int3` + `ud2`，形似 switch/default 的 `__builtin_trap()`），栈上返回地址 `0x42d47aa2`（`0x2d47aa2`）。同一进程在另一次运行里不崩，只是 90s 零 syscall 被 TSC 空闲看门狗收尸。
+- 修正 `exit_group`：原来按单线程退出处理，chrome 主线程死后 10+ 个 worker 还挂在 futex 上，`task_run_all` 永不返回。新增 `task_exit_group()`，整组标 DEAD。
+- 任务超时看门狗 12000 → 60000 tick（chrome 初始化在本机要 100s+，120s 会误杀）。

@@ -102,6 +102,7 @@ typedef struct {
     uint64_t futex_addr;        /* [N2.2] 正在等哪个用户地址 */
     uint32_t futex_waiting;     /* [N2.2] 1 = 阻塞在 futex */
     uint64_t dbg_nr;            /* [N6] 最后进入的 Linux syscall 号（超时快照用） */
+    uint64_t dbg_rip;           /* [N6] 最近一次被时钟打断时的用户态 RIP */
 
     /* [M7] fork / wait */
     uint32_t parent_pid;        /* fork 出来的子进程记父进程；0xFFFFFFFF = 无父进程 */
@@ -375,6 +376,7 @@ void task_kill_all(void);   /* [N6] 整批收掉当前任务并回 shell（noret
 
 /* sys_exit：把当前任务标成 DEAD，然后切到下一个任务（不返回）。 */
 void task_exit(int code) __attribute__((noreturn));
+void task_exit_group(int code) __attribute__((noreturn));   /* [N6] 整组退出 */
 
 /* 用户态异常：杀掉当前任务、切到下一个（不返回）。CPU/内核自己的异常不走这里。 */
 void task_fault(struct regs *r) __attribute__((noreturn));

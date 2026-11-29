@@ -1758,6 +1758,7 @@ static int run_chrome(int do_run){
     task_watchdog_set(0);
     syscall64_set_linux_abi(0);
     task_dbg_dump();
+    syscall64_event_stats();
 
     t = task_lookup((uint32_t)pid);
     sh_print(SH_PLAIN, "  after run         : state=");
