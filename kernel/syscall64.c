@@ -2029,6 +2029,18 @@ static int lx_pipe_write(int slot, const uint8_t *buf, uint32_t len)
             p->count += n;
             ++g_pipe_w;
             g_pipe_wb += n;
+            if (g_pipe_w <= 4u) {
+                /* [N6] 只写 1 次的 pipe 是谁写的：pid + 首字节。 */
+                sh_print(SH_PLAIN, "  [pipe wr] pid=");
+                sh_print_u32(SH_PLAIN, task_current_pid());
+                sh_print(SH_PLAIN, " slot=");
+                sh_print_u32(SH_PLAIN, (uint32_t)slot);
+                sh_print(SH_PLAIN, " n=");
+                sh_print_u32(SH_PLAIN, n);
+                sh_print(SH_PLAIN, " b0=");
+                sh_print_u32(SH_PLAIN, (uint32_t)buf[0]);
+                sh_newline();
+            }
             return (int)n;
         }
         lx_idle_tick();

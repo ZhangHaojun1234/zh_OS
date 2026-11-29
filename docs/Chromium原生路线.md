@@ -1272,3 +1272,22 @@ exit=-2 不是 chrome 的退出码，是 task.c 里 12000 tick 超时看门狗�
 - 说明一下这条的含义：**这次不是野指针，是栈真的往下走了 16MB**，而那块写法是 PartitionAlloc 的分配路径，看起来是"分配失败 → 重试/递归"把栈吃穿了，值得留意。
 - 新增 IPC 计数：`[ipc] pipe w/r=1/0 bytes=1/0 sp w/r=0/0 bytes=0/0`。即：整轮启动只往 pipe 写了 **1 次、1 字节**，没人读；socketpair（zygote/IPC 主通道）**一次都没用过**。这基本坐实了"renderer/utility 那条 IPC 通道没建起来"。
 - 一并确认：`tfd_new=0`（不用 timerfd）、`ep_add=7`、`epoll_in=40 hit=11 timeout=24`。
+
+## 批次 18（2026-11-29）：两条线一起打
+
+**线 1：那根 pipe 的 1 字节是谁写的** —— 加了 [pipe wr] 打点（pid / slot / 字节数 / 首字节），实测：
+
+```
+[pipe wr] pid=1 slot=1 n=1 b0=33
+```
+
+就是 chrome 主线程（pid1）自己往 pipe（slot 1）写了 1 个字节 `0x33`（'3'），之后再没人写、也没人读。它更像一个自唤醒字节，不是 IPC 负载。
+
+**线 2：多进程（去 --single-process、保留 --no-zygote）** —— 这轮**没有再出现 ld.so 的 `elf_machine_rela_relative` 断言**（说明绕开 zygote、直接 exec 子进程这条路径本身是通的），确实起了子进程 `pid=16`，但它和主进程随后都死在 int3 型陷阱上：
+
+- `pid=16 vector=13 rip=0x48703d27`，rbp 链 `0x48703d39 → 0x43061271 → 0x44b3049f → 0x424410bd …`
+- `pid=1 vector=13 rip=0x42d48518`（还是那块 `int3;ud2` 填充，rbp 链 `0x42d47aa2 → 0x42d47725 → 0x42d4e984 …`）
+
+**顺带发现一个内核侧的解释**：int3 在 ring3 本该是 vector 3（#BP），我们却看到 vector **13**（#GP）——说明 IDT 里 3 号门（#BP）的 DPL 不是 3，ring3 的 int3 直接升级成 #GP。这不影响"chrome 自己 CHECK 失败"的判断，但以后打点会一直显示 13，别被误导。
+
+**结论**：多进程路线的 zygote 老账（ld.so 断言）绕过去了，但子进程还在更早的 CHECK 上挂；单进程路线仍是最远的一条（能到浏览器初始化 137s）。因此默认参数**回退到 `--single-process --no-zygote`**，多进程只留作实验。
