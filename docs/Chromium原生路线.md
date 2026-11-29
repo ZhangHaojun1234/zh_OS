@@ -1471,3 +1471,42 @@ ABSTIME 时 `expire_tick = value`（与 `clock_gettime` 同刻度），否则维
 其余线程都在 epoll/futex。下一步要查的就是这 1 个字节的读者是谁：
 在 `[pipe wr]` 里补上 fd 号、在 `[pwait]` 里补上 slot 号，两边一对就知道是
 "写错了槽位"还是"读者根本没被创建"。
+
+---
+
+## 批次 23（2026-11-29 夜）：ppoll 不是主线程，那一字节也不在它的管子里
+
+**1. 补上 fd/slot 后，两个猜测同时被否掉**
+
+`[pipe wr]` 现在带 fd 号，`[pwait]` 现在带 pipe 槽位号。实测：
+
+```
+[pwait] nfds=2 inf=1 | fd=10 pipeR slot=0 n=0 rd=1 wr=1 e=1 r=0 | fd=9 spW slot=0 e=1 r=0
+[pipe wr] pid=17 fd=13 slot=1 n=1 b0=33
+```
+
+- 那个 ppoll 盯的是 **slot 0** 的 pipe 和 **slot 0** 的 socketpair；
+- 那 1 个字节写进的是 **slot 1**（fd 13），跟它无关。
+  → “写错槽位”不成立，`lx_pipe_idx` 的映射是对的。
+
+**2. 更重要的更正：一直被我当成“主线程”的那个 ppoll，本来就是永久等待**
+
+`fd=9` 是 socketpair 的**写端**、`fd=10` 是 pipe 读端、两个都挂 `POLLIN`、`timeout=-1`，
+这正是 `content/browser/sandbox_ipc_linux.cc` 的 `SandboxIPCHandler::Run()`：
+它天生就是“永远等渲染进程来消息”的线程。zh_OS 里所有线程共享同一个 tgid，
+`[wd]` 打的 `pid=1` 是**进程号**不是线程号，所以我之前“主线程卡在 ppoll”的判断是错的。
+
+**3. 于是“谁卡住了”要重新回答**
+
+`[stuck]` 的 28 行里没有一个可运行态：`pid=2` 在 `poll(nfds=2)`，7 个在 `epoll_wait`，
+18 个在 `futex`。也就是说 chrome 完成了能做的初始化，然后**整个事件图静止**：
+没有待处理任务、没有挂起的定时器（`tfd_new=0`，`epoll timeout` 也停在 29 不再涨）。
+
+这就是“在等一个永远不会来的 IPC 回复”的形态，而不是某个 syscall 实现错误。
+
+**4. 本批还附带确认：早期闪崩是间歇性的**
+
+同一个 ISO 连跑两次，第一次 `elf cr` 在加载完 `libatk-bridge` 后
+`vector=14 #PF cr2=0x0 rip=0x600a2fd0`（libc 里空指针），`t_run_end=5115` 就结束了；
+重跑则正常走到上面的静止态。这类“run-to-run 行为漂移”后面必须在结论里留出余量，
+不能把单次崩点当唯一现场。
