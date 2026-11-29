@@ -56,4 +56,7 @@ void syscall64_file_test(void);
 /* `syscall64memfd` 命令：匿名文件 memfd_create + 标准 fd 读写。 */
 void syscall64_memfd_test(void);
 
+/* [N6] fork 后给复制过去的 socketpair fd 补引用计数（fs/file 层不管端点语义）。 */
+void lx_sp_retain_table(void *tab, int n);
+
 #endif /* ZH_OS_SYSCALL64_H */

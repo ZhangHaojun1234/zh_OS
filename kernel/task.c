@@ -306,7 +306,7 @@ int task_create(const char *name, uint64_t entry, uint64_t user_sp)
         return -1;
     }
 
-    for (i = 0u; i < TASK_MAX; ++i) {
+    for (i = 1u; i < TASK_MAX; ++i) {
         if (g_tasks[i].state == TASK_FREE) {
             break;
         }
@@ -378,7 +378,7 @@ int task_create_va(const char *name)
         return -1;
     }
 
-    for (i = 0u; i < TASK_MAX; ++i) {
+    for (i = 1u; i < TASK_MAX; ++i) {
         if (g_tasks[i].state == TASK_FREE) {
             break;
         }
@@ -626,7 +626,7 @@ static int task_create_elf_common(const char *name, const uint8_t *blob, uint64_
         return -1;
     }
 
-    for (i = 0u; i < TASK_MAX; ++i) {
+    for (i = 1u; i < TASK_MAX; ++i) {
         if (g_tasks[i].state == TASK_FREE) {
             break;
         }
@@ -807,8 +807,13 @@ int task_create_elf_node(const char *name, ramfs_node_t *main_node,
     uint8_t *ks;
     uint64_t stack_top_pa = 0u;
     uint64_t k;
-    const uint64_t stack_top_va = VMM_USER_BASE + VMM_USER_ARENA_SPAN;
-    const uint64_t interp_base = VMM_USER_BASE + 0x3F000000u;
+    /* [N6] 栈和解释器都不能放在 mmap 会分配的地方：匿名/文件 mmap 从
+     * VMM_USER_HEAP_BASE(0x60000000) 往上长，1GB arena 顶（0x7FFFF000）本来是
+     * 栈顶，chrome 映射几百 MB 库之后正好把栈踩掉 —— 表现是随机 CHECK/野指针
+     * （pid1 停在 0x449fb977 的 lock decl (%rax)）。栈改到堆区正下方，
+     * 解释器改到 0x4E000000（chrome 镜像最高 0x4D112DC8，堆区 0x60000000）。 */
+    const uint64_t stack_top_va = VMM_USER_HEAP_BASE;
+    const uint64_t interp_base = VMM_USER_BASE + 0x0E000000u;
 
     if (!g_inited && task_init() != 0) {
         return -1;
@@ -818,7 +823,7 @@ int task_create_elf_node(const char *name, ramfs_node_t *main_node,
         return -1;
     }
 
-    for (i = 0u; i < TASK_MAX; ++i) {
+    for (i = 1u; i < TASK_MAX; ++i) {
         if (g_tasks[i].state == TASK_FREE) {
             break;
         }
@@ -1027,7 +1032,7 @@ int task_fork_current(struct regs *r)
         return -1;
     }
 
-    for (i = 0u; i < TASK_MAX; ++i) {
+    for (i = 1u; i < TASK_MAX; ++i) {
         if (g_tasks[i].state == TASK_FREE) {
             break;
         }
@@ -1096,6 +1101,7 @@ int task_fork_current(struct regs *r)
     child->fds = child->fd_storage;       /* [N2.4] fork 不共享 fd 表，只复制内容 */
     child->sig_handler = child->sig_handler_storage;
     file_table_clone(child->fds, parent->fds, ZH_MAX_FDS);
+    lx_sp_retain_table(child->fds, ZH_MAX_FDS);   /* [N6] socketpair 端点多一份引用 */
 
     /* [ADD] M18：信号相关状态。handler 表继承，Linux 的 fork 也一样，除非 handler 是
      * exec 之后装的；pending 清空，没送出去的信号是投给父进程的，不该跟着复制；
@@ -1175,7 +1181,7 @@ int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
     }
     parent = &g_tasks[g_current];
 
-    for (i = 0u; i < TASK_MAX; ++i) {
+    for (i = 1u; i < TASK_MAX; ++i) {
         if (g_tasks[i].state == TASK_FREE) {
             break;
         }
@@ -1285,11 +1291,11 @@ int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
  */
 static int user_word_ok(uint64_t addr)
 {
-    uint64_t low_end = VMM_USER_BASE + VMM_USER_SPAN;
     uint64_t heap_end = VMM_USER_HEAP_BASE + VMM_USER_HEAP_SPAN;
 
+    (void)heap_end;
     /* libc 的 futex 常落在匿名堆窗口，不只看主窗口。 */
-    if (addr >= VMM_USER_BASE && addr + 4u <= low_end) {
+    if (addr >= VMM_USER_BASE && addr + 4u <= VMM_USER_BASE + VMM_USER_ARENA_SPAN) {
         return 1;
     }
     if (addr >= VMM_USER_HEAP_BASE && addr + 4u <= heap_end) {
@@ -1747,6 +1753,7 @@ static uint64_t build_execve_stack(uint64_t stack_pa, uint64_t stack_va,
 /* [N5.3] 真正的 Linux execve：主 ELF + PT_INTERP 都装进新空间，
  * 铺 auxv，从 ld.so 入口起跑。旧映像在换 CR3 之后回收。 */
 int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
+                            struct ramfs_node *src_node,
                             elf_image_t *img, char *const *argv, uint32_t argc,
                             char *const *envp, uint32_t envc)
 {
@@ -1775,7 +1782,13 @@ int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
         err("execve: no stack frame");
         return -1;
     }
-    stack_va = VMM_USER_BASE + VMM_USER_SPAN - VMM_PAGE_SIZE;
+    /* [N6] 节点装载的镜像可能大到 216MB（chrome），铺到 0x4Cxxxxxx，
+     * 而老的栈顶 0x43FFF000 正好落在它的只读段里 —— 一 push 就写保护错
+     * （cr2=0x43fff04 err=7）。小镜像仍留在 64MB 窗口顶，大镜像把初始栈
+     * 搬到 1GB arena 顶端，那上面没有任何 PT_LOAD 覆盖。 */
+    stack_va = (src_node != (struct ramfs_node *)0)
+                   ? (VMM_USER_HEAP_BASE - 16u * VMM_PAGE_SIZE)
+                   : (VMM_USER_BASE + VMM_USER_SPAN - VMM_PAGE_SIZE);
     if (vmm_map_4k(&ns, stack_va, stack_pa, 1) != 0) {
         err("execve: stack map failed");
         return -1;
@@ -1790,20 +1803,56 @@ int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
             return -1;
         }
     }
-    if (elf_load_into(&ns, blob, size, img) != 0) {
+    if (src_node != (struct ramfs_node *)0) {
+        /* [N6] 直接按节点懒映射装载：chrome 216MB，execve 缓冲只有 64KB。 */
+        if (elf_load_node(&ns, src_node, VMM_USER_BASE, img) != 0) {
+            err("execve: main ELF load failed");
+            plain(elf_last_error());
+            return -1;
+        }
+    } else if (elf_load_into(&ns, blob, size, img) != 0) {
         err("execve: main ELF load failed");
         plain(elf_last_error());
         return -1;
     }
     if (img->has_interp != 0u) {
         elf_image_t interp_img;
-        if (ramfs_read_file(img->interp, s_interp_blob,
+        if (src_node != (struct ramfs_node *)0) {
+            /* [N6] 装 chrome 时解释器不能放 0x40300000：chrome 的第一个 PT_LOAD
+             * 铺满 0x40000000..0x4202b000，ld.so 落进去会把主镜像的页抢走
+             * （实测 ld.so 读到垃圾 GOT，cr2=0xa）。chrome 镜像最高到
+             * 0x4D112DC8，解释器放到 0x4E000000，正好在堆区 0x60000000 之下。 */
+            uint64_t ibase = VMM_USER_BASE + 0x0E000000u;
+            struct ramfs_node *inode = ramfs_lookup(img->interp);
+            uint64_t igot = 0u;
+
+            /* [N6] ld.so 自己只有 ~250KB，走"整体读进 blob + elf_load_at"这条路，
+             * 而不是 elf_load_node。原因：elf_load_node 只登记文件 VMA、不做
+             * 重定位，而 zh_OS 的 ld.so 是内核用 apply_dynamic 预先重定位好的
+             * （DT_RELR 13 处 / IRELATIVE 1 处），跳过这一步 ld.so 会在
+             * elf_get_dynamic_info 之后拿着 0x2 当指针写（cr2=0xa）。 */
+            if (inode == (struct ramfs_node *)0 || inode->type != RAMFS_FILE ||
+                inode->size == 0u || inode->size > (uint64_t)sizeof(s_interp_blob) ||
+                ramfs_node_read_at(inode, 0u, s_interp_blob, inode->size, &igot) !=
+                    RAMFS_OK ||
+                igot != inode->size) {
+                err("execve: interpreter missing");
+                plain(img->interp);
+                return -1;
+            }
+            interp_size = igot;
+            if (elf_load_at(&ns, s_interp_blob, interp_size, ibase, 1,
+                            &interp_img) != 0) {
+                err("execve: interpreter load failed");
+                plain(elf_last_error());
+                return -1;
+            }
+        } else if (ramfs_read_file(img->interp, s_interp_blob,
                             (uint64_t)sizeof(s_interp_blob), &interp_size) != RAMFS_OK) {
             err("execve: interpreter missing");
             plain(img->interp);
             return -1;
-        }
-        if (elf_load_at(&ns, s_interp_blob, interp_size,
+        } else if (elf_load_at(&ns, s_interp_blob, interp_size,
                         VMM_USER_BASE + 0x300000u, 1, &interp_img) != 0) {
             err("execve: interpreter load failed");
             plain(elf_last_error());
@@ -1917,13 +1966,34 @@ int vmm_current_space(vmm_space_t *out)
 /* [N3] mmap/brk 要改 heap_top，不能改副本。 */
 vmm_space_t *vmm_current_space_ptr(void)
 {
+    uint32_t i;
+    uint32_t tg;
+
     if (g_current < 0 || g_current >= (int)TASK_MAX) {
         return (vmm_space_t *)0;
     }
-    if (!g_tasks[g_current].space_ready || g_tasks[g_current].space.pml4_pa == 0u) {
-        return (vmm_space_t *)0;
+    if (g_tasks[g_current].space_ready) {
+        if (g_tasks[g_current].space.pml4_pa == 0u) {
+            return (vmm_space_t *)0;
+        }
+        return &g_tasks[g_current].space;
     }
-    return &g_tasks[g_current].space;
+    /* [N6] clone(CLONE_VM) 出来的线程自己没有页表（space_ready=0，只借用 CR3）。
+     * 之前这里直接返回 0，线程第一次写自己的栈就缺页失败 -> vector=14 死掉。
+     * 先按 tgid 找拥有者，找不到再按 cr3 兜底。 */
+    tg = g_tasks[g_current].tgid;
+    if (tg < (uint32_t)TASK_MAX && tg != (uint32_t)g_current &&
+        g_tasks[tg].space_ready && g_tasks[tg].space.pml4_pa != 0u) {
+        return &g_tasks[tg].space;
+    }
+    for (i = 1u; i < (uint32_t)TASK_MAX; ++i) {
+        if (g_tasks[i].state != TASK_FREE && g_tasks[i].space_ready &&
+            g_tasks[i].space.pml4_pa != 0u &&
+            g_tasks[i].cr3 == g_tasks[g_current].cr3) {
+            return &g_tasks[i].space;
+        }
+    }
+    return (vmm_space_t *)0;
 }
 
 uint64_t task_user_window_current(void)
@@ -2273,19 +2343,32 @@ void task_fault(struct regs *r)
      * [N5.5 修] 这两处曾经只按"地址落在用户区"就解引用，用户区里并没有全映射，
      * 8MB 线程栈的崩溃点就能把 rbp 指到没映射的页上，于是内核自己 #PF、整机 panic。
      * 打印诊断信息不值得把机器打死：先查页表，映射了才读。
+     * [N6] 另外线程的 cur->space 是空的，要用 vmm_current_space_ptr() 找拥有者。
      */
-    if (r->rbp >= VMM_USER_BASE && r->rbp + 16u < VMM_USER_BASE + VMM_USER_SPAN &&
-        vmm_probe(&cur->space, r->rbp) != 0u &&
-        vmm_probe(&cur->space, r->rbp + 8u) != 0u) {
-        sh_print(SH_ERR, " [rbp]=");
-        show_hex64(*(uint64_t *)(uintptr_t)r->rbp);
-        sh_print(SH_ERR, " [rbp+8]=");
-        show_hex64(*(uint64_t *)(uintptr_t)(r->rbp + 8u));
-    }
-    if (r->rsp >= VMM_USER_BASE && r->rsp < VMM_USER_BASE + VMM_USER_SPAN &&
-        vmm_probe(&cur->space, r->rsp) != 0u) {
-        sh_print(SH_ERR, " ret=");
-        show_hex64(*(uint64_t *)(uintptr_t)r->rsp);
+    {
+        vmm_space_t *dsp = vmm_current_space_ptr();
+        if (dsp != (vmm_space_t *)0 &&
+            vmm_probe(dsp, r->rbp) != 0u &&
+            vmm_probe(dsp, r->rbp + 8u) != 0u) {
+            sh_print(SH_ERR, " [rbp]=");
+            show_hex64(*(uint64_t *)(uintptr_t)r->rbp);
+            sh_print(SH_ERR, " [rbp+8]=");
+            show_hex64(*(uint64_t *)(uintptr_t)(r->rbp + 8u));
+        }
+        if (dsp != (vmm_space_t *)0 && vmm_probe(dsp, r->rsp) != 0u) {
+            sh_print(SH_ERR, " ret=");
+            show_hex64(*(uint64_t *)(uintptr_t)r->rsp);
+        }
+        /* [N6] 栈上一排返回地址：CHECK/int3 不打印信息时靠它反查调用者。 */
+        if (dsp != (vmm_space_t *)0 && vmm_probe(dsp, r->rsp) != 0u &&
+            vmm_probe(dsp, r->rsp + 40u) != 0u) {
+            uint32_t k;
+            sh_print(SH_ERR, " [stk]");
+            for (k = 0u; k < 6u; ++k) {
+                sh_print(SH_ERR, " ");
+                show_hex64(*(uint64_t *)(uintptr_t)(r->rsp + (uint64_t)k * 8u));
+            }
+        }
     }
     if (r->vector == 14u) {
         sh_print(SH_ERR, " cr2=");

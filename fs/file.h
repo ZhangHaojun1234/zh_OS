@@ -26,6 +26,9 @@
 #define ZH_DEV_NULL    1u
 #define ZH_DEV_ZERO    2u
 #define ZH_DEV_URANDOM 3u
+#define ZH_DEV_CONSOLE 4u   /* [N6] fd 0/1/2 的控制台：写走 shell 打印，读回 EOF */
+#define ZH_DEV_PROCDIR 5u   /* [N6] 合成 /proc/ 目录 fd（getdents 只回 "." ".." "self"） */
+#define ZH_DEV_PROCFD  6u   /* [N6] 合成 /proc/self/fd 目录 fd（getdents 只回 "." ".."） */
 
 typedef struct {
     uint32_t used;        /* 0 = 这个 fd 空闲 */

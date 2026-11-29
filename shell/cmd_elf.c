@@ -1493,6 +1493,7 @@ static int run_dy2(void)
  * stdout 然后自己退出，正好是 N6 验收要看的那条路径。 */
 static const char *const g_chrome_argv[] = {
     "--no-sandbox",
+    "--single-process",
     "--dump-dom",
     "data:text/html,<h1>zh_OS</h1>",
 };
@@ -1732,7 +1733,7 @@ static int run_chrome(int do_run){
      * 卡在哪个等待上（futex / epoll / read / clone）。 */
     syscall64_set_verbose(0);   /* 关掉逐条 mmap/open 打印：它会把启动拖慢一个数量级 */
     vmm_fault_dbg_set(0);       /* [N6] 缺页取证打印会拖慢一个数量级；要查缺页再改 1 */
-    syscall64_set_trace(1);
+    syscall64_set_trace(0);   /* [N6] 关 trace：chrome 自己的 FATAL 才留得住 */
     syscall64_set_linux_abi(1);
     task_watchdog_set(1);
     syscall64_idle_watchdog_set(1);

@@ -233,8 +233,11 @@ int task_exec_current_argv(struct regs *r, const uint8_t *blob, uint64_t size,
                            elf_image_t *img, char *const *argv, uint32_t argc);
 
 /* [N5.3] Linux execve 的内核侧实现：真正的初始栈 + PT_INTERP 装载。
- * 成功时不返回，r 已被改成新程序入口；失败返回 -1，旧映像保持不动。 */
+ * 成功时不返回，r 已被改成新程序入口；失败返回 -1，旧映像保持不动。
+ * [N6] src_node 非空时忽略 blob，直接从 pakfs 节点按需读页装载（chrome 216MB
+ * 塞不进 64KB 的 execve 缓冲，zygote 的 execve 全走这一条）。 */
 int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
+                            struct ramfs_node *src_node,
                             elf_image_t *img, char *const *argv, uint32_t argc,
                             char *const *envp, uint32_t envc);
 

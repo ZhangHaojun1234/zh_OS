@@ -29,6 +29,15 @@ void file_table_init(zfile_t *tab, int n)
         tab[i].node = (void *)0;
         tab[i].off = 0u;
     }
+    /* [N6] 0/1/2 按 Linux 习惯先占住：控制台设备。
+     * 之前表里是空的，第一个 open 就拿到 fd 0，Chromium 的 fcntl(2,F_DUPFD)
+     * / dup2 / poll 全按 EBADF 走；而且 read(0) 的 EOF 规则要跟 open 抢号。 */
+    for (i = 0; i < n && i < 3; ++i) {
+        tab[i].used = 1u;
+        tab[i].kind = ZH_FD_DEV;
+        tab[i].node = (void *)(uintptr_t)ZH_DEV_CONSOLE;
+        tab[i].off = 0u;
+    }
 }
 
 void file_table_clone(zfile_t *dst, const zfile_t *src, int n)

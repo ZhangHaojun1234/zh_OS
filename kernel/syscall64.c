@@ -108,6 +108,7 @@ extern uint64_t syscall_user_rsp;   /* [N5.4d] syscall64_entry.asm 里定义的�
 #define LX_SYS_FACCESSAT2 439u
 #define LX_SYS_PIPE2 293u
 #define LX_SYS_GETTID 186u
+#define LX_SYS_SETPRIORITY 141u   /* [N6] chrome 启动时给自己调优先级，接受即可 */
 /* [N5.4a] BSD socket 调用号（Linux x86_64） */
 #define LX_SYS_SOCKET     41u
 #define LX_SYS_CONNECT    42u
@@ -184,6 +185,7 @@ static int g_lx_trace_on;
  * 号，几乎零成本；逐条打印要写 VGA，加载 44 个库（每个库 3 个 mmap）时
  * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
 static int g_lx_verbose;
+static uint32_t g_fm_lines;   /* [N6] [fm] 只打前 40 条，防止刷屏 */
 static int g_fstat_lines;      /* [N6] fstat 取证行的上限计数器 */
 /* [N6] mmap 预拷贝的 64KB 中转缓冲（16 页一批，一次 ATA 读填满） */
 static uint8_t g_mmap_pre[16u * 4096u];
@@ -202,6 +204,11 @@ void syscall64_set_trace(int on)
 {
     g_lx_trace_on = on;
     if (on != 0) {
+        g_lx_trace_pos = 0u;
+        g_lx_trace_count = 0u;
+    } else {
+        /* [N6] 关掉 trace 时把环形缓冲也清空：否则看门狗还会把上一次的
+         * 陈旧记录打 20 行出来，把 VGA 上真正的 FATAL 信息顶出屏幕。 */
         g_lx_trace_pos = 0u;
         g_lx_trace_count = 0u;
     }
@@ -751,6 +758,19 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         if (va == 0u) {
             return (uint64_t)-1;
         }
+        /* [N6] 每个文件映射打一行（chrome 只加载几十个 .so，日志可接受）。
+         * 崩溃时只有 RIP 落在 0x60xxxxxx 这种堆区地址，没这条就不知道
+         * 到底跑进了哪个库。只打前 40 条，避免刷屏把 VGA 顶掉。 */
+        if (g_fm_lines < 40u) {
+            ++g_fm_lines;
+            sh_print(SH_PLAIN, "  [fm] ");
+            sh_print(SH_PLAIN, node->name);
+            sh_print(SH_PLAIN, " va=");
+            sh_print_u32(SH_PLAIN, (uint32_t)va);
+            sh_print(SH_PLAIN, " len=");
+            sh_print_u32(SH_PLAIN, (uint32_t)len);
+            sh_newline();
+        }
         /* [N6] 大文件映射取证：chrome 会 mmap 上百 MB 的文件，预拷贝是逐页读盘，
          * 打一行就能看出卡在哪一次、还剩多少物理帧。 */
         if (len >= (4u << 20)) {
@@ -927,9 +947,18 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     int fd;
     (void)mode;
 
-    if (tab == (zfile_t *)0 ||
-        ((uint32_t)dirfd != LX_AT_FDCWD32 && dirfd != 0u)) {
+    if (tab == (zfile_t *)0) {
         return (uint64_t)-1;
+    }
+    if ((uint32_t)dirfd != LX_AT_FDCWD32 && dirfd != 0u) {
+        void *dn = (void *)0;
+        /* [N6] 只额外认一个相对目录：/proc/ 的 fd（chrome 的
+         * openat(proc_fd, "self/fd/", O_DIRECTORY) 就是这条路）。 */
+        if (dirfd >= (uint64_t)ZH_MAX_FDS ||
+            file_fd_kind(tab, ZH_MAX_FDS, (int)dirfd, &dn) != ZH_FD_DEV ||
+            (uint32_t)(uintptr_t)dn != ZH_DEV_PROCDIR) {
+            return (uint64_t)-1;
+        }
     }
     if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
         return (uint64_t)-1;
@@ -940,6 +969,18 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     }
     if (lx_str_eq(path, "/proc/self/maps")) {
         return linux_proc_maps_fd(tab);
+    }
+    /* [N6] 合成 /proc 目录：Chromium 的 ProcUtil::HasOpenDirectory() 在 zygote
+     * 子进程里 open("/proc/") 再 openat(fd, "self/fd/") 然后 readdir。以前这里
+     * 一律失败，PCHECK 直接把它打死：Check failed: . : Operation not permitted (1)。 */
+    if (lx_str_eq(path, "/proc") || lx_str_eq(path, "/proc/")) {
+        int df = file_alloc_dev(tab, ZH_MAX_FDS, ZH_DEV_PROCDIR);
+        return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
+    }
+    if (lx_str_eq(path, "/proc/self/fd") || lx_str_eq(path, "/proc/self/fd/") ||
+        lx_str_eq(path, "self/fd/") || lx_str_eq(path, "self/fd")) {
+        int df = file_alloc_dev(tab, ZH_MAX_FDS, ZH_DEV_PROCFD);
+        return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
     }
 
     /* [N6] 伪设备：Chromium 启动第一件事就是打开 /dev/null，再把共享内存放 /dev/shm。
@@ -1335,6 +1376,48 @@ static uint64_t linux_getdents64(uint64_t fd, uint64_t buf_ptr, uint64_t count)
         tab[fd].node == (void *)0 || count == 0u) {
         return (uint64_t)-1;
     }
+    if (tab[fd].kind == ZH_FD_DEV) {
+        /* [N6] 合成 /proc 目录：只回 "." 和 ".."（/proc 再加 "self"）。
+         * HasOpenDirectory 会跳过这两个，于是"没有打开的目录 fd"成立、
+         * CountOpenFds 得到 0，Chromium 的 PCHECK 就不会再炸。 */
+        uint32_t dev = (uint32_t)(uintptr_t)tab[fd].node;
+        uint64_t start = tab[fd].off;
+        uint64_t produced = 0u;
+
+        if (dev == ZH_DEV_PROCDIR || dev == ZH_DEV_PROCFD) {
+            static const char *const names[3] = { ".", "..", "self" };
+            uint32_t nn = (dev == ZH_DEV_PROCDIR) ? 3u : 2u;
+            uint32_t k;
+
+            for (k = (uint32_t)start; k < nn; ++k) {
+                uint32_t nl = 0u;
+                while (names[k][nl] != '\0') ++nl;
+                reclen = (uint32_t)((19u + nl + 7u) & ~7u);
+                if (written + reclen > count) {
+                    break;
+                }
+                for (i = 0u; i < sizeof(ent); ++i) {
+                    ((uint8_t *)&ent)[i] = 0u;
+                }
+                ent.ino = (uint64_t)(k + 1u);
+                ent.off = (int64_t)(k + 1u);
+                ent.reclen = (uint16_t)reclen;
+                ent.type = 4u;
+                for (i = 0u; i < nl; ++i) {
+                    ent.name[i] = (uint8_t)names[k][i];
+                }
+                if (syscall_copy_to_user(buf_ptr + written, (const uint8_t *)&ent,
+                                         reclen) != 0) {
+                    return (uint64_t)-1;
+                }
+                written += reclen;
+                tab[fd].off = (uint64_t)(k + 1u);
+                produced = 1u;
+            }
+            (void)produced;
+            return written;
+        }
+    }
     dir = (ramfs_node_t *)tab[fd].node;
     if (dir->type != RAMFS_DIR) {
         return (uint64_t)-1;
@@ -1478,24 +1561,35 @@ static uint64_t linux_execve(struct regs *r, uint64_t path_ptr,
         envn < 0) {
         return (uint64_t)-1;
     }
-    if (ramfs_read_file(path, g_execve_buf, LX_EXEC_MAX_BYTES, &len) != RAMFS_OK) {
-        return (uint64_t)-1;
+    {
+        /* [N6] execve 的镜像来自 pakfs（磁盘镜像），node->data 是空的；
+         * ramfs_read_file 逐字节 memcpy(node->data)，对 pak 节点只会读到垃圾。
+         * chrome 的 zygote 因此报 "not an ELF file (bad magic)"。
+         * chrome 又有 216MB，64KB 的 execve 缓冲装不下 —— 直接把节点交给
+         * task 层走 elf_load_node 懒映射，一个字节都不用预读。 */
+        ramfs_node_t *xn = ramfs_lookup(path);
+
+        if (xn == (ramfs_node_t *)0 || xn->type != RAMFS_FILE) {
+            return (uint64_t)-1;
+        }
+        if (task_exec_verbose_enabled()) {
+            sh_print(SH_PLAIN, "[kernel] execve path=");
+            sh_print(SH_PLAIN, path);
+            sh_print(SH_PLAIN, " size=");
+            sh_print_u32(SH_PLAIN, (uint32_t)xn->size);
+            sh_print(SH_PLAIN, " argc=");
+            sh_print_u32(SH_PLAIN, (uint32_t)argn);
+            sh_print(SH_PLAIN, " argv0=");
+            sh_print(SH_PLAIN, (argn > 0) ? g_execve_argv[0] : "(none)");
+            sh_newline();
+        }
+        if (task_exec_current_linux(r, (const uint8_t *)0, 0u, xn, &img,
+                                    g_execve_argv, (uint32_t)argn,
+                                    g_execve_envp, (uint32_t)envn) != 0) {
+            return (uint64_t)-1;
+        }
+        return 0u;
     }
-    if (task_exec_verbose_enabled()) {
-        sh_print(SH_PLAIN, "[kernel] execve path=");
-        sh_print(SH_PLAIN, path);
-        sh_print(SH_PLAIN, " argc=");
-        sh_print_u32(SH_PLAIN, (uint32_t)argn);
-        sh_print(SH_PLAIN, " argv0=");
-        sh_print(SH_PLAIN, (argn > 0) ? g_execve_argv[0] : "(none)");
-        sh_newline();
-    }
-    if (task_exec_current_linux(r, g_execve_buf, len, &img,
-                                g_execve_argv, (uint32_t)argn,
-                                g_execve_envp, (uint32_t)envn) != 0) {
-        return (uint64_t)-1;
-    }
-    return 0u;
 }
 
 /* [N5.4a] BSD socket 一组。底层是 drivers/http.c 的同步 TCP，单链路，
@@ -1676,11 +1770,22 @@ static uint64_t linux_recvfrom(uint64_t fd, uint64_t buf, uint64_t len,
     return (uint64_t)(uint32_t)n;
 }
 
+/* [N6] socketpair 的实现在文件后段，shutdown 要提前用到这两个。 */
+static int lx_sp_idx(zfile_t *tab, int fd, int *ep);
+static void lx_sp_shutdown(int slot, int ep, int how);
+
 static uint64_t linux_shutdown(uint64_t fd, uint64_t how)
 {
-    int id = lx_sock_id_from_fd(fd);
+    int id;
+    int ep = 0;
+    int slot;
 
-    (void)how;
+    slot = lx_sp_idx(task_current_fds(), (int)fd, &ep);
+    if (slot >= 0) {
+        lx_sp_shutdown(slot, ep, (int)how);
+        return 0u;
+    }
+    id = lx_sock_id_from_fd(fd);
     if (id < 0) {
         return (uint64_t)-9;
     }
@@ -1912,10 +2017,20 @@ static void lx_pipe_close_one(int slot, int end)
  * 对端全关时读到 EOF，写返回 EPIPE。 */
 #define LX_MAX_SP    8
 #define LX_SP_BYTES  4096u
+/* [N6] read() 返回 0 的取证计数器（收尾清理）。 */
+static uint32_t g_rd0_dbg;
+/* [N6] 每个任务最后一次进的 Linux 系统调用号，看门狗杀任务前打印。 */
+static uint32_t g_task_last_nr[64];
+/* [N6] 每个任务最近 8 个系统调用号（环形）。崩溃时看门狗只打得出"最后停在哪个号"，
+ * 有这一段就能看出"崩之前连续调了哪几个"，chrome 的 abort 现场全靠它。 */
+static uint32_t g_task_nr_ring[64][8];
+static uint32_t g_task_nr_pos[64];
 
 typedef struct {
     int used;
     int closed[2];
+    int rd_shut[2];      /* [N6] shutdown(SHUT_RD)：本端不再收，read 直接 EOF */
+    int nref[2];         /* [N6] 这个端点还被几个 fd 引用（dup/fork 后再 close 不能算 EOF） */
     uint32_t head[2];
     uint32_t tail[2];
     uint32_t count[2];
@@ -1964,6 +2079,9 @@ static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
             s->count[dir] -= n;
             return (int)n;
         }
+        if (s->rd_shut[ep] != 0) {
+            return 0;                  /* shutdown(SHUT_RD)：本端不再收 */
+        }
         if (s->closed[dir] != 0) {
             return 0;                  /* 对端关了：EOF */
         }
@@ -1997,15 +2115,220 @@ static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
     }
 }
 
+/* [N6] sendmsg / recvmsg：Chromium 的 zygote 通信全部走 SOCK_SEQPACKET socketpair，
+ * 第一条就是 base::UnixDomainSocket::SendMsg()。以前这里一律 ENOSYS，浏览器当场
+ * FATAL "Cannot communicate with zygote"。先把 iovec 收成连续缓冲再交给 lx_sp_*，
+ * SCM_RIGHTS（fd 传递）暂不处理 —— 启动阶段的 getSandboxStatus 用不到。 */
+struct lx_iovec {
+    void    *iov_base;
+    uint64_t iov_len;
+};
+struct lx_msghdr {
+    void           *msg_name;
+    uint32_t        msg_namelen;
+    uint32_t        pad0;
+    struct lx_iovec *msg_iov;
+    uint64_t        msg_iovlen;
+    void           *msg_control;
+    uint64_t        msg_controllen;
+    int32_t         msg_flags;
+    uint32_t        pad1;
+};
+
+static uint64_t linux_sendmsg(uint64_t fd, uint64_t msg_ptr, uint64_t flags)
+{
+    zfile_t *tab = task_current_fds();
+    struct lx_msghdr mh;
+    uint8_t buf[LX_PIPE_BYTES + 8u];
+    uint64_t total = 0u;
+    uint32_t i;
+    int slot;
+    int ep = 0;
+    int n;
+
+    (void)flags;
+    if (tab == (zfile_t *)0 ||
+        syscall_copy_from_user(msg_ptr, (uint8_t *)(void *)&mh, sizeof(mh)) != 0) {
+        return (uint64_t)-14;
+    }
+    if (mh.msg_iovlen > 16u) {
+        return (uint64_t)-22;
+    }
+    for (i = 0u; i < (uint32_t)mh.msg_iovlen; ++i) {
+        struct lx_iovec iov;
+
+        if (syscall_copy_from_user((uint64_t)(uintptr_t)&mh.msg_iov[i],
+                                   (uint8_t *)(void *)&iov, sizeof(iov)) != 0) {
+            return (uint64_t)-14;
+        }
+        if (iov.iov_len == 0u) {
+            continue;
+        }
+        if (total + iov.iov_len > (uint64_t)sizeof(buf)) {
+            return (uint64_t)-22;
+        }
+        if (syscall_copy_from_user((uint64_t)(uintptr_t)iov.iov_base,
+                                   buf + total, iov.iov_len) != 0) {
+            return (uint64_t)-14;
+        }
+        total += iov.iov_len;
+    }
+    slot = lx_sp_idx(tab, (int)fd, &ep);
+    if (slot < 0) {
+        return (uint64_t)-38;          /* 不是 socketpair：维持 ENOSYS */
+    }
+    n = lx_sp_write(slot, ep, buf, (uint32_t)total);
+    if (n < 0) {
+        return (uint64_t)(int64_t)n;
+    }
+    return (uint64_t)(uint32_t)n;
+}
+
+static uint64_t linux_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t flags)
+{
+    zfile_t *tab = task_current_fds();
+    struct lx_msghdr mh;
+    uint8_t buf[LX_PIPE_BYTES + 8u];
+    uint64_t cap = 0u;
+    uint64_t done = 0u;
+    uint32_t i;
+    int slot;
+    int ep = 0;
+    int n;
+
+    (void)flags;
+    if (tab == (zfile_t *)0 ||
+        syscall_copy_from_user(msg_ptr, (uint8_t *)(void *)&mh, sizeof(mh)) != 0) {
+        return (uint64_t)-14;
+    }
+    if (mh.msg_iovlen > 16u) {
+        return (uint64_t)-22;
+    }
+    for (i = 0u; i < (uint32_t)mh.msg_iovlen; ++i) {
+        struct lx_iovec iov;
+
+        if (syscall_copy_from_user((uint64_t)(uintptr_t)&mh.msg_iov[i],
+                                   (uint8_t *)(void *)&iov, sizeof(iov)) != 0) {
+            return (uint64_t)-14;
+        }
+        cap += iov.iov_len;
+    }
+    if (cap > (uint64_t)sizeof(buf)) {
+        cap = (uint64_t)sizeof(buf);
+    }
+    slot = lx_sp_idx(tab, (int)fd, &ep);
+    if (slot < 0) {
+        return (uint64_t)-38;
+    }
+    n = lx_sp_read(slot, ep, buf, (uint32_t)cap);
+    if (n < 0) {
+        return (uint64_t)(int64_t)n;
+    }
+    for (i = 0u; i < (uint32_t)mh.msg_iovlen && done < (uint64_t)n; ++i) {
+        struct lx_iovec iov;
+        uint64_t take;
+
+        if (syscall_copy_from_user((uint64_t)(uintptr_t)&mh.msg_iov[i],
+                                   (uint8_t *)(void *)&iov, sizeof(iov)) != 0) {
+            return (uint64_t)-14;
+        }
+        take = (uint64_t)n - done;
+        if (take > iov.iov_len) {
+            take = iov.iov_len;
+        }
+        if (take == 0u) {
+            continue;
+        }
+        if (syscall_copy_to_user((uint64_t)(uintptr_t)iov.iov_base, buf + done,
+                                 take) != 0) {
+            return (uint64_t)-14;
+        }
+        done += take;
+    }
+    mh.msg_flags = 0;
+    mh.msg_controllen = 0u;            /* 没有 SCM_RIGHTS：告诉对端"无 fd" */
+    (void)syscall_copy_to_user(msg_ptr, (const uint8_t *)(const void *)&mh,
+                               sizeof(mh));
+    return (uint64_t)(uint32_t)n;
+}
+
 static void lx_sp_close_one(int slot, int ep)
 {
     lx_sp_t *s = &g_sps[slot];
 
+    /* [N6] dup / fork 出来的每个副本都算一次引用；只有最后一个引用关掉，
+     * 对端才真的看到 EOF。Chromium 会把 socketpair 的一端 dup 给子进程再关原件，
+     * 之前一关就 EOF，SandboxIPCHandler 立刻 CHECK 0 != r 崩掉。 */
+    if (s->nref[ep] > 1) {
+        s->nref[ep] -= 1;
+        return;
+    }
+    s->nref[ep] = 0;
     s->closed[ep] = 1;
     if (s->closed[0] != 0 && s->closed[1] != 0) {
         s->used = 0;
         s->count[0] = 0u;
         s->count[1] = 0u;
+        s->rd_shut[0] = 0;
+        s->rd_shut[1] = 0;
+    }
+}
+
+/* [N6] 新 fd 也指向同一个端点：引用计数 +1（dup/dup2/dup3/fcntl(F_DUPFD)）。 */
+static void lx_sp_retain_fd(zfile_t *tab, int fd)
+{
+    int ep = 0;
+    int slot = lx_sp_idx(tab, fd, &ep);
+
+    if (slot >= 0 && ep >= 0 && ep <= 1) {
+        g_sps[slot].nref[ep] += 1;
+    }
+}
+
+/* [N6] fork 把整张 fd 表复制给子进程：SP 端点引用数按实际数量重算一遍。
+ * 子进程退出时不会走 lx_sp_close_one，靠这个函数在复制时补。 */
+void lx_sp_retain_table(void *tabp, int n)
+{
+    zfile_t *tab = (zfile_t *)tabp;
+    int fd;
+
+    if (tab == (zfile_t *)0) {
+        return;
+    }
+    for (fd = 0; fd < n; ++fd) {
+        lx_sp_retain_fd(tab, fd);
+    }
+}
+
+/* [N6] 覆盖/关闭某个 fd 前先放掉它占用的那份端点引用。 */
+static void lx_sp_release_fd(zfile_t *tab, int fd)
+{
+    int ep = 0;
+    int slot = lx_sp_idx(tab, fd, &ep);
+
+    if (slot >= 0) {
+        lx_sp_close_one(slot, ep);
+    }
+}
+
+/* [N6] shutdown(2)：Chromium 的 SandboxHostLinux 会在启动末尾 shutdown 那对
+ * socketpair（content/browser/sandbox_host_linux.cc:41 的 CHECK），之前只认
+ * TCP socket，socketpair 的 fd 直接 EBADF 触发 IMMEDIATE_CRASH。
+ * SHUT_WR/SHUT_RDWR 等价于"本端关闭"：对端读到 EOF、本端写 EPIPE。
+ * SHUT_RD 只让自己不再收，read 立刻 EOF。 */
+static void lx_sp_shutdown(int slot, int ep, int how)
+{
+    lx_sp_t *s = &g_sps[slot];
+
+    if (how == 0) {                    /* SHUT_RD */
+        s->rd_shut[ep] = 1;
+    } else if (how == 1) {             /* SHUT_WR */
+        s->closed[ep] = 1;
+        s->nref[ep] = 0;
+    } else {                           /* SHUT_RDWR */
+        s->rd_shut[ep] = 1;
+        s->closed[ep] = 1;
+        s->nref[ep] = 0;
     }
 }
 
@@ -2018,7 +2341,7 @@ static uint32_t lx_sp_revents(int slot, int ep)
     if (s->used == 0) {
         return 0x10u;                  /* POLLHUP */
     }
-    if (s->count[ep ^ 1] > 0u || s->closed[ep ^ 1] != 0) {
+    if (s->count[ep ^ 1] > 0u || s->closed[ep ^ 1] != 0 || s->rd_shut[ep] != 0) {
         rv |= LX_POLLIN;
     }
     if (s->count[ep] < LX_SP_BYTES && s->closed[ep ^ 1] == 0) {
@@ -2061,6 +2384,10 @@ static uint64_t linux_socketpair(uint64_t domain, uint64_t type, uint64_t proto,
         s->used = 1;
         s->closed[0] = 0;
         s->closed[1] = 0;
+        s->rd_shut[0] = 0;
+        s->rd_shut[1] = 0;
+        s->nref[0] = 1;
+        s->nref[1] = 1;
         s->head[0] = 0u; s->head[1] = 0u;
         s->tail[0] = 0u; s->tail[1] = 0u;
         s->count[0] = 0u; s->count[1] = 0u;
@@ -2298,6 +2625,38 @@ static void lx_idle_tick(void)
             }
         }
         if (now - g_idle_tsc0 > LX_TSC_30S) {
+            /* [N6] 杀之前把每个任务停在哪个系统调用上打出来：
+             * 只剩"两个线程都在等事件"这种状态时，这是唯一能定位的线索。 */
+            {
+                uint32_t pi;
+                for (pi = 1u; pi < (uint32_t)TASK_MAX; ++pi) {
+                    const task_t *tt = task_lookup(pi);
+                    if (tt == (const task_t *)0 || tt->state == TASK_FREE) {
+                        continue;
+                    }
+                    sh_print(SH_PLAIN, "  [wd] pid=");
+                    sh_print_u32(SH_PLAIN, pi);
+                    sh_print(SH_PLAIN, " st=");
+                    sh_print_u32(SH_PLAIN, (uint32_t)tt->state);
+                    sh_print(SH_PLAIN, " last_nr=");
+                    sh_print_u32(SH_PLAIN, g_task_last_nr[pi]);
+                    sh_print(SH_PLAIN, " hist=");
+                    {
+                        uint32_t h;
+                        uint32_t p = g_task_nr_pos[pi];
+                        for (h = 0u; h < 8u; ++h) {
+                            sh_print_u32(SH_PLAIN,
+                                         g_task_nr_ring[pi][(p + h) & 7u]);
+                            sh_print(SH_PLAIN, ",");
+                        }
+                    }
+                    if (tt->state == TASK_DEAD) {
+                        sh_print(SH_PLAIN, " dead=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)tt->exit_code);
+                    }
+                    sh_newline();
+                }
+            }
             err("idle watchdog: 30s stuck, killing all tasks");
             task_kill_all();
         }
@@ -2409,9 +2768,11 @@ static uint64_t linux_poll(uint64_t fds, uint64_t nfds, uint64_t timeout_ms)
             return (uint64_t)(uint32_t)ready;
         }
         if (infinite) {
-            if (pit_get_ticks() > deadline) {
-                return 0u;
-            }
+            /* [N6] Linux 语义：timeout=-1 的 poll 永远不会返回 0。
+             * Chromium SandboxIPCHandler::Run() 第一行就是
+             *   CHECK_NE(0, poll(pfds, 2, -1))    // '0' is not a possible return value
+             * 之前这里"无限等待给 10 秒上限、到点返回 0"的兜底正好把它打死。
+             * 现在真等：没事件就一直让出 CPU，卡死由全局看门狗回收任务。 */
             lx_idle_tick();
             continue;
         }
@@ -2520,7 +2881,7 @@ static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
      * 等事件，我们的 timerfd/socket 事件源还不全，等不到就永远醒不来（现象是
      * 整机停在 lx_idle_tick 的 hlt，shell 永远拿不回来）。给 10 秒上限，
      * 到点返回 0 让上层重新走一遍事件循环。 */
-    deadline = infinite ? (pit_get_ticks() + 1000u)
+    deadline = infinite ? 0u
                         : (pit_get_ticks() + ((timeout_ms + 9u) / 10u) + 1u);
     for (;;) {
         int i;
@@ -2544,7 +2905,7 @@ static uint64_t linux_epoll_wait(uint64_t epfd, uint64_t out, uint64_t maxev,
         if (cnt > 0u) {
             return (uint64_t)cnt;
         }
-        if (pit_get_ticks() > deadline) {
+        if (deadline != 0u && pit_get_ticks() > deadline) {
             return 0u;
         }
         lx_idle_tick();
@@ -3205,8 +3566,12 @@ static uint64_t linux_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags)
     if (tab[oldfd].used == 0u) {
         return (uint64_t)-9;
     }
+    if (tab[newfd].used != 0u) {
+        lx_sp_release_fd(tab, (int)newfd);
+    }
     tab[newfd] = tab[oldfd];
     tab[newfd].used = 1u;
+    lx_sp_retain_fd(tab, (int)newfd);
     return newfd;
 }
 
@@ -3361,6 +3726,7 @@ static uint64_t linux_dup(uint64_t oldfd)
         if (tab[i].used == 0u) {
             tab[i] = tab[oldfd];
             tab[i].used = 1u;
+            lx_sp_retain_fd(tab, i);
             return (uint64_t)(uint32_t)i;
         }
     }
@@ -3382,8 +3748,13 @@ static uint64_t linux_dup2(uint64_t oldfd, uint64_t newfd)
     if (oldfd == newfd) {
         return newfd;                  /* 合法且不做事 */
     }
+    /* 目标位置原来若是 socketpair 端点，先放掉它那份引用 */
+    if (tab[newfd].used != 0u) {
+        lx_sp_release_fd(tab, (int)newfd);
+    }
     tab[newfd] = tab[oldfd];
     tab[newfd].used = 1u;
+    lx_sp_retain_fd(tab, (int)newfd);
     return newfd;
 }
 
@@ -3465,6 +3836,7 @@ static uint64_t linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
                 if (tab[i].used == 0u) {
                     tab[i] = tab[fd];
                     tab[i].used = 1u;
+                    lx_sp_retain_fd(tab, i);
                     return (uint64_t)(uint32_t)i;
                 }
             }
@@ -3475,6 +3847,10 @@ static uint64_t linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
     case 2u:                           /* F_SETFD */
         return 0u;
     case 3u:                           /* F_GETFL */
+        /* 控制台的 1/2 是"只写"，0 是"只读"；Chromium 的 logging 会看这个位。 */
+        if (fd == 1u || fd == 2u) {
+            return 1u;                 /* O_WRONLY */
+        }
         return 0u;                     /* O_RDONLY */
     case 4u:                           /* F_SETFL */
         return 0u;
@@ -3830,8 +4206,23 @@ static uint64_t linux_getsockname(uint64_t fd, uint64_t addr, uint64_t alen_ptr)
 static uint64_t linux_getsockopt(uint64_t fd, uint64_t level, uint64_t optname,
                                  uint64_t optval, uint64_t optlen_ptr)
 {
-    int id = lx_sock_id_from_fd(fd);
+    int id;
+    int ep = 0;
 
+    /* [N6] socketpair 端点：SO_SNDBUF / SO_RCVBUF 给个合理值，其它 0。 */
+    if (lx_sp_idx(task_current_fds(), (int)fd, &ep) >= 0) {
+        if (optval != 0u && optlen_ptr != 0u &&
+            syscall_user_ptr_ok(optval, 4u) && syscall_user_ptr_ok(optlen_ptr, 4u)) {
+            uint32_t want = 0u;
+            if (level == 1u && (optname == 7u || optname == 8u)) {
+                want = 65536u;
+            }
+            *(uint32_t *)(uintptr_t)optval = want;
+            *(uint32_t *)(uintptr_t)optlen_ptr = 4u;
+        }
+        return 0u;
+    }
+    id = lx_sock_id_from_fd(fd);
     if (id < 0) {
         return (uint64_t)-9;
     }
@@ -3849,10 +4240,20 @@ static uint64_t linux_getsockopt(uint64_t fd, uint64_t level, uint64_t optname,
 static uint64_t linux_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
                                  uint64_t optval, uint64_t optlen)
 {
+    int ep = 0;
+
     (void)level;
     (void)optname;
     (void)optval;
     (void)optlen;
+    /* [N6] socketpair 端点也要能 setsockopt：
+     * Chromium 建完 SOCK_SEQPACKET 的 socketpair 会立刻
+     *   CHECK_EQ(0, setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, 4))
+     * （反汇编 0x4b32f64 附近），之前这里只认 TCP socket，SP fd 直接 EBADF
+     * 撞到 0x4b334d4 的 int3，还是不带任何日志的那种死法。 */
+    if (lx_sp_idx(task_current_fds(), (int)fd, &ep) >= 0) {
+        return 0u;
+    }
     if (lx_sock_id_from_fd(fd) < 0) {
         return (uint64_t)-9;
     }
@@ -3984,6 +4385,14 @@ static void syscall64_linux_dispatch(struct regs *r)
     g_cur_sys_a = r->rdi;
     g_cur_sys_b = r->rsi;
     ++g_cur_sys_seq;
+    {
+        uint32_t cur = task_current_pid();
+        if (cur < (uint32_t)TASK_MAX) {
+            g_task_last_nr[cur] = (uint32_t)r->rax;   /* [N6] 看门狗用：每个线程停在哪个号上 */
+            g_task_nr_ring[cur][g_task_nr_pos[cur] & 7u] = (uint32_t)r->rax;
+            g_task_nr_pos[cur] = (g_task_nr_pos[cur] + 1u) & 7u;
+        }
+    }
 
     if (g_lx_trace_on != 0) {
         lx_trace_ent_t *e = &g_lx_trace[g_lx_trace_pos];
@@ -3995,12 +4404,12 @@ static void syscall64_linux_dispatch(struct regs *r)
         e->ret = 0u;
         g_lx_trace_pos = (g_lx_trace_pos + 1u) % LX_TRACE_MAX;
         if (g_lx_trace_count < LX_TRACE_MAX) {
-            ++g_lx_trace_count;
-        }
+            ++g_lx_trace_count;        }
     }
     switch (r->rax) {
     case LX_SYS_WRITE:
-        /* [N6] 伪设备写：/dev/null、/dev/zero 都"吃掉"数据，返回写入长度 */
+        /* [N6] 伪设备写：/dev/null、/dev/zero 都"吃掉"数据，返回写入长度；
+         * fd 0/1/2 是控制台，照样走 shell 打印。 */
         {
             void *nd = (void *)0;
             if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, (int)r->rdi, &nd) ==
@@ -4010,7 +4419,14 @@ static void syscall64_linux_dispatch(struct regs *r)
                     r->rax = (uint64_t)-14;
                     return;
                 }
-                r->rax = r->rdx;
+                if ((uint32_t)(uintptr_t)nd != ZH_DEV_CONSOLE) {
+                    r->rax = r->rdx;
+                    return;
+                }
+                r->rdi = r->rsi;
+                r->rsi = r->rdx;
+                r->rax = ZH_SYS_WRITE;
+                syscall_dispatch(r);
                 return;
             }
         }
@@ -4117,7 +4533,7 @@ static void syscall64_linux_dispatch(struct regs *r)
                     r->rax = (uint64_t)-14;
                     return;
                 }
-                if (id == ZH_DEV_NULL) {
+                if (id == ZH_DEV_NULL || id == ZH_DEV_CONSOLE) {
                     r->rax = 0u;
                     return;
                 }
@@ -4149,8 +4565,46 @@ static void syscall64_linux_dispatch(struct regs *r)
                     int n = lx_pipe_read(slot, (uint8_t *)(uintptr_t)r->rsi,
                                          (uint32_t)r->rdx);
                     r->rax = (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
+                    if (n == 0 && g_rd0_dbg < 16u) {
+                        ++g_rd0_dbg;
+                        sh_print(SH_PLAIN, "  [rd0 pipe] fd=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)r->rdi);
+                        sh_print(SH_PLAIN, " slot=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)slot);
+                        sh_newline();
+                    }
                 }
                 lx_irq_disable();
+                return;
+            }
+        }
+        /* [N6] socketpair 端点读：之前只有 readv 的 lx_read_one_seg 接了这条，
+         * 而 Chromium 的 SandboxIPCHandler 用的是 read(2)，掉到内核通用读里
+         * 拿到 0，被当成 EOF，CHECK 0 != r 直接 IMMEDIATE_CRASH。 */
+        {
+            int end = 0;
+            int slot = lx_sp_idx(task_current_fds(), (int)r->rdi, &end);
+            if (slot >= 0) {
+                int n;
+                if (r->rsi == 0u || !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                lx_irq_enable();
+                n = lx_sp_read(slot, end, (uint8_t *)(uintptr_t)r->rsi,
+                               (uint32_t)r->rdx);
+                lx_irq_disable();
+                r->rax = (n < 0) ? (uint64_t)(int64_t)n : (uint64_t)(uint32_t)n;
+                if (n == 0 && g_rd0_dbg < 16u) {
+                    ++g_rd0_dbg;
+                    sh_print(SH_PLAIN, "  [rd0 sp] fd=");
+                    sh_print_u32(SH_PLAIN, (uint32_t)r->rdi);
+                    sh_print(SH_PLAIN, " slot=");
+                    sh_print_u32(SH_PLAIN, (uint32_t)slot);
+                    sh_print(SH_PLAIN, " ep=");
+                    sh_print_u32(SH_PLAIN, (uint32_t)end);
+                    sh_newline();
+                }
                 return;
             }
         }
@@ -4367,8 +4821,10 @@ static void syscall64_linux_dispatch(struct regs *r)
         r->rax = 0u;                   /* root 组 */
         return;
     case LX_SYS_SENDMSG:
+        r->rax = linux_sendmsg(r->rdi, r->rsi, r->rdx);
+        return;
     case LX_SYS_RECVMSG:
-        r->rax = (uint64_t)-38;        /* ENOSYS：暂不支持 iovec 形式 */
+        r->rax = linux_recvmsg(r->rdi, r->rsi, r->rdx);
         return;
     case LX_SYS_LSEEK:
         r->rax = linux_lseek(r->rdi, r->rsi, r->rdx);
@@ -4441,7 +4897,10 @@ static void syscall64_linux_dispatch(struct regs *r)
         } else if (op == 1u || op == 10u) { /* FUTEX_WAKE / FUTEX_WAKE_BITSET */
             r->rax = (uint64_t)task_futex_wake(r->rdi, (uint32_t)r->rdx);
         } else {
-            r->rax = (uint64_t)-1;      /* FUTEX_WAIT_BITSET 等留给后面 */
+            /* [N6] 未知的 futex 操作（PI/REQUEUE 等）一律当成功：
+             * 返回 -1 会被 glibc 当成 EPERM，紧接着
+             * "The futex facility returned an unexpected error code." 直接 abort。 */
+            r->rax = 0u;
         }
         return;
     }
@@ -4462,6 +4921,11 @@ static void syscall64_linux_dispatch(struct regs *r)
         return;
     case LX_SYS_GETTID:
         r->rax = task_current_pid();
+        return;
+    case LX_SYS_SETPRIORITY:
+        /* [N6] setpriority(which, who, prio)：单核无调度优先级可言，报成成功。
+         * 之前掉进 default -> 打 "unknown syscall: 141" 并可能改变调用方状态。 */
+        r->rax = 0u;
         return;
     case LX_SYS_TGKILL:
         r->rax = linux_tgkill(r->rdi, r->rsi, r->rdx);

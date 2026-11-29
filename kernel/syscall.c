@@ -199,11 +199,12 @@ static int user_ptr_ok(uint64_t ptr, uint64_t len)
     uint64_t heap_end;
 
     if (task_sched_active()) {
-        /* [M5] 有了独立地址空间，用户递进来的指针就是虚拟地址，窗口基点由 TCB 决定，
-         * 而且窗口只有 VMM_USER_SPAN 大。内核此刻正运行在该任务的 CR3 上，
-         * ptr 直接解引用就对，地址翻译交给页表。 */
+        /* [M5] 有了独立地址空间，用户递进来的指针就是虚拟地址，窗口基点由 TCB 决定。
+         * [N6] 窗口必须按 1GB arena 算，而不是老的 64MB：chrome 的 .data/.bss 在
+         * 0x4C7xxxxx、预装的 ld.so 在 0x4E000000，都在 64MB 之外。按老判据
+         * write(2) 会把它们全拒掉（sys_write: buffer outside user window）。 */
         base = task_user_window_current();
-        span = VMM_USER_SPAN;
+        span = VMM_USER_ARENA_SPAN;
         if (base == 0u) {
             return 0;
         }
