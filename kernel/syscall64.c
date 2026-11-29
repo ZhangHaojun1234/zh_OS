@@ -2295,6 +2295,30 @@ void syscall64_event_stats(void)
     sh_print_u32(SH_PLAIN, g_sp_rb);
     sh_newline();
     /* [N6] epoll 集合内容：卡死时最想知道的是"timerfd / eventfd 到底挂没挂进去"。 */
+    /* [N6] timerfd 现状：整机睡死时最需要知道"有没有定时器、还差多久到期"。
+     * expire 与 now 同一刻度（pit tick），left 大得离谱就说明设时刻算错了。 */
+    {
+        int t;
+        int shown = 0;
+        uint64_t now = pit_get_ticks();
+        for (t = 0; t < LX_MAX_TIMERFD && shown < 6; ++t) {
+            if (g_tfds[t].used == 0) {
+                continue;
+            }
+            ++shown;
+            sh_print(SH_PLAIN, "  [tfd] idx=");
+            sh_print_u32(SH_PLAIN, (uint32_t)t);
+            sh_print(SH_PLAIN, " exp=");
+            sh_print_u32(SH_PLAIN, (uint32_t)g_tfds[t].expire_tick);
+            sh_print(SH_PLAIN, " left=");
+            sh_print_u32(SH_PLAIN, (uint32_t)((g_tfds[t].expire_tick > now)
+                                                  ? (g_tfds[t].expire_tick - now) : 0u));
+            sh_print(SH_PLAIN, " n=");
+            sh_print_u32(SH_PLAIN, (uint32_t)g_tfds[t].expirations);
+            sh_newline();
+        }
+    }
+
     {
         int e;
         int shown = 0;
@@ -2863,7 +2887,7 @@ static int g_idle_dumps;
 static int g_idle_wd_on;
 
 #define LX_TSC_4S   12000000000ull     /* 按 ~3GHz 估，只做量级约束 */
-#define LX_TSC_30S  1080000000000ull  /* [N6] 360s：先确认到底是慢还是死，别提前杀 */
+#define LX_TSC_30S  900000000000ull  /* [N6] 300s：取证窗口，别太早收尸 */
 
 static uint64_t lx_tsc_now(void)
 {
@@ -3490,6 +3514,12 @@ static uint64_t linux_timerfd_settime(uint64_t fd, uint64_t flags,
         t->interval_tick = it;
         if (vt == 0u) {
             t->expire_tick = 0u;
+        } else if ((flags & 1u) != 0u) {
+            /* [N6] TFD_TIMER_ABSTIME：vt 是"绝对时刻"（和 clock_gettime 同一个
+             * 刻度），以前一律当相对量再加上 now，等于把到期点推到 now+绝对时刻，
+             * 几个小时才醒 —— 表现就是整机所有线程都睡死、看门狗收尸。
+             * libevent / 部分 Chromium 组件就是按 ABSTIME 设的。 */
+            t->expire_tick = (vt > now) ? vt : (now + 1u);
         } else {
             if (vt == 0u) {
                 vt = 1u;

@@ -1430,3 +1430,44 @@ hlt 上，连它上面那段"100ms 没 tick 就强制 EOI + pit_init"的自愈�
 下一步：把 `[ustk]` 栈里反复出现的 `0x4203e050` 用 rodata 引用扫描定位到具体模块，
 确认它是不是 `SandboxHostLinux` 一类的握手等待；若是，则要么补上那条子进程链路，
 要么绕开（headless shell 上试 `--no-zygote` 之外的组合）。
+
+---
+
+## 批次 22（2026-11-29 傍晚）：全线程快照证明"不是卡死，是没人叫醒它"
+
+**1. 上一批的"整机冻结"其实是全线程都在睡**
+
+把看门狗窗口降到 150 秒专门取一次全任务快照，`[wd]` / `[stuck]` 显示
+**28 个线程没有一个处于可运行态**：
+
+- `pid=1` `nr=271`（ppoll，就是 `SandboxIPCHandler::Run()` 那个 `poll(pfds,2,-1)`）
+- `pid=2` `nr=7`（poll）
+- 7 个线程 `nr=232`（epoll_wait）、18 个线程 `nr=202`（futex）
+
+也就是说 chrome 不是死了，而是**整套事件图都停在"等"上**，没有任何事件源会再来。
+
+**2. 计数器给出的两条硬事实**
+
+- `[ev] ... tfd_new=0` —— chrome **一次 `timerfd_create` 都没调过**。
+  说明它用的是 libevent 那套（eventfd 唤醒 + epoll_wait 的 timeout 充当定时器），
+  所以我们之前对 timerfd 的所有猜测都不适用。
+- `[ep]` 里四个 epoll 集合只挂了 eventfd（`0x5f000001` 这种）和个别真 fd，
+  没有定时器；`epoll timeout=29` 说明超时通道是通的。
+- `[ipc] pipe w/r=1/0 bytes=1/0` —— 有 1 个字节写进了某个 pipe，**从来没被读走**；
+  `sp w/r=0/0` 说明 socketpair 一个字节都没走过。
+
+**3. 顺带修掉一个真 bug：`TFD_TIMER_ABSTIME` 被当成相对时间**
+
+`linux_timerfd_settime()` 里 `flags` 直接 `(void)` 丢掉，一律 `expire = now + value`。
+按 ABSTIME 设的绝对时刻会被再加一次 `now`，到期点被推到几小时后——
+正好是"所有线程都睡死、看门狗收尸"的形态。现在区分 `flags & 1`：
+ABSTIME 时 `expire_tick = value`（与 `clock_gettime` 同刻度），否则维持相对语义。
+（本批 chrome 没用到 timerfd，但这条迟早会咬人，libevent 分支和将来的组件都会走。）
+
+**4. 结论**
+
+卡点不在"某个 syscall 实现错了"，而在**一条消息/唤醒在半路丢了**：
+有 1 个字节进了 pipe 却没人读，主线程在 `ppoll` 上永久等，
+其余线程都在 epoll/futex。下一步要查的就是这 1 个字节的读者是谁：
+在 `[pipe wr]` 里补上 fd 号、在 `[pwait]` 里补上 slot 号，两边一对就知道是
+"写错了槽位"还是"读者根本没被创建"。
