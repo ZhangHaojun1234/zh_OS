@@ -1756,3 +1756,66 @@ libc 空指针（tick 10852）、247 秒死锁、V8 inspector 非法指针（tic
 下一步不再加容量，改去查"谁在拿空对象"：既然 `err=0x5` 和 `err=0x4` 的区别会误导所有
 后续判断（比如把空指针误读成"读内核内存"），先把用户地址空间 0～1GB 这段和 Linux 对齐
 （指向不存在的页），任何空指针都会变成干净的 `err=0x4` 且 `cr2` 精确可读。
+
+## 批次 29：V8 cage 排除，"单进程"这条路被 CHECK 判死，多进程复活
+
+### 29.1 先排掉内存：cage 全都拿到了
+
+上一批把崩溃归成"空指针解引用"。最像的嫌疑是 V8 的 cage 保留区没拿到（x64 上按 4GB 量级
+一次性 mmap），于是 V8 在一个半初始化的堆上跑，后面到处空指针。加了 `[cage]` 打点
+（只盯 >=1GB 的匿名 mmap，打 want/got 两列）：
+
+```
+[cage] prot=0 want=0x1000f0000  got=0x100000000000      ← 4GB+
+[cage] prot=0  want=0x800000000 got=0x1001000f0000      ← 32GB
+[cage] prot=0  want=0x800000000 got=0x1009000f0000      ← 32GB
+[cage] prot=0  want=0x800000000 got=0x10011000f0000     ← 32GB
+[cage] prot=0  want=0xffffff000 got=0x10019000f0000     ← ~4GB
+[cage] prot=0  want=0x400000000 got=0x10029000ef000     ← 16GB
+```
+
+六次全部拿到，地址落在 16TB 那段 2TB 懒映射区里，连续、不重叠。
+**"cage 拿不到"这条排除。** 这个打点留在代码里（8 行上限，对串口无害）。
+
+### 29.2 同一份 ISO 不再崩随机点了：直接停在 int3 上
+
+`cg1`（340s 窗口）：没有早期随机崩溃，一路走到 `t_run_end 14777`，
+`vector=3 rip=0x453f3d6a`，`[group] also_killed=27`（整组 28 条线程）。
+
+`0x453f3d6a`（文件 `0x53f3d6a`）是 `ud2`，前面 `0x53f3d69` 是 `int3` —— **这根本不是断言现场，
+而是 Chromium 公共的 `IMMEDIATE_CRASH()` 蹦床**。所有 `CHECK` 失败最后都跳到这一小块。
+真正的调用者要看栈：
+
+```
+stk: 0x453c9d84 0x453f3f18 0x6faa8305 2
+fp0=0x453f3f18 fp1=0x453f3a78 fp2=0x453f3a1a fp3=0x433eff08
+fp4=0x440699ca  ← content/renderer/render_thread_impl.cc  InitializeCompositorThread
+fp5=0x4a1eb8ca  ← RenderThreadImpl::Create
+```
+
+`0x453c9d84` 用 refscan 查出来自 `content/browser/screenlock_monitor/screenlock_monitor.cc`，
+旁边就挂着字符串 `!g_screenlock_monitor`。
+
+结论很直接：**这个 CHECK 是在单进程模式下"浏览器进程里再创建一份 renderer"时触发的**。
+浏览器和 renderer 挤在一个进程里，`ScreenlockMonitor` 这类单例被构造两次，`CHECK(!g_...)` 直接炸。
+这不是我们内核的 bug，是 Chromium 对 `--single-process` 自己就不支持，
+我们只是第一次把"炸"这件事看清了（以前它表现为"整机静止 10 分钟"）。
+
+### 29.3 顺手把多进程路线重新试了一次：它活了
+
+`elf cm`（不带 `--single-process`/`--no-zygote`）：串口里出现**多个独立 cr3**，
+`clone: pid 7 -> tid 15`、`pid 13 -> tid 16`…… 说明 zygote fork 出来的子进程真的拿到了自己的地址空间，
+chrome 时钟一路走到 `000216.87`，**没有 int3、没有 `[task] killed`、没有 `[group]`**，
+最后是被我的 340 秒窗口掐掉的，不是自己死的。
+
+这条路线在早期批次里被判过死刑（"两边都 CHECK"，死在 ld.so reloc 断言）。
+现在能跑过 216 秒，说明批次 19 之后那些修复（execve 节点懒映射、ld.so blob 预重定位、
+按需栈、SEQPACKET 消息边界）把它的地基补上了。
+
+### 29.4 下一步
+
+单进程路线到此为止 —— 它是被 Chromium 自己判死的，再优化内核也过不去。
+**主战场切到 `elf cm`**：给它 600 秒窗口跑满，看多进程能不能越过 240 秒那个坎；
+如果能，`--dump-dom` 就有了真正的希望。同时把 `g_chrome_argv_mp[]` 补齐
+（`--disable-breakpad`/`--use-angle=swiftshader` 等，和单进程那份对齐），
+免得两条路线参数不一致导致结论互相污染。

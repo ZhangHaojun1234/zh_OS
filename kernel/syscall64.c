@@ -609,6 +609,13 @@ static int lx_fs_read_page(void *node, uint64_t off, uint8_t *buf, uint64_t len)
     return (int)got;
 }
 
+/* [N7] V8 的 cage 是 64 位进程启动时一次性 mmap 的一大片保留区（x64 上按 4GB 量级）。
+ * 它拿不到，V8 后面就会在"半初始化"的堆上跑，表现是毫不相干的地方空指针解引用。
+ * 这里只盯 >=1GB 的匿名请求：打 want/got 两列就够判断"到底给没给"。
+ * lx_wd_hex 实现在文件后半段，所以先声明。 */
+static void lx_wd_hex(uint64_t v);
+static uint32_t g_cage_lines;
+
 static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                            uint64_t flags, uint64_t fd, uint64_t off)
 {
@@ -696,6 +703,16 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         /* 大块或高地址提示走 2TB 懒映射区；小 mmap 仍留在低 1GB，保持旧行为。 */
         if (addr >= VMM_HIGH_BASE || len > VMM_USER_HEAP_SPAN) {
             va = vmm_high_alloc(sp, len, hprot);
+            if (len >= (1ull << 30) && g_cage_lines < 8u) {
+                ++g_cage_lines;
+                sh_print(SH_PLAIN, "  [cage] prot=");
+                sh_print_u32(SH_PLAIN, (uint32_t)prot);
+                sh_print(SH_PLAIN, " want=0x");
+                lx_wd_hex(len);
+                sh_print(SH_PLAIN, " got=0x");
+                lx_wd_hex(va);
+                sh_newline();
+            }
             return va;
         }
         va = vmm_heap_alloc(sp, len, want);
