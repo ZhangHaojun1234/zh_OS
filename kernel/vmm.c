@@ -366,6 +366,7 @@ int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable)
             flags |= PAGE_WRITABLE;
         }
         pt[index] = (pa & PHYS_MASK) | flags;
+        __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
         return 0;
     }
     desire_index = (va - s->va_base) >> 12;
@@ -382,6 +383,10 @@ int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable)
 
     pt[index] = (pa & PHYS_MASK) | flags;
     vmm_want_set(s->desire, desire_index, 0u); /* 映射成真的了，撤销按需登记 */
+    /* [N6] 重映射同一个 VA（ld.so 的 MAP_FIXED 段拼接、文件页预拷贝覆盖旧页）
+     * 必须打掉 TLB 里的旧项，否则 CPU 继续用旧帧，读到的内容前后不一致 ——
+     * 这就是 _dl_check_map_versions 那种随机 assert / 0x2 当指针的根源。 */
+    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
     return 0;
 }
 

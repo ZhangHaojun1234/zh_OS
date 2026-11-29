@@ -186,6 +186,7 @@ static int g_lx_trace_on;
  * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
 static int g_lx_verbose;
 static uint32_t g_fm_lines;   /* [N6] [fm] 只打前 40 条，防止刷屏 */
+static uint32_t g_open_fail_lines;  /* [N6] /chrome/ 打开失败，只打前 24 条 */
 static int g_fstat_lines;      /* [N6] fstat 取证行的上限计数器 */
 /* [N6] mmap 预拷贝的 64KB 中转缓冲（16 页一批，一次 ATA 读填满） */
 static uint8_t g_mmap_pre[16u * 4096u];
@@ -805,7 +806,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
          * 已经存在的 PTE 不动（elf_load_at 预装的主程序段都还在），所以不会重演
          * N6.1 那次"按需把已映射页按错的文件偏移重填"的事故：只有真正缺页的
          * 地址才会走到 vmm_file_fault。 */
-        if (len > (8u << 20)) {
+        if (len > (64u << 20)) {
             if (vmm_file_map(sp, va, len, (void *)node, off, writable) == 0) {
                 return va;
             }
@@ -1014,6 +1015,14 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     }
     if ((flags & LX_O_CREAT) != 0u) {
         return (uint64_t)file_creat(tab, ZH_MAX_FDS, path);
+    }
+    /* [N6] ld.so 的 "cannot open shared object file" 只是警告，不一定会打到串口；
+     * 但少了某个 .so 之后 _dl_check_map_versions 会直接 assert（needed != NULL）。
+     * 只把 /chrome/ 下的失败打出来，限 24 条。 */
+    if (lx_has_prefix(path, "/chrome/") && g_open_fail_lines < 24u) {
+        ++g_open_fail_lines;
+        err("open failed: ");
+        plain(path);
     }
     return (uint64_t)-1;
 }
