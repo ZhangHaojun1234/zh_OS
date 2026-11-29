@@ -1209,3 +1209,14 @@ N6 n6sys: ok   /dev/shm roundtrip     write+read back
 2. 用户空间 1GB → 48-bit（V8 cage）；
 3. 可写文件系统 / 真正的 `/proc`（现在只有 `/proc/self/maps` 一条）；
 4. 多进程沙箱。
+
+## 批次 12（2026-11-29）：VM 规格 + 一组 syscall 语义修复
+
+- 测试环境统一到 4 核 / 4GB / 128MB 显存 / 8GB 盘（QEMU 用 -device VGA,vgamem_mb=128；VBox graphicscontroller 仍为 vboxvga）。
+- ZH_MAX_FDS 128 → 256（chrome 启动要 100+ fd）。
+- clock_gettime 接受 clockid 0..9，CLOCK_BOOTTIME(7) 不再返回 -1。
+- 未实现 syscall（nr>=64，如 landlock 444）由 -1(EPERM) 改为 -38(ENOSYS)。
+- access(21) 接到 linux_faccessat；rt_sigaction 对 33..64 实时信号直接返回成功。
+- idle watchdog 30s → 90s。
+
+结果：chrome 不再崩在 ld.so，也不会被 watchdog 杀掉；一路过 Fontconfig / dbus / NETLINK(97) / inotify(38) / VAAPI，最后 exit=-2 静默结束，仍未打印 DOM。
