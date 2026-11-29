@@ -1257,3 +1257,11 @@ exit=-2 不是 chrome 的退出码，是 task.c 里 12000 tick 超时看门狗�
 2. 90s 零 syscall 的空转（TSC 空闲看门狗收尸）。
 
 同时把 epoll 集合内容打进统计：`[ep] idx=n fds=<fd>/<events>`，能直接看出 timerfd / eventfd 有没有挂进等待集。
+
+## 批次 16（2026-11-29）：栈按需增长 + timerfd 根本没被用
+
+- 主栈改成**缺页按需增长**：`task_stack_grow(cr2, err)`，只认"页不存在（err bit0=0）且 cr2 ∈ [栈顶-16MB, 当前栈底)"的 #PF，补页、清零、建映射，然后 `iretq` 回去重执那条指令。接在 `vmm_page_fault`（COW/文件页）之后、`task_fault` 之前。初始仍映射 1MB，不够就长。
+- 两轮实测：没有崩溃、没有 #PF，栈增长逻辑吃掉了原来的早期 `cr2=0x5ffeff98` 那类故障。
+- 给 epoll/eventfd 统计加了两个计数器：`tfd_new`（timerfd_create 次数）、`ep_add`（epoll_ctl ADD 次数）。实测 **tfd_new=0** —— chrome-headless-shell 这条路径根本不创建 timerfd，延迟任务靠 `epoll_wait` 的 timeout 走。所以"timerfd 没挂进 epoll"不是 bug，之前那条怀疑可以划掉。
+- 现场 epoll 集合：4 个 epoll，每个 1–2 个 fd，全是 eventfd（`0x5F000000+i`）+ 一根 pipe（fd 14/16，events=0x40000001 = EPOLLIN|EPOLLRDHUP）。`ep_add` 只有 7 次。
+- 剩下的主流死法仍是"90 秒零 syscall 被 TSC 空闲看门狗收尸"，而 chrome 最后一条日志停在 137s 的 VAAPI 阶段。

@@ -381,6 +381,10 @@ void task_exit_group(int code) __attribute__((noreturn));   /* [N6] 整组退出
 /* 用户态异常：杀掉当前任务、切到下一个（不返回）。CPU/内核自己的异常不走这里。 */
 void task_fault(struct regs *r) __attribute__((noreturn));
 
+/* [N6] 主栈缺页增长：cr2 落在栈窗口内且页不存在时补一页，返回 1 = 已修好。 */
+void task_stack_range_set(uint64_t top, uint64_t low);
+int task_stack_grow(uint64_t cr2, uint64_t err);
+
 /* `tasks` 命令：打印 TCB 表。 */
 void task_dump(void);
 

@@ -108,6 +108,10 @@ static int handle_exception(struct regs *r)
         if (vmm_page_fault(cr2_value, r->error_code) != 0) {
             return 1;    /* 已修复：iretq 回去重试那条写指令（ring0/ring3 都行） */
         }
+        /* [N6] 主栈按需增长：chrome 主线程栈从小往大长，64KB/1MB 都不够。 */
+        if (task_stack_grow(cr2_value, r->error_code) != 0) {
+            return 1;
+        }
     }
 
     // [ADD] M4：如果异常来自 ring3 且调度器正在接管 CPU，那就是"这个任务自己搞死自己"，

@@ -2068,6 +2068,8 @@ static uint32_t g_epoll_hits;
 static uint32_t g_epoll_timeouts;
 static uint32_t g_futex_waits;
 static uint32_t g_futex_wakes;
+static uint32_t g_tfd_creates;      /* timerfd_create 调用次数 */
+static uint32_t g_ep_adds;          /* epoll_ctl(ADD) 次数 */
 
 uint32_t syscall64_ring_get(uint32_t pid, uint32_t back)
 {
@@ -2099,6 +2101,10 @@ void syscall64_event_stats(void)
     sh_print_u32(SH_PLAIN, g_futex_waits);
     sh_print(SH_PLAIN, " futex_wake=");
     sh_print_u32(SH_PLAIN, g_futex_wakes);
+    sh_print(SH_PLAIN, " tfd_new=");
+    sh_print_u32(SH_PLAIN, g_tfd_creates);
+    sh_print(SH_PLAIN, " ep_add=");
+    sh_print_u32(SH_PLAIN, g_ep_adds);
     sh_newline();
     /* [N6] epoll 集合内容：卡死时最想知道的是"timerfd / eventfd 到底挂没挂进去"。 */
     {
@@ -2927,6 +2933,7 @@ static uint64_t linux_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t fd, uint64_
         }
     }
     if (op == 1u) {                /* ADD */
+        ++g_ep_adds;
         if (i == ep->n) {
             if (ep->n >= LX_MAX_EPOLL_ITEMS) {
                 return (uint64_t)-28;   /* ENOSPC */
@@ -3073,6 +3080,7 @@ static uint64_t linux_timerfd_create(uint64_t clockid, uint64_t flags)
             g_tfds[i].expire_tick = 0u;
             g_tfds[i].interval_tick = 0u;
             g_tfds[i].expirations = 0u;
+            ++g_tfd_creates;
             return (uint64_t)(LX_TIMERFD_FD_BASE + (uint32_t)i);
         }
     }

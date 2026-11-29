@@ -875,6 +875,9 @@ int task_create_elf_node(const char *name, ramfs_node_t *main_node,
         }
         t->stack_pa = stack_top_pa;
         t->space_ready = 1u;
+        /* [N6] 记下主栈窗口：初始 1MB，缺页时向下最多长到 16MB。 */
+        task_stack_range_set(stack_top_va,
+                             stack_top_va - 256u * VMM_PAGE_SIZE);
     }
 
     if (elf_load_node(&t->space, main_node, VMM_USER_BASE, img) != 0) {
@@ -2436,9 +2439,73 @@ void task_exit(int code)
     schedule_away();
 }
 
+/* [N6] 主栈按需增长：chrome 正常要 8MB 栈，一次性映射浪费，改成缺页时补。
+ * 只认"落在 [栈顶-8MB, 当前栈底) 且页不存在"的 #PF，其余照旧杀任务。 */
+static uint64_t g_stack_top_va;
+static uint64_t g_stack_low_va;
+
+void task_stack_range_set(uint64_t top, uint64_t low)
+{
+    g_stack_top_va = top;
+    g_stack_low_va = low;
+}
+
+int task_stack_grow(uint64_t cr2, uint64_t err)
+{
+    vmm_space_t *sp;
+    uint64_t page;
+    uint64_t limit;
+
+    if (g_stack_top_va == 0u || g_stack_low_va == 0u) {
+        return 0;
+    }
+    if ((err & 1u) != 0u) {
+        return 0;                       /* 页存在：不是缺页，交给上层 */
+    }
+    if (cr2 >= g_stack_low_va || cr2 >= g_stack_top_va) {
+        return 0;                       /* 不在待增长的窗口里 */
+    }
+    limit = (g_stack_top_va > (16ull << 20)) ? (g_stack_top_va - (16ull << 20))
+                                             : 0u;
+    if (cr2 < limit) {
+        return 0;                       /* 超过 16MB 上限：真的栈溢出，杀 */
+    }
+    if (!task_sched_active()) {
+        return 0;
+    }
+    sp = vmm_current_space_ptr();
+    if (sp == (vmm_space_t *)0) {
+        return 0;
+    }
+    page = cr2 & ~0xFFFull;
+    while (g_stack_low_va > page && g_stack_low_va > limit) {
+        uint64_t va = g_stack_low_va - VMM_PAGE_SIZE;
+        uint64_t pa;
+        if (vmm_probe(sp, va) != 0u) {
+            break;                      /* 这里已经有映射，别覆盖 */
+        }
+        pa = (uint64_t)(uintptr_t)phys_alloc_frame();
+        if (pa == 0u) {
+            return 0;
+        }
+        {
+            uint64_t q;
+            for (q = 0u; q < VMM_PAGE_SIZE; q += 8u) {
+                *(uint64_t *)(uintptr_t)(pa + q) = 0u;
+            }
+        }
+        if (vmm_map_4k(sp, va, pa, 1) != 0) {
+            return 0;
+        }
+        g_stack_low_va = va;
+    }
+    return (cr2 >= g_stack_low_va) ? 1 : 0;
+}
+
 void task_fault(struct regs *r)
 {
     task_t *cur = &g_tasks[g_current];
+
 
     cur->state = TASK_DEAD;
     cur->fault_vector = (int32_t)r->vector;

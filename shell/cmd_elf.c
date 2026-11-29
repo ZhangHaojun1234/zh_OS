@@ -1500,6 +1500,7 @@ static const char *const g_chrome_argv[] = {
     "--disable-software-rasterizer",
     "--disable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE",
     "--enable-logging=stderr",
+    "--log-level=0",
     "--timeout=12000",
     "--virtual-time-budget=5000",
     "--dump-dom",
