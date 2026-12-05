@@ -1268,6 +1268,10 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     return (uint64_t)-1;
 }
 
+/* [N8] 当前系统调用对应的寄存器现场（真定义在文件后半段，这里先做暂定定义，
+ * 好让 linux_write() 里的 abort 栈回溯能拿到用户 rsp）。 */
+static struct regs *g_lx_regs;
+
 static uint64_t linux_write(uint64_t fd, uint64_t buf_ptr, uint64_t len)
 {
     zfile_t *tab = task_current_fds();
@@ -1308,6 +1312,66 @@ static uint64_t linux_write(uint64_t fd, uint64_t buf_ptr, uint64_t len)
             g_con_bytes += n;
             if (g_con_bytes >= (256u << 10)) {
                 break;
+            }
+        }
+        /* [N8] 抓到 Chrome 自己报的 abort 原因那一刻，用户栈还没被 unwind，
+         * 返回地址链是完好的。沿 rsp 扫 96 个 qword，把落在已登记模块里的
+         * 值反查成 "模块+偏移"，就能直接定位是谁调用了那个负长度的 new[]。
+         * 只做一次，避免刷屏。 */
+        {
+            static uint32_t g_bt_done;
+            static const char key[] = "bad_array_new_length";
+            uint32_t hit = 0u;
+            uint32_t i;
+
+            if (g_bt_done == 0u && (uint32_t)want >= 20u) {
+                for (i = 0u; i + 20u <= (uint32_t)want; ++i) {
+                    uint32_t j = 0u;
+                    while (j < 20u && buf[i + j] == (uint8_t)key[j]) {
+                        ++j;
+                    }
+                    if (j == 20u) {
+                        hit = 1u;
+                        break;
+                    }
+                }
+            }
+            if (hit != 0u) {
+                struct regs *rg = g_lx_regs;
+                g_bt_done = 1u;
+                sh_print(SH_PLAIN, "[bt] user rsp=");
+                lx_wd_hex((rg != (struct regs *)0) ? rg->rsp : 0u);
+                sh_print(SH_PLAIN, "\n");
+                if (rg != (struct regs *)0) {
+                    uint32_t k;
+                    for (k = 0u; k < 96u; ++k) {
+                        uint64_t va = rg->rsp + (uint64_t)k * 8u;
+                        uint8_t qb[8];
+                        uint64_t q = 0u;
+                        const char *nm = (const char *)0;
+                        uint64_t mo = 0u;
+
+                        if (syscall_copy_from_user(va, qb, 8u) != 0) {
+                            break;
+                        }
+                        {
+                            uint32_t bi;
+                            for (bi = 0u; bi < 8u; ++bi) {
+                                q |= ((uint64_t)qb[bi]) << (8u * bi);
+                            }
+                        }
+                        if (lx_mod_lookup(q, &nm, &mo) == 0) {
+                            continue;
+                        }
+                        sh_print(SH_PLAIN, "[bt] [");
+                        sh_print_u32(SH_PLAIN, k);
+                        sh_print(SH_PLAIN, "] ");
+                        sh_print(SH_PLAIN, nm);
+                        sh_print(SH_PLAIN, "+");
+                        lx_wd_hex(mo);
+                        sh_print(SH_PLAIN, "\n");
+                    }
+                }
             }
         }
         return want;

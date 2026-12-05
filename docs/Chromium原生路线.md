@@ -2800,3 +2800,61 @@ n=0 rd=1 wr=1 e=1 r=0 bad_array_new_length was thrown in -fno-exceptions mode
 chrome 映射区间（`0x40000000`–`0x4D200000`）里的值全部用 `lx_mod_lookup`
 反查成 `模块+偏移` 打出来 —— 就能直接拿到**是谁调用了那个负长度的 `new[]`**，
 不用再猜。
+
+## 批次 45：两个栈回溯钩子 + 一个反直觉发现
+
+### 45.1 改动
+
+想拿到"谁调用了那个负长度的 `new[]`"，在 `linux_write()` 的 fd==2 分支里挂了个钩子：
+buffer 里出现 `"bad_array_new_length"` 就把 `rsp` 起 96 个 qword 扫一遍，
+落在已登记模块里的值用 `lx_mod_lookup` 反查成 `模块+偏移`。
+
+### 45.2 反直觉发现：那条 abort 文本根本不走 linux_write
+
+b45a 实测：
+
+```
+execve=2  killed=0
+串口里有：bad_array_new_length was thrown in -fno-exceptions mode
+串口里没有：任何 "[bt]" 行     ← 钩子一次都没触发
+```
+
+**文字确实打到了串口，但钩子没响。** 也就是说这条消息不是经 `linux_write(fd=2)`
+出去的。之前 b43/b44 之所以能看到它，也不是因为 fd 1/2 那个分支 —— 那批改动
+只是碰巧把别的输出打开了，这条 abort 文本走的是另一条路（`writev`？stdio 走
+别的 fd？别的任务？），**目前未知**。
+
+这个结论很重要：上一批"fd 2 接通生效，抓到 Chrome 死因原文"的归因**是错的**。
+文本能看到是真的，但原因不是 fd 2。b44 文档里那一条需要在下一轮更正。
+
+### 45.3 换挂点：信号送达处
+
+`signal.c` 里 SIGABRT 送达用户 handler 的那一刻，栈一定还是完整的，
+比挂在 write 上靠谱得多。新增 `lx_bt_dump()`：只在 `sig == 6` 且只做一次，
+打 `[bt] rsp= rip=` 再逐 qword 反查。
+
+### 45.4 b45b 实测：这轮没走到 SIGABRT，走的是另一支
+
+```
+[task] killed: pid=1 vector=13 rip=0x449fb977
+  ripte=p=1 nx=0 cw=1  mod=chrome-headless-shell+0x49fa977
+  rax=0x347270736e62696c   ← ASCII "libnspr4"
+  [fp0]=0x449fb4bd [fp1]=0x449fad37 [fp2]=0x45e1ab07 [fp3]=0x45e1bbd2
+  [fp4]=0x60b6e601 [fp5]=0x60b6e718
+[group] also_killed=1
+```
+
+`rax` 里是 `libnspr4` 这 8 个字符 —— 典型的 `strncmp`/`memcmp` 把字符串头
+8 字节读进寄存器的结果，属于**正常行为**，不是指针。而 `vector=13`（#GP）
+不写 CR2，`ripte` 又显示 `nx=0`（可执行），所以不是"在数据页上执行"。
+
+`mod=` 那行还暴露一个格式化 bug：`chrome-headless-shell+0x0x00000000049fa977`，
+`lx_wd_hex` 自带 `0x` 前缀，外面又拼了一个。
+
+### 45.5 下一步
+
+1. 先定位那条 abort 文本到底从哪个 syscall 出来 —— 在 `writev`(20)、`pwrite64`(18)、
+   `sendmsg` 三个入口各加一个"buffer 命中关键字就报 `[wt] nr=`"的探针，
+   一轮就能确定，别再猜。
+2. 修 `mod=...+0x0x` 的重复前缀。
+3. SIGABRT 钩子留着，等下一次真走到 abort 就会打出调用栈。

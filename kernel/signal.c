@@ -4,8 +4,70 @@
 
 #include "isr.h"
 #include "syscall.h"
+#include "syscall64.h"       /* [N8] lx_mod_lookup：把栈上的返回地址反查成 模块+偏移 */
 #include "paging.h"          /* [ADD] M18：VMM_USER_BASE / VMM_USER_SPAN / VMM_PAGE_SIZE */
 #include "../shell/shell.h"
+
+/* [N8] SIGABRT 栈回溯。
+ * Chrome 因为 `new T[n]` 负长度自杀，而那一刻用户栈还没被 unwind，
+ * 返回地址链是完好的。之前试过挂在 write(fd=2) 上，但那条消息并不是
+ * 经 linux_write 出去的（挂了钩子一次都没触发），改挂在信号送达点最稳。 */
+static void lx_bt_hex(uint64_t v)
+{
+    char b[19];
+    uint32_t i;
+
+    b[0] = '0';
+    b[1] = 'x';
+    for (i = 0u; i < 16u; ++i) {
+        uint32_t nib = (uint32_t)((v >> (60u - 4u * i)) & 0xFu);
+        b[2u + i] = (char)((nib < 10u) ? ((char)('0' + nib))
+                                       : ((char)('a' + (nib - 10u))));
+    }
+    b[18] = 0;
+    sh_print(SH_PLAIN, b);
+}
+
+static void lx_bt_dump(struct regs *r)
+{
+    static uint32_t done;
+    uint32_t k;
+
+    if (done != 0u || r == (struct regs *)0 || (r->cs & 3u) != 3u) {
+        return;
+    }
+    done = 1u;
+    sh_print(SH_PLAIN, "[bt] rsp=");
+    lx_bt_hex(r->rsp);
+    sh_print(SH_PLAIN, " rip=");
+    lx_bt_hex(r->rip);
+    sh_print(SH_PLAIN, "\n");
+    for (k = 0u; k < 128u; ++k) {
+        uint8_t qb[8];
+        uint64_t q = 0u;
+        const char *nm = (const char *)0;
+        uint64_t mo = 0u;
+        uint32_t bi;
+
+        if (syscall_copy_from_user(r->rsp + (uint64_t)k * 8u, qb, 8u) != 0) {
+            break;                  /* 走到栈顶没映射的地方就停 */
+        }
+        for (bi = 0u; bi < 8u; ++bi) {
+            q |= ((uint64_t)qb[bi]) << (8u * bi);
+        }
+        if (lx_mod_lookup(q, &nm, &mo) == 0) {
+            continue;
+        }
+        sh_print(SH_PLAIN, "[bt] ");
+        sh_print_u32(SH_PLAIN, k);
+        sh_print(SH_PLAIN, " ");
+        sh_print(SH_PLAIN, nm);
+        sh_print(SH_PLAIN, "+");
+        lx_bt_hex(mo);
+        sh_print(SH_PLAIN, "\n");
+    }
+}
+
 
 /* [M17] 计数：投递了几个、真的送到（终止）了几个 */
 static uint32_t g_sig_sent;
@@ -365,6 +427,9 @@ void task_check_signals(struct regs *r)
             uint32_t before = cur->sig_pending;
             cur->sig_pending &= ~bit;
             ++g_sig_delivered;
+            if (sig == 6u) {            /* [N8] SIGABRT：先把调用栈抓下来 */
+                lx_bt_dump(r);
+            }
             if (cur->sig_linux_frame != 0u && cur->sig_restorer[sig] != 0u) {
                 deliver_linux_frame(cur, r, sig);
             } else {
