@@ -2930,3 +2930,72 @@ execve=2  killed=0
 2. 帧里 0xcf1c480 这类 `.data` 假帧要过滤掉：只保留落在 `.text`
    （`0x202c000–0xc7d5f60`）和 `.plt` 段内的值，栈会干净很多。
 3. 真正确定"谁传了负长度"之后，才是改 Chrome 侧数据的那一步。
+
+## 批次 47：抓到真正的调用点 —— chrome+0x39bdb75
+
+### 47.1 方法：用"noreturn 函数的返回地址"做精确判据
+
+`__throw_bad_array_new_length` 是 noreturn，所以**调用者的返回地址一定留在栈上**，
+而且那条 `ra-5` 处的指令必须正好是 `e8 rel32`、目标等于该函数。这个判据比
+"值落在模块区间里"强得多，能把 `0xcf1c480` 那类 `.data` 假帧全部筛掉。
+
+先离线在 `build/n6/find_throw.py` 里定位这个函数：
+
+```
+string file_off=0xf7ff20 vaddr=0xf7ff20 len=55
+lea refs to string: ['0x5e1d2d4']
+func starts: ['0x5e1d2d0']
+call sites: 5510 处（说明它是被内联进各种分配点的通用函数）
+```
+
+⇒ `__throw_bad_array_new_length` 入口是 **chrome vaddr 0x5e1d2d0**
+（运行时 `0x45e1d2d0`）。
+
+然后把这个判据写进内核 `task_abort_backtrace()`：扫栈时对每个 qword 读
+`q-5` 处的 5 个字节，是 `e8` 且 `q + rel32 == 0x45e1d2d0` 就报 `[bt!]`。
+
+### 47.2 实测：一击命中
+
+```
+[bt!] caller ret=0x00000000439bdb7a k=69
+```
+
+反汇编核实：
+
+```
+39bdb70: e9 1b ff ff ff   jmp  39bda90
+39bdb75: e8 56 f7 45 02   call 5e1d2d0        ← 就是它
+39bdb7a: 67 0f b9 40 01   ud1  0x1(%eax),%eax  ← __builtin_unreachable 标记
+39bdb87: cc ... cc                              ← 函数到此结束（填充）
+```
+
+函数范围：**chrome+0x39bda60 – 0x39bdb86**，约 0x126 字节。
+里面有 `movabs $0xfffffffc00000000,%rax` 这类掩码运算，
+形态上就是 `operator new[] / __libcpp_allocate` 那条通用分配垫片
+—— 它负责在长度越界时抛 `bad_array_new_length`。
+
+### 47.3 这个分配函数的调用者只有 4 处
+
+`build/n6/find_caller.py` 扫全 `.text` 的 `e8`：
+
+```
+callers of 0x39bda60: 4
+  0x20cdd59    ← partition_alloc 区域
+  0x39bd97c    ← 同一个编译单元内部
+  0x39be09e    ← 同一个编译单元内部
+  0x499ff0b
+```
+
+而 b47a 的普通栈里还留着一个 `chrome+0x39bf405`，和 `0x39be09e` 同一片区域
+——**它就是这条链的上一层**：某处代码 → `0x39bf405` 附近的函数 → `new[]`
+→ 长度检查失败 → `__throw_bad_array_new_length`。
+
+### 47.4 下一步
+
+1. 反汇编 `0x39bf3xx – 0x39bf4xx`，确认它和 `0x39be09e` 那个调用点的关系，
+   并把 `0x39bda60` 的 4 个调用点各自的上下文（传进 `rdi` 的长度从哪来）摊开。
+2. 把同样的"noreturn 返回地址"判据再往上用一层：找到调用 `0x39bf405`
+   所在函数的那条 `call`，一路走到能把名字对上的地方
+   （`ProfileImpl` / `StoragePartitionImpl` 那一层）。
+3. 到这里已经能确定：**不是内核把长度算错，是 Chrome 自己在构造一个
+   超大 `new[]`**；接下来是查那个长度是从哪个配置/路径算出来的。

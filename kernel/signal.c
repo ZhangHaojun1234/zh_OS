@@ -55,6 +55,27 @@ void task_abort_backtrace(struct regs *r)
         for (bi = 0u; bi < 8u; ++bi) {
             q |= ((uint64_t)qb[bi]) << (8u * bi);
         }
+        /* [N10] 精确找"谁调用了 __throw_bad_array_new_length"。
+         * 该函数在 chrome 里是 vaddr 0x5e1d2d0（运行时 0x45e1d2d0），
+         * 它是 noreturn，所以栈上一定留着调用者的返回地址 ra，
+         * 且 ra-5 处那条指令必须正好是 `e8 rel32`、目标等于该函数。
+         * 这个判据比"值落在模块区间里"强得多，能直接把噪声帧筛掉。 */
+        if (q >= 0x40000000ull && q < 0x4D300000ull && q >= 5u) {
+            uint8_t pre[5];
+            if (syscall_copy_from_user(q - 5u, pre, 5u) == 0 && pre[0] == 0xE8u) {
+                int32_t rel = (int32_t)((uint32_t)pre[1] |
+                                        ((uint32_t)pre[2] << 8) |
+                                        ((uint32_t)pre[3] << 16) |
+                                        ((uint32_t)pre[4] << 24));
+                if ((uint64_t)((int64_t)q + (int64_t)rel) == 0x45E1D2D0ull) {
+                    sh_print(SH_PLAIN, "[bt!] caller ret=");
+                    lx_bt_hex(q);
+                    sh_print(SH_PLAIN, " k=");
+                    sh_print_u32(SH_PLAIN, k);
+                    sh_print(SH_PLAIN, "\n");
+                }
+            }
+        }
         if (lx_mod_lookup(q, &nm, &mo) == 0) {
             continue;
         }
