@@ -2392,6 +2392,28 @@ static uint32_t g_ep_adds;          /* epoll_ctl(ADD) 次数 */
 static uint32_t g_sp_w, g_sp_r, g_sp_wb, g_sp_rb;
 static uint32_t g_scm_rx;      /* [N7] 成功交付过 fd 的 recvmsg 次数 */
 
+/* [N7] futex 事件流水。
+ * 早停模式（b41a / b43a）里 pid=1 卡在 futex 上、只被调度 6 次就再没醒过，
+ * 而"谁该唤醒它"完全不可见 —— 用 g_futex_wakes 这种计数器只能看出总数，
+ * 看不出那个地址到底有没有人来 WAKE。这里按时间顺序打前 48 次 futex 操作。 */
+static void lx_fx_note(const char *kind, uint64_t uaddr, uint32_t v)
+{
+    static uint32_t n;
+    if (n >= 48u) {
+        return;
+    }
+    ++n;
+    sh_print(SH_PLAIN, "[fx] ");
+    sh_print(SH_PLAIN, kind);
+    sh_print(SH_PLAIN, " pid=");
+    sh_print_u32(SH_PLAIN, task_current_pid());
+    sh_print(SH_PLAIN, " a=");
+    lx_wd_hex(uaddr);
+    sh_print(SH_PLAIN, " v=");
+    sh_print_u32(SH_PLAIN, v);
+    sh_print(SH_PLAIN, "\n");
+}
+
 uint32_t syscall64_ring_get(uint32_t pid, uint32_t back)
 {
     uint32_t pos;
@@ -5829,18 +5851,23 @@ static void syscall64_linux_dispatch(struct regs *r)
         const uint64_t op = r->rsi & 0x7Fu;
         if (op == 0u || op == 9u) {      /* FUTEX_WAIT / FUTEX_WAIT_BITSET */
             ++g_futex_waits;
+            lx_fx_note("W", r->rdi, (uint32_t)r->rdx);
             /* WAIT 的 timeout 是相对；WAIT_BITSET 的相对/绝对由 CLOCK_REALTIME
              * 标志位决定，这里按 Linux 默认（CLOCK_MONOTONIC 绝对）处理。 */
             r->rax = (uint64_t)(int64_t)task_futex_wait_current(
                 r, r->rdi, r->rdx, r->r10, (uint32_t)(op == 9u), (uint32_t)r->r9);
         } else if (op == 1u || op == 10u) { /* FUTEX_WAKE / FUTEX_WAKE_BITSET */
             ++g_futex_wakes;
+            lx_fx_note("K", r->rdi, (uint32_t)r->rdx);
             r->rax = (uint64_t)task_futex_wake_bits(r->rdi, (uint32_t)r->rdx,
                                                     (uint32_t)r->r9);
         } else if (op == 3u) {          /* FUTEX_REQUEUE(uaddr,3,nr_wake,val2,nr_requeue) */
+            lx_fx_note("Q", r->rdi, (uint32_t)r->rdx);
             r->rax = (uint64_t)task_futex_requeue(r->rdi, (uint32_t)r->rdx,
                                                   r->r8, (uint32_t)r->r10);
         } else if (op == 4u) {          /* FUTEX_CMP_REQUEUE：先比对 uaddr 的值 */
+            lx_fx_note("C", r->rdi, (uint32_t)r->rdx);
+
             if (syscall_user_ptr_ok(r->rdi, 4u) &&
                 *(volatile uint32_t *)(uintptr_t)r->rdi != (uint32_t)r->rdx) {
                 r->rax = (uint64_t)(int64_t)-11;   /* EAGAIN */

@@ -2740,3 +2740,63 @@ execve=0  killed=0
    真正的问题常常是**持有者线程自己先死了**（比如被 `task_fault` 收尸），
    锁就永远悬空。b31 里改过一次"按 cr3 整组收尸"，这里要复核：
    一个线程死了以后，它持有的 futex 有没有被释放/唤醒。
+
+## 批次 44：futex 流水 + 抓到 Chrome 自己的死因原文
+
+### 44.1 改动
+
+`LX_SYS_FUTEX` 加了事件流水（前 48 次）：`[fx] W/K/Q/C pid= a=0x... v=`
+—— W=WAIT、K=WAKE、Q=REQUEUE、C=CMP_REQUEUE。目的：早停模式里
+"谁该唤醒 pid=1"完全不可见，只有这种逐条流水能回答。
+
+### 44.2 实测：这一轮没进早停，走的是"确定崩溃"那一支
+
+```
+execve=2  killed=0
+[fx] K pid=1 a=0x0000000060162f18 v=2147483647
+[fx] K pid=1 a=0x0000000060162f18 v=2147483647
+[fx] K pid=1 a=0x000000004d0e1438 v=2147483647
+[fx] W pid=1 a=0x000000005ffff220 v=0
+[fx] K pid=2 a=0x000000005ffff220 v=2147483647
+[fx] K pid=1 a=0x000000005ffff1d8 v=1
+[fx] K pid=1 a=0x000000004cf243b8 v=2147483647
+```
+
+全程只有 **1 次 WAIT**，而且后面的 `K pid=2 a=0x5ffff220` 把它正常唤醒了
+（`v=INT_MAX` 就是 glibc 的 `wake all`）。所以这一轮 **不存在 futex 死锁**，
+早停模式是偶发的，不是必然。
+
+### 44.3 关键突破：fd 2 接通生效，抓到 Chrome 的死因原文
+
+上一批接的 fd 2 只跑了一轮早停（没走到写日志的地方），这一批终于跑到：
+
+```
+n=0 rd=1 wr=1 e=1 r=0 bad_array_new_length was thrown in -fno-exceptions mode
+[kernel] SIG? -> entering the user handler (saved frame in the TCB)
+[kernel] pid 1 terminated by SIG? (6), exit code 134
+```
+
+这是**十几批以来第一次直接看到 Chrome 自己写出来的错误文本**。
+它一次性确认了三件事：
+
+1. **b37 从栈上捡碎片反推出的结论是对的** —— 真的是
+   `new T[n]` 带负长度 → libc++ `__throw_bad_array_new_length`。
+2. **不是内存损坏导致的乱跳**，是 Chrome 主动判断数组长度非法后自杀。
+3. `dead=134`（128+6=SIGABRT）说明 b38 的"信号默认动作=终止"确实生效，
+   不再是卡在 glibc `abort()` 的兜底 `hlt` 上。
+
+崩溃点也变确定了：`pid=1 st=3 last_nr=14 nrs=645 urip=0x60b6c904 dead=134`，
+和 b42 第四次运行的数字**完全一致**（nrs=645 / dead=134 / last_nr=14）。
+所以 B 模式里至少这一支是**可复现**的，不是随机的。
+
+`0x60b6c904` 比 libc `abort()` 的兜底 `hlt`（`0x60b6c96e`）早 0x6a 字节，
+正好落在 abort 里 `raise` 之前 —— 和"消息写完立刻自杀"的时序对得上。
+
+### 44.4 下一步（已经很清楚）
+
+死因文本出现的这一刻，**用户栈还是完好的**（还没 unwind）。
+所以在 `linux_write()` 的 fd==2 分支里加一条：buffer 里出现
+`"bad_array_new_length"` 时，沿 `r->rsp` 扫 64 个 qword、把落在
+chrome 映射区间（`0x40000000`–`0x4D200000`）里的值全部用 `lx_mod_lookup`
+反查成 `模块+偏移` 打出来 —— 就能直接拿到**是谁调用了那个负长度的 `new[]`**，
+不用再猜。
