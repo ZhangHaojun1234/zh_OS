@@ -600,6 +600,25 @@ static void ff_hex64(const char *label, uint64_t v)
     sh_print(SH_PLAIN, b);
 }
 
+/* [N7] 给崩溃诊断用：查当前地址空间里某个 va 的 PTE 原值。
+ * 只读、不建表，没映射（连 PTE 页都没有）就返回 0。 */
+uint64_t vmm_pte_query(uint64_t va)
+{
+    vmm_space_t *s = vmm_current_space_ptr();
+    uint64_t *pt;
+    uint64_t idx;
+
+    if (s == (vmm_space_t *)0) {
+        return 0u;
+    }
+    pt = vmm_pte_page(s, va, 0);
+    if (pt == (uint64_t *)0) {
+        return 0u;
+    }
+    idx = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+    return pt[idx];
+}
+
 /* [N7] 物理帧别名检测器。
  * b34 已经把"虚拟地址发重"排除掉了（两轮 0 命中）。那么"两个对象互相覆盖"
  * 剩下的唯一可能就是**同一个物理帧被两个虚拟页同时指着**：一边写页表/数据，

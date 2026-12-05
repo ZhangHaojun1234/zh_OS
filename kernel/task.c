@@ -2931,6 +2931,21 @@ void task_fault(struct regs *r)
     sh_print_u32(SH_ERR, (uint32_t)r->vector);
     sh_print(SH_ERR, " rip=");
     show_hex64(r->rip);
+    /* [N7] 崩的那条指令所在的页，PTE 到底长什么样。
+     * vector=13 只说明解引用了一个非规范地址（这种不写 CR2），完全没有别的线索；
+     * 把 rip 这一页的 PTE 打出来，就能立刻区分"这是匿名按需页(coW 后 NX 被抹掉)"
+     * 还是"文件映射的库代码"——之前在这里猜了两轮都猜反。 */
+    {
+        uint64_t fp = vmm_pte_query(r->rip);
+        sh_print(SH_ERR, " ripte=");
+        show_hex64(fp);
+        sh_print(SH_ERR, " p=");
+        sh_print_u32(SH_ERR, (uint32_t)(fp & PAGE_PRESENT));
+        sh_print(SH_ERR, " nx=");
+        sh_print_u32(SH_ERR, (uint32_t)((fp >> 63) & 1ull));
+        sh_print(SH_ERR, " cw=");
+        sh_print_u32(SH_ERR, (uint32_t)((fp >> 9) & 1ull));
+    }
     sh_print(SH_ERR, " rsp=");
     show_hex64(r->rsp);
     sh_print(SH_ERR, " rbp=");

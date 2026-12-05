@@ -170,6 +170,9 @@ uint32_t vmm_count_vmas(const vmm_space_t *s);
 /* [N3] 当前任务的地址空间指针（不是副本；mmap/brk 要改 heap_top，必须用指针）。 */
 vmm_space_t *vmm_current_space_ptr(void);
 
+/* [N7] 崩溃诊断：读当前空间里某个 va 的 PTE 原值（不建表，没映射返回 0）。 */
+uint64_t vmm_pte_query(uint64_t va);
+
 /* 当前任务的地址空间（由 kernel/task.c 实现，避免 vmm 反向依赖 task） */
 int vmm_current_space(vmm_space_t *out);
 
