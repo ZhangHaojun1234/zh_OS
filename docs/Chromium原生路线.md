@@ -2093,3 +2093,77 @@ fp4=0x4e024461 fp5=0x4e0232c8   <- 0x4e0232c0 就是 ld.so 入口 +8
   "libc++abi 把异常文本写在自己栈帧里"的崩溃，真正的调用者往往在
   100~200 字节之外，6 个根本捞不到。
 - 看门狗行加 `nrs=` / `sw=`，这是本轮判定"死循环 vs 卡住"的关键。
+
+## 批次 33：mmap 的 bump 指针必须只增不减（brk 回缩会让同一段地址发两次）
+
+### 33.1 现象：字符串被当成 link_map 指针
+
+修好 rt_sigaction 之后，zygote 子进程能 execve 了，但紧接着在 ld.so 里 #GP：
+
+```
+vector=13  rip=0x4e014d24  (ld.so + 0x14d24)
+rsi=0x6e696c657362696c
+```
+
+反汇编 `build/ldso.elf` 0x14d24：
+
+```
+14cf5: orb   $0x2,0x355(%rsi)     ; map->l_reserved
+14cee: mov   0x400(%rsi),%rdx     ; rdx = map->l_initfini（以 NULL 结尾的 link_map* 数组）
+14d01: mov   (%rdx),%rsi          ; rdx[0]
+14d17: mov   (%rdx,%rax,1),%rsi   ; rdx[i]
+14d24: testb $0x43,0x355(%rsi)    ; <-- 崩在这，rsi 是 "libselin"
+```
+
+`l_initfini` 前几项是正常的 link_map 指针，中间某一项变成了 DT_NEEDED 的**字符串内容**。
+也就是说，一块仍然被当作"指针数组"使用的内存，被后一次字符串分配覆盖了。
+
+另外 `_dl_check_map_versions: Assertion 'needed != NULL' failed` 也跟着出现 ——
+同一个根因：依赖表里的指针被字符串踩掉。
+
+### 33.2 根因：brk 回缩之后，mmap 从退回去的位置重新发地址
+
+`vmm_heap_alloc`（mmap 的 bump 分配）和 `vmm_heap_brk`（brk）原来共用同一个
+`s->heap_top`：
+
+```c
+/* 旧代码 */
+va = VMM_USER_HEAP_BASE + s->heap_top;   /* mmap 取地址 */
+s->heap_top += need;                     /* 推进 */
+...
+s->heap_top = new_va - VMM_USER_HEAP_BASE;   /* brk：直接覆盖，可正可负 */
+```
+
+glibc 的 malloc 会 `sbrk(-x)` 把堆顶还回去（systrim）。`heap_top` 一退，
+下一次 `mmap` 就从**退回去的位置**开始 bump —— 而那段地址 glibc 仍然当作
+自己的堆在用（页还映射着、数据还在）。于是同一段虚拟地址被发给两个主人：
+一个是指针数组，一个是字符串，谁后写谁赢。
+
+### 33.3 修法：分配水位与逻辑 break 分开
+
+`vmm_space_t` 新增 `heap_used`，语义是"已经发出去的水位，只增不减"：
+
+- `vmm_heap_alloc` 从 `heap_used` 起分配并推进它（不再看 `heap_top`）。
+- `vmm_heap_brk` 只改 `heap_top`（`brk(0)` 仍返回真实的逻辑 break），
+  并把 `heap_used` 抬到不低于 `heap_top`。
+- `vmm_space_create` / `vmm_space_clone` / `vmm_space_destroy` 同步初始化、
+  继承、清零。fork 出来的子进程必须继承水位，否则它从 0 重新 bump，
+  会把父进程已在用的堆区再发一遍。
+
+### 33.4 效果
+
+- `execve path=/chrome/chrome-headless-shell` 从 **1 次变成 2 次**
+  （argc=7 和 argc=6，两个 zygote 子进程都起来了）。
+- 但是主进程仍然在别处崩同一类错误：
+
+```
+vector=13  rip=0x449fb977
+rax=0x747573736e62696c        -> "libnssut"（libnssutil3.so）
+fp1=0x449fad37  browser_task_executor.cc
+fp2=0x45e1ab07  headless/app/headless_shell.cc OnBrowserStart
+```
+
+同一个形态：字符串覆盖了指针数组。说明还存在**第二个会重复发址的地方**，
+下一步要在 `vmm_heap_alloc` / `vmm_high_alloc` / `vmm_space_want` 三处加
+"最近发出去的 (va,len) 环形记录 + 重叠即报"，直接把重复的那一对地址抓出来，
+不再靠崩溃现场反推。

@@ -314,6 +314,7 @@ int vmm_space_create(vmm_space_t *s, uint64_t va_base)
     s->pd_pa = pd_pa;
     s->pt_pa = 0u;
     s->heap_top = 0u;
+    s->heap_used = 0u;
     s->va_base = va_base;
     s->desire = desire;
     s->pt_pages = pt_pages;
@@ -1105,10 +1106,10 @@ uint64_t vmm_heap_alloc(vmm_space_t *s, uint64_t len, uint32_t flags)
      * 改成在 `linux_mmap` 里做"匿名映射与已登记文件 VMA 重叠就换地址"。 */
     (void)changed;
     (void)pass;
-    if (s->heap_top + need > VMM_USER_HEAP_SPAN) {
+    if (s->heap_used + need > VMM_USER_HEAP_SPAN) {
         return 0u;
     }
-    va = VMM_USER_HEAP_BASE + s->heap_top;
+    va = VMM_USER_HEAP_BASE + s->heap_used;
     /* [N6] chrome 的 4 个 PT_LOAD 一直铺到 0x4D112DC8，把匿名堆起点 0x44000000
      * 包在它的 .text（R E，只读）里面。ld.so 用 mmap(NULL) 拿到那个地址当 hint
      * 再 MAP_FIXED 摆 libc，第一次写就写进只读代码段（#PF err=7）当场死。
@@ -1126,7 +1127,7 @@ uint64_t vmm_heap_alloc(vmm_space_t *s, uint64_t len, uint32_t flags)
     if (vmm_space_want(s, va, need, flags) != 0) {
         return 0u;
     }
-    s->heap_top += need;
+    s->heap_used += need;
     return va;
 }
 
@@ -1156,6 +1157,11 @@ uint64_t vmm_heap_brk(vmm_space_t *s, uint64_t new_break)
         }
     }
     s->heap_top = new_va - VMM_USER_HEAP_BASE;
+    /* [N7] 水位只增不减：brk 缩小之后，已经发出去的那段虚拟地址仍然被
+     * glibc 当成自己的堆在用，mmap 绝不能从它里面再切一块。 */
+    if (s->heap_top > s->heap_used) {
+        s->heap_used = s->heap_top;
+    }
     return new_va;
 }
 
@@ -1576,6 +1582,9 @@ int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src, uint32_t *pages_ou
         dst->desire[i] = src->desire[i];
     }
     dst->heap_top = src->heap_top;
+    /* [N7] 水位也要跟着继承：fork 出来的子进程要是从 0 重新开始 bump，
+     * 会把父进程已在用的堆区再发一遍。 */
+    dst->heap_used = src->heap_used;
     if (vmm_vma_clone(dst, src) != 0) {
         return -1;
     }
@@ -1699,6 +1708,7 @@ int vmm_space_destroy(vmm_space_t *s, uint32_t *pages_out)
     s->pd_pa = 0u;
     s->pt_pa = 0u;
     s->heap_top = 0u;
+    s->heap_used = 0u;
 
     if (pages_out != (uint32_t *)0) {
         *pages_out = freed_pages;

@@ -86,6 +86,14 @@ typedef struct {
      * 只有真映射/缺页时才分配。数组本身 4KB，不再预占 2MB 页表。 */
     uint64_t *pt_pages;
     uint64_t heap_top;   /* 堆区已提交到的字节偏移（相对 VMM_USER_HEAP_BASE） */
+    /* [N7] 分配水位。brk 可以被 glibc 缩小（malloc 的 systrim 会 sbrk(-x) 把
+     * 顶部还回去），而我们还不能真的回收已映射的页。如果 mmap 的 bump 指针
+     * 跟着 heap_top 一起退回去，同一个虚拟地址就会被发两次：一次是 glibc
+     * 仍当作自己堆在用的老区域，一次是新 mmap 的返回值。实测后果就是
+     * ld.so 的 l_initfini 数组里出现字符串内容（rsi=0x6e696c657362696c
+     * 即 "libselin"），把字符串当 link_map 指针解引用 → #GP。
+     * heap_used 只增不减，mmap 从它起分配；brk 只改 heap_top（逻辑 break）。 */
+    uint64_t heap_used;
     /* [N5.2c] 按需页标记改成 2 bit/页的位图：1GB arena 只占 64KB。
      * 0 = 没映射也没登记；VMM_WANT_* 位 = 登记为按需页。 */
     uint8_t *desire;
