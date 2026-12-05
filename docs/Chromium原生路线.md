@@ -2661,3 +2661,35 @@ b33 修堆水位 → 崩到 libnssutil3；b39 修 NX → 崩点又换。每一�
 
 只写了基线数据和方向判断。ISO 与 b41 完全相同（22,278,144 字节），
 所以 release 资产和 VBox 回归都不需要重跑。
+
+### 42.5 追加：第四次运行验证了 b38 的信号修复
+
+基线跑完之后又跑了一次（同 ISO、同命令、4 核），这次 **killed=0**。看门狗数据：
+
+```
+[wd] pid=1 st=3 last_nr=14  nrs=645  sw=403  dead=134
+[wd] pid=3 st=3 last_nr=231 nrs=435  dead=127
+[wd] pid=4 st=3 last_nr=231 nrs=460  dead=127
+```
+
+- `dead=134 = 128 + 6`，**6 是 SIGABRT** → pid=1 是被 SIGABRT 正常终止的，不是异常崩溃
+- `last_nr=14` 是 `rt_sigprocmask` —— 正是 glibc `abort()` 在 `raise(SIGABRT)` 前那一句
+- pid=3/4 的 `dead=127` 是 `_exit(127)`
+
+**所以 b38 那个"信号默认动作 = 终止"是真的生效了**：abort 现在不会再走到 `hlt`
+（ring3 下 #GP），而是干净地死在 SIGABRT 上。这解释了为什么这次 `[task] killed`
+是 0 —— 它不是没崩，是**换成走信号这条路死掉了**。
+
+代价是：`[task] killed` 那行详尽的取证（PTE/模块/CR2）不会再出现，因为走的是
+`task_terminate_by_signal()` 而不是 `task_fault()`。
+
+### 42.6 由此确定的两件事
+
+1. **主进程死在 nrs=645 次系统调用处**，比 b33 时期"跑到 browser_task_executor"
+   早了一个数量级。abort 的原因仍然没抓到，因为 Chrome 的 FATAL 消息是写到
+   **fd 2** 的，而我们没有把 `write(2, ...)` 接到串口上 —— 所以日志一条都看不到。
+   **下一步最该做的就是接通 fd 2**：一条 `write(fd==2) -> sh_print` 就能把
+   Chrome 全部的 `[FATAL:...]` 打出来，这比任何内存取证都直接。
+2. 崩点随机（ld.so / 三处 chrome 偏移）说明多核下还有竞态，
+   `phys_alloc_frames` 的"查位图→置位→清零"不是原子的，
+   `vmm_space_want` 的 desire 位图也没有原子操作，这两个都是明确候选。
