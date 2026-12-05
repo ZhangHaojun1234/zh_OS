@@ -503,6 +503,10 @@ void syscall64_init(void)
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
     efer = ((uint64_t)hi << 32) | (uint64_t)lo;
     efer |= 1ull;
+    /* [N7] EFER.NXE(bit 11)：打开 PTE 的 NX 位。开着它以后，匿名堆页标 NX，
+     * 坏跳转就当场 #PF（cr2 = 目标地址、栈上就是调用者），而不是跑进数据里
+     * 连跑几百条指令才撞 #GP —— 前几批就是因为这个把崩点认错了好几次。 */
+    efer |= (1ull << 11);
     __asm__ volatile("wrmsr" : : "c"(0xC0000080u), "a"((uint32_t)(efer & 0xFFFFFFFFu)),
                      "d"((uint32_t)(efer >> 32)));
 

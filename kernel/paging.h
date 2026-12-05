@@ -16,6 +16,9 @@
 /* [ADD] M15：PTE 第 9 位（x86-64 留给 OS 用的三位之一）。
  * 置位表示"这一页是 COW 页"：父子共享、只读，谁写谁触发 #PF 再复制一份。 */
 #define PAGE_COW        (1ULL << 9)
+/* [N7] PTE 第 63 位：不可执行。要求 EFER.NXE=1（syscall64_init 里已打开）。
+ * 匿名按需页（堆/栈）标上它，坏跳转就当场 #PF，而不是跑进数据里撞 #GP。 */
+#define PAGE_NX         (1ULL << 63)
 
 /* 建立 4 级页表并恒等映射低 1GB，然后加载 CR3。 */
 void paging_init(void);

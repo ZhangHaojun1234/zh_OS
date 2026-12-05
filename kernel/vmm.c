@@ -600,6 +600,53 @@ static void ff_hex64(const char *label, uint64_t v)
     sh_print(SH_PLAIN, b);
 }
 
+/* [N7] 物理帧别名检测器。
+ * b34 已经把"虚拟地址发重"排除掉了（两轮 0 命中）。那么"两个对象互相覆盖"
+ * 剩下的唯一可能就是**同一个物理帧被两个虚拟页同时指着**：一边写页表/数据，
+ * 另一边还当自己的堆在用。
+ * 这里记住最近 4096 次 (空间, 帧, va)，同一个空间里同一帧出现在两个不同 va
+ * 就当场打出来。按空间指针过滤，父进程和 fork 子进程共享 COW 帧是合法的。 */
+#define VMM_FR_RING 4096u
+static uint64_t g_fr_pa[VMM_FR_RING];
+static uint64_t g_fr_va[VMM_FR_RING];
+static const vmm_space_t *g_fr_sp[VMM_FR_RING];
+static uint32_t g_fr_head;
+static uint32_t g_fr_reports;
+
+static void vmm_frame_note(vmm_space_t *s, uint64_t pa, uint64_t va)
+{
+    uint32_t i;
+
+    if (pa == 0u) {
+        return;
+    }
+    if (g_fr_reports < 12u) {
+        for (i = 0u; i < VMM_FR_RING; ++i) {
+            if (g_fr_pa[i] != pa || g_fr_sp[i] != s) {
+                continue;
+            }
+            if (g_fr_va[i] == va) {
+                return;             /* 同一个页重复缺页，正常 */
+            }
+            ++g_fr_reports;
+            sh_print(SH_PLAIN, "  [alias] pa=");
+            ff_hex64("", pa);
+            sh_print(SH_PLAIN, " va1=");
+            ff_hex64("", g_fr_va[i]);
+            ff_hex64(" va2=", va);
+            sh_newline();
+            break;
+        }
+    }
+    g_fr_pa[g_fr_head] = pa;
+    g_fr_va[g_fr_head] = va;
+    g_fr_sp[g_fr_head] = s;
+    g_fr_head = g_fr_head + 1u;
+    if (g_fr_head >= VMM_FR_RING) {
+        g_fr_head = 0u;
+    }
+}
+
 static int vmm_high_fault(vmm_space_t *s, uint64_t va, uint64_t err)
 {
     struct vmm_vma *v;
@@ -1012,11 +1059,12 @@ static int vmm_demand_fault_here(vmm_space_t *s, uint64_t va, uint64_t err)
     if (pa == 0u) {
         return 0;                   /* 没内存：交给上层按真异常处理 */
     }
-    flags = PAGE_PRESENT | PAGE_USER;
+    flags = PAGE_PRESENT | PAGE_USER | PAGE_NX;
     if ((want & VMM_WANT_WRITE) != 0u) {
         flags |= PAGE_WRITABLE;
     }
     pt[pte_index] = (pa & PHYS_MASK) | flags;
+    vmm_frame_note(s, pa & PHYS_MASK, va);
     vmm_want_set(s->desire, index, 0u); /* 这个承诺已经兑现了 */
 
     ++g_demand_faults;
