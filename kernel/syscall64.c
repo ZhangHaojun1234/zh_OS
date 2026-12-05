@@ -6228,11 +6228,62 @@ void syscall64_set_linux_abi(int on)
     g_linux_abi = (on != 0) ? 1 : 0;
 }
 
+/* [N11] 负返回值统计。
+ * 目前的判断是：某个"返回长度/偏移"的系统调用返回 -1，调用方没查错，
+ * 直接当成长度丢进容器 resize，于是 count >= 2^61，operator new[] 抛
+ * bad_array_new_length。按 (pid, nr) 累计，abort 时一次性打出来。 */
+#define LX_NEG_SLOTS 24u
+static struct {
+    uint32_t pid;
+    uint32_t nr;
+    uint32_t cnt;
+} g_neg[LX_NEG_SLOTS];
+static uint32_t g_neg_used;
+
+void lx_neg_note(uint32_t pid, uint32_t nr)
+{
+    uint32_t i;
+
+    if (nr > 400u) {
+        return;
+    }
+    for (i = 0u; i < g_neg_used; ++i) {
+        if (g_neg[i].pid == pid && g_neg[i].nr == nr) {
+            ++g_neg[i].cnt;
+            return;
+        }
+    }
+    if (g_neg_used < LX_NEG_SLOTS) {
+        g_neg[g_neg_used].pid = pid;
+        g_neg[g_neg_used].nr = nr;
+        g_neg[g_neg_used].cnt = 1u;
+        ++g_neg_used;
+    }
+}
+
+void lx_neg_dump(void)
+{
+    uint32_t i;
+
+    for (i = 0u; i < g_neg_used; ++i) {
+        sh_print(SH_PLAIN, "[neg] pid=");
+        sh_print_u32(SH_PLAIN, g_neg[i].pid);
+        sh_print(SH_PLAIN, " nr=");
+        sh_print_u32(SH_PLAIN, g_neg[i].nr);
+        sh_print(SH_PLAIN, " n=");
+        sh_print_u32(SH_PLAIN, g_neg[i].cnt);
+        sh_print(SH_PLAIN, "\n");
+    }
+}
+
 void syscall64_dispatch(struct regs *r)
 {
     if (g_linux_abi != 0) {
         uint32_t slot = g_lx_trace_pos;
         syscall64_linux_dispatch(r);
+        if ((int64_t)r->rax < 0 && (int64_t)r->rax >= -4095) {
+            lx_neg_note(task_current_pid(), (uint32_t)g_cur_sys_nr);
+        }
         if ((int64_t)r->rax < 0 && (int64_t)r->rax >= -4095 &&
             g_lx_fail_lines < 40u) {
             ++g_lx_fail_lines;

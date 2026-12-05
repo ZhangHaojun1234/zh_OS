@@ -37,6 +37,7 @@ void task_abort_backtrace(struct regs *r)
         return;
     }
     done = 1u;
+    lx_neg_dump();          /* [N11] 先把"谁返回过 -1"摊开 */
     sh_print(SH_PLAIN, "[bt] rsp=");
     lx_bt_hex(r->rsp);
     sh_print(SH_PLAIN, " rip=");
