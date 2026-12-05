@@ -2999,3 +2999,73 @@ callers of 0x39bda60: 4
    （`ProfileImpl` / `StoragePartitionImpl` 那一层）。
 3. 到这里已经能确定：**不是内核把长度算错，是 Chrome 自己在构造一个
    超大 `new[]`**；接下来是查那个长度是从哪个配置/路径算出来的。
+
+## 批次 48：那个 `new[]` 到底在检查什么 —— 长度 ≥ 2^61
+
+### 48.1 反汇编 0x39bda60，语义完全对上
+
+```
+39bda67: mov    %rsi,%rbx          ; rbx = count
+39bda6a: mov    %rdi,%r14          ; r14 = out_ptr（容器对象）
+39bda6d: test   %rsi,%rsi
+39bda70: je     39bdb6e            ; count == 0 → 走空指针分支
+39bda76: mov    %rbx,%rax
+39bda79: shr    $0x3d,%rax         ; count >> 61
+39bda7d: jne    39bdb75            ; ← 非零就 throw bad_array_new_length
+39bda83: lea    0x0(,%rbx,8),%rdi  ; bytes = count * 8
+39bda8b: call   3d54570 <_Znam@@Base>       ; operator new[](bytes)
+39bda90: mov    (%r14),%rdi
+39bda93: mov    %rax,(%r14)                 ; 存新指针
+39bdaa3: call   3046230 <_ZdaPvm@@Base>     ; 释放旧数组
+39bdaa8: mov    %rbx,0x8(%r14)              ; 存新长度
+```
+
+所以这个函数是 "**给 8 字节元素的数组换一块 count 那么大的存储**"，
+签名是 `(容器对象, count)`。它的越界判据不是 `count*8` 溢出，
+而是 **`count >> 61 != 0`，也就是 count ≥ 2^61**。
+
+这一点把范围一下缩死了：**普通的大数（比如 0xFFFFFFFF）不会触发它** ——
+4G × 8 = 32GB，那会走 `operator new[]` 抛 `bad_alloc`。
+能落到这里的 count 只有两类：**`(size_t)-1`（即 0xFFFF...FFFF）**，
+或者一个被当成整数的**指针值**。
+
+`-1` 是最像的：`read()` / `getdents` / `readlink` / `stat` / `sysconf`
+之类返回 -1 时，如果调用方没查错就把它当成长度丢进 `resize()`，就是这副样子。
+
+### 48.2 上一层：一个带溢出检查的 resize
+
+```
+39be08a: cmp    %r14,%r12
+39be091: jbe    39be207          ; r12 <= r14 就不用动
+39be097: mov    -0x40(%rbp),%rdi ; 容器
+39be09b: mov    %r12,%rsi        ; count = r12
+39be09e: call   39bda60          ; ← 就是这里
+```
+
+而同一片代码里还有：
+
+```
+39bf403: mov    %rsi,%rax
+39bf406: add    %r12,%rax
+39bf409: jb     39bfbc7          ; 加法溢出了就跳
+```
+
+说明这个编译单元本身在做长度算术、还带溢出保护 —— 也就是说
+**Chrome 自己的代码是谨慎的**，是喂进来的那个 `r12` 一开始就是垃圾值。
+
+### 48.3 结论与下一步
+
+现在的判断已经能写成一句话：
+**某个 `read`/`getdents`/`stat` 类的系统调用返回了 -1（或别处的指针值），
+被容器当成长度去 resize，于是 `count ≥ 2^61`，`operator new[]` 前置检查
+直接抛 `bad_array_new_length`。**
+
+下一步要抓的是"这个 count 从哪进来"：
+
+1. 在 `task_abort_backtrace` 里把 `[bt!]` 那一帧的 `k=69` 附近再往外扩，
+   同时把该函数入口参数（`rdi`/`rsi` 在 call 前的值）打出来 ——
+   只要看到 `rsi = 0xFFFFFFFFFFFFFFFF`，就能确定是 -1 那条路。
+2. 更省事的办法：给"返回 -1 的系统调用"加一张计数表，
+   在 abort 时把这 8 个 pid 各自的 `-1` 次数打出来，看哪个号最可疑。
+   候选优先级：`getdents64`(217)、`readlinkat`(267)、`newfstatat`(262)、
+   `read`(0)、`lseek`(8) —— 这几个都是"返回长度/偏移"的。
