@@ -1283,6 +1283,35 @@ static uint64_t linux_write(uint64_t fd, uint64_t buf_ptr, uint64_t len)
     if (tab == (zfile_t *)0 || syscall_copy_from_user(buf_ptr, buf, want) != 0) {
         return (uint64_t)-1;
     }
+    /* [N7] fd 1 / fd 2 直接接到串口。
+     * Chrome 用 --enable-logging=stderr 把日志全写 fd 2，而这里以前只会
+     * file_append 到 ramfs 里的文件，等于全部扔掉 —— 所以十几批里一条
+     * [FATAL:...] 都没看见，只能从栈上捡 "bad_arra" 这种碎片反推。
+     * 限 256KB，防止刷屏把 VGA/串口顶掉。 */
+    if (fd == 1u || fd == 2u) {
+        static uint32_t g_con_bytes;
+        char chunk[65];
+        uint32_t off = 0u;
+
+        if (g_con_bytes >= (256u << 10)) {
+            return want;
+        }
+        while (off < (uint32_t)want) {
+            uint32_t n = 0u;
+            while (off < (uint32_t)want && n < 64u) {
+                chunk[n] = (char)buf[off];
+                ++n;
+                ++off;
+            }
+            chunk[n] = 0;
+            sh_print(SH_PLAIN, chunk);
+            g_con_bytes += n;
+            if (g_con_bytes >= (256u << 10)) {
+                break;
+            }
+        }
+        return want;
+    }
     return (uint64_t)file_append(tab, ZH_MAX_FDS, (int)fd, buf, want);
 }
 
