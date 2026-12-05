@@ -2478,3 +2478,54 @@ pid=1 vector=13 rip=0x449fb977 ripte=0x579b225 p=1 nx=0 cw=1 mod=?
 
 `cw=1` 又出现一次：COW 页。`vmm_map_4k_cow()` 和 `vmm_space_clone()` 里重建 flags
 时丢 NX 的事还没修，这会让"坏跳转当场 #PF"这个诊断手段一直失效。
+
+## 批次 39：COW 保留 NX——崩溃形态由 #GP 变成 #PF，第一次拿到 CR2
+
+### 39.1 修的是什么
+
+`vmm_map_4k_cow()` 和 `vmm_space_clone()` 里四处重建 PTE 时都是**从零拼 flags**：
+
+```c
+pt[index] = (pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+```
+
+原 PTE 的 NX 位就这么丢了。后果是 fork 之后所有页都变成可执行：
+一次坏跳转不会当场 #PF，而是跑进数据里跑一段再撞 #GP，而 **#GP 不写 CR2**，
+只剩下一个 rip。b34/b35/b37 三批都在这种"没有 CR2"的现场上猜，猜了两轮还猜反。
+
+修法：给 `vmm_map_4k_cow()` 加第 4 个参数 `keep`，把源 PTE 的 `PAGE_NX` 带过去；
+`vmm_space_clone()` 里改写源 PT 的两处也同样 `| (pte & PAGE_NX)`。
+
+### 39.2 效果：vector 从 13 变 14
+
+b38a（修 NX 前）：
+
+```
+pid=1 vector=13 rip=0x449fb977 ripte=... p=1 nx=0 cw=1 mod=?
+```
+
+b39a（修 NX 后）：
+
+```
+pid=1 vector=14 rip=0x438d75ef ripte=0x0746a225 p=1 nx=0 cw=1 mod=?
+cr2=0xfffffffffffffdff  err=0x0000000000000004
+```
+
+**`err=0x4`** = 页不存在 + 用户态 + 读。**`cr2` 终于有值了。**
+
+### 39.3 这个 CR2 是第一个真正可追的坏值
+
+`0xfffffffffffffdff` = `-0x201`，是一个**符号扩展过的负偏移被当成指针用**。
+它不是非规范地址（非规范会走 #GP），而是一个合法但属于内核高半区的地址，
+所以用户态一读就 #PF。
+
+这和之前那些 `"libnssut"` / `"libselin"`（ASCII、非规范）不是同一批值，
+说明现在抓到的可能是**更早、更原始**的那个错误：某个长度/偏移算成了负数，
+再拿去当指针或数组下标。
+
+### 39.4 下一步
+
+在 `vmm_page_fault()` 里对 `cr2 >= VMM_HIGH_BASE` 的用户态缺页打一行
+`[ubad] cr2=... rip=... mod=...`，把"谁拿这个负值去解引用"直接钉到函数上。
+现在 `mod` 反查已经能用（对 chrome 自己要靠 ELF 装载表，还没接），
+所以下一步顺便把 execve 装载的段也登记进模块表。

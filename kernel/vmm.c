@@ -459,8 +459,11 @@ uint32_t vmm_count_wanted(const vmm_space_t *s)
     return n;
 }
 
-/* [ADD] M15：把一帧以"只读 + COW"的方式映射进 s（父子共享的那种页）。 */
-int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa)
+/* [ADD] M15：把一帧以"只读 + COW"的方式映射进 s（父子共享的那种页）。
+ * [N7] 第 4 个参数把原 PTE 的 NX 位带过来。以前这里从零重建 flags，
+ * fork 之后所有页都变成可执行，"跳进数据"就永远不会当场 #PF，
+ * 崩点每次都比真凶晚几百条指令，诊断因此绕了好几批。 */
+int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa, uint64_t keep)
 {
     uint64_t index;
     uint64_t desire_index;
@@ -482,7 +485,8 @@ int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa)
             return -1;
         }
         index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
-        pt[index] = (pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+        pt[index] = (pa & PHYS_MASK) | (keep & PAGE_NX) |
+                    PAGE_PRESENT | PAGE_USER | PAGE_COW;
         return 0;
     }
     desire_index = (va - s->va_base) >> 12;
@@ -492,7 +496,8 @@ int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa)
     }
     index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
     /* 注意：这里不带 PAGE_WRITABLE ， 写就会 #PF，那就是 COW 的入口。 */
-    pt[index] = (pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+    pt[index] = (pa & PHYS_MASK) | (keep & PAGE_NX) |
+                PAGE_PRESENT | PAGE_USER | PAGE_COW;
     vmm_want_set(s->desire, desire_index, 0u); /* 已经存在的页不再需要"愿望" */
     return 0;
 }
@@ -1649,10 +1654,11 @@ int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src, uint32_t *pages_ou
             src_pa = pte & PHYS_MASK;
             va = src->va_base + (uint64_t)slot * 0x200000ULL +
                  (uint64_t)i * VMM_PAGE_SIZE;
-            if (vmm_map_4k_cow(dst, va, src_pa) != 0) {
+            if (vmm_map_4k_cow(dst, va, src_pa, pte) != 0) {
                 return -1;
             }
-            src_pt[i] = (src_pa & ~0xFFFULL) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+            src_pt[i] = (src_pa & ~0xFFFULL) | (pte & PAGE_NX) |
+                        PAGE_PRESENT | PAGE_USER | PAGE_COW;
             phys_share_frame(src_pa);
             ++shared;
         }
@@ -1690,10 +1696,11 @@ int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src, uint32_t *pages_ou
                         va = ((uint64_t)(VMM_HIGH_PML4_FIRST + pi) << 39) +
                              ((uint64_t)di << 30) + ((uint64_t)si << 21) +
                              ((uint64_t)ti << 12);
-                        if (vmm_map_4k_cow(dst, va, src_pa) != 0) {
+                        if (vmm_map_4k_cow(dst, va, src_pa, pte) != 0) {
                             return -1;
                         }
-                        pt[ti] = (src_pa & PHYS_MASK) | PAGE_PRESENT | PAGE_USER | PAGE_COW;
+                        pt[ti] = (src_pa & PHYS_MASK) | (pte & PAGE_NX) |
+                                 PAGE_PRESENT | PAGE_USER | PAGE_COW;
                         phys_share_frame(src_pa);
                         ++shared;
                     }

@@ -133,7 +133,7 @@ int vmm_space_clone(vmm_space_t *dst, const vmm_space_t *src,
 
 /* 查 va 在本空间里的物理地址；没映射返回 0（本内核不用物理地址 0，够用）。 */
 /* [ADD] M15：copy-on-write fork 的几件套。 */
-int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa);
+int vmm_map_4k_cow(vmm_space_t *s, uint64_t va, uint64_t pa, uint64_t keep);
 int vmm_cow_fault(uint64_t va, uint64_t err);
 uint32_t vmm_cow_shared_count(void);
 uint32_t vmm_cow_copy_count(void);
