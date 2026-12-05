@@ -3389,6 +3389,15 @@ static void lx_wd_hex(uint64_t v)
 static void lx_wd_tasks(void)
 {
     uint32_t pi;
+    /* [N12] [neg] 表挂在 abort 路径上时，遇到"没走到 abort"的那几轮就永远看不到。
+     * 改成看门狗第 3 次巡检时无条件打一次，不管最后死在哪一支都能拿到数据。 */
+    {
+        static uint32_t wd_calls;
+        ++wd_calls;
+        if (wd_calls == 3u) {
+            lx_neg_dump();
+        }
+    }
     for (pi = 1u; pi < (uint32_t)TASK_MAX; ++pi) {
         const task_t *tt = task_lookup(pi);
         if (tt == (const task_t *)0 || tt->state == TASK_FREE) {

@@ -3120,3 +3120,64 @@ execve=2
    这样不管走哪条分支都能拿到数据。
 3. 把 `0x2044318` 和 `0x39bdb75` 两条路的公共上游找出来 —— 如果它们都经过
    同一处"读分区元数据"，那就锁定一个点了。
+
+## 批次 50：[neg] 表终于拿到数据 —— readlink 是最大嫌疑
+
+### 50.1 改动
+
+`[neg]` 表原来只在 abort 路径上打印，遇到"没走到 abort"的轮次就永远看不到。
+改成**看门狗第 3 次巡检时无条件打一次**，不管最后死在哪一支都能拿到数据。
+
+### 50.2 实测
+
+```
+[neg] pid=1 nr=21  n=2     21  = access
+[neg] pid=1 nr=334 n=1     334 = rseq（本来就该 ENOSYS）
+[neg] pid=1 nr=137 n=2     137 = statfs
+[neg] pid=1 nr=257 n=5     257 = openat
+[neg] pid=1 nr=72  n=1     72  = fcntl
+[neg] pid=1 nr=89  n=2     89  = readlink      ← 只有它"返回长度"
+[neg] pid=2 nr=4   n=2     4   = stat
+[neg] pid=3 nr=13  n=1     13  = rt_sigaction
+[neg] pid=3 nr=21  n=1
+[neg] pid=4 nr=13  n=1
+[neg] pid=4 nr=21  n=1
+```
+
+同一轮 `[bt!] caller ret=0x439bdb7a` 又出现了 —— 也就是
+`bad_array_new_length` 那条路确实还会走，和分配器 #GP 交替出现。
+
+### 50.3 为什么单单怀疑 readlink
+
+在这张表里，**只有 `readlink(89)` 的返回值天然是"长度"**。
+`access`/`statfs`/`fcntl`/`openat`/`stat`/`rt_sigaction` 的返回值都是状态码，
+-1 只会让分支走错，不会被当成长度。
+
+而 `readlink` 返回 -1、调用方没查错直接 `resize(ret)`，
+`ret` 就会被当成 `size_t` = `0xFFFFFFFFFFFFFFFF` ——
+**正好满足 b48 反汇编出来的判据 `count >> 61 != 0`**，
+`operator new[]` 立刻抛 `bad_array_new_length`。这条链能一路对上：
+
+```
+readlink() = -1
+   → vector<char>::resize((size_t)-1)
+      → count >> 61 = 0x7  （非零）
+         → 0x39bdb75 call __throw_bad_array_new_length
+            → abort() → SIGABRT → dead=134
+```
+
+### 50.4 为什么 readlink 会失败
+
+Chrome 启动早期一定会 `readlink("/proc/self/exe")`、`readlink("/proc/self/cwd")`。
+我们的合成 `/proc` 里，`/proc/self/exe` 很可能**没有实现**，
+或者返回的是 EINVAL（不是符号链接）而不是写回路径，
+于是 Chrome 拿到 -1。
+
+### 50.5 下一步
+
+1. 把 `readlink` 失败时的**路径**打出来（复用 `[lx fail]` 里已有的 path 打印，
+   把 nr=89 加进那个白名单）。一轮就能确认是不是 `/proc/self/exe`。
+2. 给 `readlink` 补上 `/proc/self/exe` → 写回 `/chrome/chrome-headless-shell`，
+   `/proc/self/cwd` → `/`，其余返回 EINVAL 但**长度写 0**（而不是 -1）。
+3. 顺带把 `access` 的 2 次失败也记下来 —— sandbox 用的 `access(F_OK)` 失败会让
+   Chrome 走降级路径，虽然不致命但会改变行为。
