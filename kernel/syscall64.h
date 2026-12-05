@@ -63,4 +63,8 @@ void syscall64_memfd_test(void);
 /* [N6] fork 后给复制过去的 socketpair fd 补引用计数（fs/file 层不管端点语义）。 */
 void lx_sp_retain_table(void *tab, int n);
 
+/* [N7] 崩溃诊断：查一个运行时地址落在哪个已加载模块（.so / 主程序）里，
+ * 成功返回 1 并填模块名与文件内偏移，失败返回 0。 */
+int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off);
+
 #endif /* ZH_OS_SYSCALL64_H */

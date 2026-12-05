@@ -186,6 +186,53 @@ static int g_lx_trace_on;
  * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
 static int g_lx_verbose;
 static uint32_t g_fm_lines;   /* [N6] [fm] 只打前 40 条，防止刷屏 */
+/* [N7] 已加载模块表：崩溃时 rip 落在哪个 .so、文件内偏移多少。
+ * 之前靠事后 grep `[fm]` 日志反查，结果 `[fm]` 只打前 40 条、chrome 有 176 条
+ * 映射，直接查成空的，把"库代码"误判成"堆里执行"，白走两批。 */
+#define LX_MOD_MAX 200u
+static char g_mod_name[LX_MOD_MAX][28];
+static uint64_t g_mod_va[LX_MOD_MAX];
+static uint64_t g_mod_len[LX_MOD_MAX];
+static uint64_t g_mod_off[LX_MOD_MAX];
+static uint32_t g_mod_count;
+
+static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t off)
+{
+    uint32_t n;
+    uint32_t i;
+
+    if (name == (const char *)0 || g_mod_count >= LX_MOD_MAX) {
+        return;
+    }
+    n = g_mod_count;
+    for (i = 0u; i < 27u && name[i] != 0; ++i) {
+        g_mod_name[n][i] = name[i];
+    }
+    g_mod_name[n][i] = 0;
+    g_mod_va[n] = va;
+    g_mod_len[n] = len;
+    g_mod_off[n] = off;
+    ++g_mod_count;
+}
+
+/* 给崩溃诊断用：va 落在哪个模块里，返回 1 并填名字/文件偏移。 */
+int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off)
+{
+    uint32_t i;
+
+    for (i = 0u; i < g_mod_count; ++i) {
+        if (va >= g_mod_va[i] && va < g_mod_va[i] + g_mod_len[i]) {
+            if (name != (const char **)0) {
+                *name = g_mod_name[i];
+            }
+            if (off != (uint64_t *)0) {
+                *off = g_mod_off[i] + (va - g_mod_va[i]);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
 static uint32_t g_lx_fail_lines;  /* [N6] 失败 syscall 只打前 40 条 */
 static uint32_t g_open_fail_lines;  /* [N6] /chrome/ 打开失败，只打前 24 条 */
 static int g_fstat_lines;      /* [N6] fstat 取证行的上限计数器 */
@@ -791,7 +838,8 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         /* [N6] 每个文件映射打一行（chrome 只加载几十个 .so，日志可接受）。
          * 崩溃时只有 RIP 落在 0x60xxxxxx 这种堆区地址，没这条就不知道
          * 到底跑进了哪个库。只打前 40 条，避免刷屏把 VGA 顶掉。 */
-        if (g_fm_lines < 40u) {
+        lx_mod_record(node->name, va, len, off);
+        if (g_fm_lines < 200u) {
             ++g_fm_lines;
             sh_print(SH_PLAIN, "  [fm] ");
             sh_print(SH_PLAIN, node->name);

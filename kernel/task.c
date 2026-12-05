@@ -2945,6 +2945,20 @@ void task_fault(struct regs *r)
         sh_print_u32(SH_ERR, (uint32_t)((fp >> 63) & 1ull));
         sh_print(SH_ERR, " cw=");
         sh_print_u32(SH_ERR, (uint32_t)((fp >> 9) & 1ull));
+        /* [N7] 直接给"哪个 .so + 文件内偏移"，不再事后拼 [fm] 日志。 */
+        {
+            const char *mname = (const char *)0;
+            uint64_t moff = 0ull;
+
+            if (lx_mod_lookup(r->rip, &mname, &moff) != 0) {
+                sh_print(SH_ERR, " mod=");
+                sh_print(SH_ERR, mname);
+                sh_print(SH_ERR, "+0x");
+                show_hex64(moff);
+            } else {
+                sh_print(SH_ERR, " mod=?");
+            }
+        }
     }
     sh_print(SH_ERR, " rsp=");
     show_hex64(r->rsp);

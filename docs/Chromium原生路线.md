@@ -2355,3 +2355,73 @@ pid=4 的栈上直接躺着那条 FATAL 消息（小端逐 8 字节读出来）�
    对照内核合成的 `/proc`、`/sys` 内容，查字段宽度不一致。
 3. zygote：把 `thread_helpers.cc` 那个 CHECK 要的前提（`/proc/self/task` 目录
    能否解析出线程数）补齐。
+
+## 批次 37：崩溃行直接给出「模块 + 文件偏移」，主进程崩点定位到 glibc abort 的末路
+
+### 37.1 之前为什么查不到
+
+`[fm]` 只打印前 40 条（当年为了不刷屏），可 chrome 要加载 44 个 .so、每张 4 段，
+一共 176 条映射。拿地址去 grep `[fm]` 经常是空的，于是把"库代码"误判成
+"堆里执行"，b34/b35 两批都栽在这上面。
+
+这轮把映射表搬进内核：`lx_mod_record()` 记下每个映射的 (名字, va, len, 文件偏移)，
+上限 200 条；`lx_mod_lookup(va)` 给任意运行时地址反查模块名和文件内偏移。
+`task_fault` 的崩溃行末尾直接多一段：
+
+```
+mod=libc.so.6+0x0x000000000002896e
+```
+
+（`0x0x` 是 `show_hex64` 自带前缀又拼了一次，纯观感，回头修。）
+
+### 37.2 主进程崩点：glibc `abort()` 里的 `hlt`
+
+`rip=0x60b6c96e` → `libc.so.6` 文件偏移 `0x2896e`。从 `abort` 符号起点
+（0x288c5）对齐反汇编：
+
+```
+28948: lea -0xb8(%rbp),%rsi
+2894f: mov $0x8,%r10d
+28955: movq $0x20,-0xb8(%rbp)
+28960: xor %edx,%edx
+28962: mov $0x1,%edi          ; SIG_BLOCK
+28967: mov $0xe,%eax          ; rt_sigprocmask
+2896c: syscall
+2896e: hlt                    <<< 死在这
+2896f: mov $0x7f,%edi
+28974: call _exit(127)
+```
+
+`hlt` 在 CPL=3 是 **#GP**，所以 `vector=13` 名副其实，和"非规范地址"无关
+（前两批把 13 一律当成非规范解引用，这里得纠正）。
+
+这一段是 glibc `abort()` 的最后兜底路径：先 `raise(SIGABRT)`，如果进程还活着，
+再 `_exit(127)`。**能执行到 `hlt`，说明 `raise(SIGABRT)` 之后进程没有被杀掉**
+—— 我们的信号投递没有实现"默认动作 = 终止进程"。所以这不是崩因，是崩因的下游。
+
+### 37.3 崩因链重新梳理
+
+1. 某处 `new T[n]` 拿到负长度 →
+2. libc++ `__throw_bad_array_new_length`（`-fno-exceptions` 模式）→ 打
+   `"bad_array_new_length was thrown in -fno-exceptions mode"` →
+3. `abort()` →
+4. `raise(SIGABRT)` 没能终止进程（我们的信号默认动作是空的）→
+5. 走到兜底 `hlt` → #GP → 内核收尸。
+
+b34 看到栈上那串 `"bad_arra"` 是第 2 步写进去的，完全正常。真正的坏东西
+是第 1 步的 n。
+
+### 37.4 另外：`cw=1` 说明 COW 会把 NX 抹掉
+
+这页 `cw=1`（COW 位）、`nx=0`。`vmm_map_4k_cow()` 以及 `vmm_space_clone()`
+里那两处 `src_pt[i] = ... | PAGE_PRESENT | PAGE_USER | PAGE_COW` 都是
+**从零重建 flags**，原 PTE 的 NX 位就丢了。要修就得把旧 PTE 的 NX 带过去。
+
+### 37.5 下一步（优先级）
+
+1. **实现信号默认动作 = 终止进程**（SIGABRT/SIGSEGV/SIGBUS 等）。
+   这样 abort 会在第 4 步干净退出，`[task] killed` 里就能看到真正的调用栈，
+   而不是绕到 `hlt`。
+2. 顺着 `fp0/fp1`（0x45e0980d / 0x45e1d2e2 都是 chrome 代码）往上层找到
+   那个 `new T[n]`，看 n 从哪个字段来 —— 现在有模块反查，能精确定位到函数。
+3. 修 COW 丢 NX。
