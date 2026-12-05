@@ -264,10 +264,49 @@ static void deliver_linux_frame(task_t *cur, struct regs *r, uint32_t sig)
 }
 
 /*
+ * [N7] Linux 的信号默认动作：下面这些号没人装 handler 时必须**终止进程**。
+ * 这里踩过一个很贵的坑：原来只认 KILL/INT/TERM，其余一律当"没有默认动作"丢掉，
+ * 于是 glibc abort() 里 raise(SIGABRT) 顺利返回、进程还活着，abort 继续走到
+ * 最后兜底的 hlt（在 CPL=3 是 #GP），崩溃现场就从"abort 带原因"变成了
+ * "vector=13 at libc.so.6+0x2896e"，真相被埋了一整批。
+ * 默认是忽略的（SIGCHLD/SIGURG/SIGWINCH）不在这里，落进 default 分支。
+ */
+static int sig_default_terminates(uint32_t sig)
+{
+    switch (sig) {
+    case 1u:  /* SIGHUP  */
+    case 2u:  /* SIGINT  */
+    case 3u:  /* SIGQUIT */
+    case 4u:  /* SIGILL  */
+    case 5u:  /* SIGTRAP */
+    case 6u:  /* SIGABRT */
+    case 7u:  /* SIGBUS  */
+    case 8u:  /* SIGFPE  */
+    case 9u:  /* SIGKILL */
+    case 10u: /* SIGUSR1 */
+    case 11u: /* SIGSEGV */
+    case 12u: /* SIGUSR2 */
+    case 13u: /* SIGPIPE */
+    case 14u: /* SIGALRM */
+    case 15u: /* SIGTERM */
+    case 24u: /* SIGXCPU */
+    case 25u: /* SIGXFSZ */
+    case 26u: /* SIGVTALRM */
+    case 27u: /* SIGPROF */
+    case 29u: /* SIGIO */
+    case 30u: /* SIGPWR */
+    case 31u: /* SIGSYS */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/*
  * 边界检查，位置等于 Linux 的 exit_to_user_mode_loop()。M18 加的三处，顺序跟 get_signal()
  * 里一样：有用户 handler（且不是 SIGKILL）就改帧，让它去跑 handler；SIGSTOP / SIGTSTP 默认
  * 动作是停住，作业控制要用；SIGCONT 默认动作是继续，对正在跑的进程无副作用。
- * 其余仍走 M17：SIGINT / SIGTERM / SIGKILL 自杀，退出码 128 + sig。
+ * 其余走 M17：默认动作是终止的号自杀，退出码 128 + sig。
  */
 void task_check_signals(struct regs *r)
 {
@@ -353,8 +392,8 @@ void task_check_signals(struct regs *r)
             continue;                   /* 它正在跑，本来就是"继续"状态 */
         }
 
-        if (sig != ZH_SIGKILL && sig != ZH_SIGINT && sig != ZH_SIGTERM) {
-            cur->sig_pending &= ~bit;  /* 其他号本版没有默认动作，丢掉 */
+        if (sig_default_terminates(sig) == 0) {
+            cur->sig_pending &= ~bit;  /* 默认动作是忽略/停住/本版不做的号，丢掉 */
             continue;
         }
 

@@ -2425,3 +2425,56 @@ b34 看到栈上那串 `"bad_arra"` 是第 2 步写进去的，完全正常。�
 2. 顺着 `fp0/fp1`（0x45e0980d / 0x45e1d2e2 都是 chrome 代码）往上层找到
    那个 `new T[n]`，看 n 从哪个字段来 —— 现在有模块反查，能精确定位到函数。
 3. 修 COW 丢 NX。
+
+## 批次 38：信号的默认动作必须真的终止进程
+
+### 38.1 根因
+
+`signal.c` 的投递循环里原来只有三个号会终止进程：
+
+```c
+if (sig != ZH_SIGKILL && sig != ZH_SIGINT && sig != ZH_SIGTERM) {
+    cur->sig_pending &= ~bit;   /* 其他号本版没有默认动作，丢掉 */
+    continue;
+}
+```
+
+也就是说 **SIGABRT 被直接丢掉了**。glibc 的 `abort()` 流程是：
+
+```
+raise(SIGABRT)  ->  期望进程在这里就死掉
+（活着才继续）  ->  _exit(127)
+（还活着才继续）->  hlt   <- CPL=3 下是 #GP
+```
+
+因为我们把 SIGABRT 丢了，`raise` 正常返回、进程还活着，于是一路走到最后的 `hlt`，
+`[task] killed` 里就只剩 `vector=13 rip=libc.so.6+0x2896e`，真正的原因
+（`bad_array_new_length`）被彻底埋掉。b34–b37 都在追这个假现场。
+
+### 38.2 修法
+
+按 Linux 的默认动作表补一个判定函数 `sig_default_terminates()`：
+
+- 终止：SIGHUP/INT/QUIT/ILL/TRAP/ABRT/BUS/FPE/KILL/USR1/SEGV/USR2/PIPE/ALRM/TERM/
+  XCPU/XFSZ/VTALRM/PROF/IO/PWR/SYS
+- 其余（SIGCHLD/SIGURG/SIGWINCH 这些默认忽略的，以及本版不做的 TSTP/TTIN/TTOU）落回原路
+
+### 38.3 本轮实测：没能验证到
+
+b38a 跑满 230s，`terminated by` 一条都没有 —— 这次主进程根本没走到 abort，
+而是回到了更早的崩点：
+
+```
+pid=1 vector=13 rip=0x449fb977 ripte=0x579b225 p=1 nx=0 cw=1 mod=?
+```
+
+`mod=?` 是预期的：chrome 自己是通过 `execve` 由 ELF 装载器铺段的，
+不走 `mmap` 的文件分支，所以不在模块表里。
+
+也就是说这次仍然是**运行间波动**（b33 就在这个地址崩过）。信号这条修好了，
+但"让 abort 干净退出、拿到真实调用栈"这个效果，本轮没测到，需要下一批再跑一次确认。
+
+### 38.4 附带确认
+
+`cw=1` 又出现一次：COW 页。`vmm_map_4k_cow()` 和 `vmm_space_clone()` 里重建 flags
+时丢 NX 的事还没修，这会让"坏跳转当场 #PF"这个诊断手段一直失效。
