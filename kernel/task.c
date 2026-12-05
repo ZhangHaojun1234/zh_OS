@@ -2828,10 +2828,16 @@ int task_stack_grow(uint64_t cr2, uint64_t err)
     if (cr2 >= g_stack_low_va || cr2 >= g_stack_top_va) {
         return 0;                       /* 不在待增长的窗口里 */
     }
-    limit = (g_stack_top_va > (64ull << 20)) ? (g_stack_top_va - (64ull << 20))
-                                             : 0u;
+    /* [N7] 上限从 64MB 抬到 192MB：b40 实测主进程的栈正好在
+     * 0x60000000-64MB 处打穿（cr2=0x5bfffeb8、err=6 写不存在的页），
+     * 说明 chrome 启动阶段真的用掉了 64MB 栈。再往上留 128MB。
+     * 不能一口气放到 512MB：栈顶 0x60000000 减 512MB 就是 VMM_USER_BASE，
+     * 会直接长进 chrome 自己的镜像（铺到 0x4D112DC8）。192MB 的下限是
+     * 0x54000000，离镜像顶还有 115MB 余量。 */
+    limit = (g_stack_top_va > (192ull << 20)) ? (g_stack_top_va - (192ull << 20))
+                                              : 0u;
     if (cr2 < limit) {
-        return 0;                       /* 超过 64MB 上限：真的栈溢出，杀 */
+        return 0;                       /* 超过上限：真的栈溢出，杀 */
     }
     if (!task_sched_active()) {
         return 0;
