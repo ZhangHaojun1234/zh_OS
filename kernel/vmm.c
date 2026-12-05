@@ -1084,6 +1084,61 @@ int vmm_page_fault(uint64_t va, uint64_t err)
     return fixed;
 }
 
+/* [N7] 重复发址检测器。
+ * 前两批都是靠崩溃现场反推"谁把字符串写进了指针数组"，绕了很远。这里直接
+ * 记住最近发出去的 (空间, va, len)，新发一段就和旧的比对，重叠当场打出来。
+ * 只留最近 192 条、最多报 16 次，避免刷屏。按空间指针区分，否则 fork 出来的
+ * 子进程和父进程用同一批虚拟地址会全是误报。 */
+#define VMM_DUP_RING 192u
+static uint64_t g_dup_va[VMM_DUP_RING];
+static uint64_t g_dup_len[VMM_DUP_RING];
+static const vmm_space_t *g_dup_sp[VMM_DUP_RING];
+static uint8_t g_dup_kind[VMM_DUP_RING];
+static uint32_t g_dup_head;
+static uint32_t g_dup_reports;
+
+static void vmm_dup_check(vmm_space_t *s, uint64_t va, uint64_t len, uint8_t kind)
+{
+    uint32_t i;
+
+    if (len == 0u || g_dup_reports >= 16u) {
+        return;
+    }
+    for (i = 0u; i < VMM_DUP_RING; ++i) {
+        if (g_dup_len[i] == 0u || g_dup_sp[i] != s) {
+            continue;
+        }
+        if (va < g_dup_va[i] + g_dup_len[i] && g_dup_va[i] < va + len) {
+            ++g_dup_reports;
+            sh_print(SH_PLAIN, "  [dup] new kind=");
+            sh_print_u32(SH_PLAIN, (uint32_t)kind);
+            ff_hex64(" va=", va);
+            ff_hex64(" end=", va + len);
+            sh_print(SH_PLAIN, " old kind=");
+            sh_print_u32(SH_PLAIN, (uint32_t)g_dup_kind[i]);
+            ff_hex64(" va=", g_dup_va[i]);
+            ff_hex64(" end=", g_dup_va[i] + g_dup_len[i]);
+            sh_newline();
+            return;
+        }
+    }
+}
+
+static void vmm_dup_record(vmm_space_t *s, uint64_t va, uint64_t len, uint8_t kind)
+{
+    if (len == 0u) {
+        return;
+    }
+    g_dup_va[g_dup_head] = va;
+    g_dup_len[g_dup_head] = len;
+    g_dup_sp[g_dup_head] = s;
+    g_dup_kind[g_dup_head] = kind;
+    g_dup_head = g_dup_head + 1u;
+    if (g_dup_head >= VMM_DUP_RING) {
+        g_dup_head = 0u;
+    }
+}
+
 /* [N3] 匿名堆区：只登记按需页，第一次访问才真分配帧。 */
 uint64_t vmm_heap_alloc(vmm_space_t *s, uint64_t len, uint32_t flags)
 {
@@ -1124,9 +1179,11 @@ uint64_t vmm_heap_alloc(vmm_space_t *s, uint64_t len, uint32_t flags)
             }
         }
     }
+    vmm_dup_check(s, va, need, 0u);
     if (vmm_space_want(s, va, need, flags) != 0) {
         return 0u;
     }
+    vmm_dup_record(s, va, need, 0u);
     s->heap_used += need;
     return va;
 }
@@ -1195,6 +1252,7 @@ uint64_t vmm_high_alloc(vmm_space_t *s, uint64_t len, uint32_t prot)
         return 0u;
     }
     va = VMM_HIGH_BASE + s->high_top;
+    vmm_dup_check(s, va, need, 1u);
     v = vmm_vma_new(va, va + need, prot);
     if (v == (struct vmm_vma *)0) {
         return 0u;
@@ -1202,6 +1260,7 @@ uint64_t vmm_high_alloc(vmm_space_t *s, uint64_t len, uint32_t prot)
     v->next = s->vmas;
     s->vmas = v;
     s->high_top += need;
+    vmm_dup_record(s, va, need, 1u);
     return va;
 }
 
