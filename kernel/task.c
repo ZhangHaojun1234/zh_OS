@@ -1404,6 +1404,30 @@ int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val,
         return -110;
     }
     cur->state = TASK_FUTEX;
+    /* [N7] 原子性补丁。Linux 的 FUTEX_WAIT 把"比对用户字 + 挂到桶队列"放在同一把
+     * 桶锁里完成；我们是先比对、再改 state，中间留了一个窗口：如果唤醒方恰好在这个
+     * 窗口里完成 store(新值) + wake，唤醒循环扫不到任何人（我们还没挂上），
+     * 之后用户字虽然变了，但已经没有任何人会再来叫我们 —— 永久睡死。
+     *
+     * 615 秒那轮就是死在这里：chrome 主线程在 SimpleThread::Start() 里等
+     * start_event_，sandbox_ipc_thread 已经跑进 Run() 并 wake 过一次，
+     * 主线程却停在 WaitableEvent::Wait 上，整个进程只剩 2 个任务。
+     *
+     * 解法是入队之后再比一次。唤醒方的顺序一定是"先写用户字，再 wake"，于是：
+     *   - 写值在入队之前 → 这次复查看得见，回 EAGAIN，用户态自己重新判断；
+     *   - 写值在入队之后 → 紧接着的 wake 一定能扫到我们。
+     * 两种情况都不会丢。 */
+    if (cur->futex_waiting == 0u) {
+        return 0;                      /* 已经被 waker 叫醒，rax 已经是 0 */
+    }
+    if (*(volatile uint32_t *)(uintptr_t)uaddr != (uint32_t)val) {
+        cur->state = TASK_RUNNING;
+        cur->futex_waiting = 0u;
+        cur->futex_addr = 0u;
+        cur->futex_deadline = 0u;
+        cur->futex_bits = 0u;
+        return -11;
+    }
     r->rax = 0u;                       /* 被唤醒时看到 0 */
     schedule_away();                   /* 不返回 */
     return 0;                          /* 不可达 */

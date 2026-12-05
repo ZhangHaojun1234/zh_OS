@@ -1470,7 +1470,7 @@ static uint64_t linux_fstat_fd(uint64_t fd, uint64_t st_ptr)
     if (st_ptr == 0u) {
         return (uint64_t)-14;
     }
-    if (kind == ZH_FD_SOCKET) {
+    if (kind == ZH_FD_SOCKET || kind == ZH_FD_UNIX || kind == ZH_FD_SP) {
         for (i = 0u; i < sizeof(st); ++i) {
             ((uint8_t *)(void *)&st)[i] = 0u;
         }
@@ -1807,6 +1807,10 @@ static int lx_sock_id_from_fd(uint64_t fd)
     return id;
 }
 
+/* [N7] AF_UNIX connect 被回 ECONNREFUSED 的次数：>0 说明 chrome 确实摸了 dbus
+ * （或者 ProcessSingleton 的实例探测），这是我们"拒绝得对"的证据。 */
+static uint32_t g_unix_refused;
+
 static uint64_t linux_socket(uint64_t domain, uint64_t type, uint64_t protocol)
 {
     zfile_t *tab = task_current_fds();
@@ -1815,8 +1819,24 @@ static uint64_t linux_socket(uint64_t domain, uint64_t type, uint64_t protocol)
     int base = (int)(type & 0xFu);     /* 低 4 位是真正的 type，其余是 SOCK_CLOEXEC 等标志 */
 
     (void)protocol;
+    /* [N7] AF_UNIX 命名套接字。以前 domain != 2 一律 EAFNOSUPPORT，
+     * 结果 dbus::Bus::Connect() 在 socket() 这一步就失败，Chromium 走的
+     * 是非 Linux 的分支，最后在 dbus/object_proxy.cc:124 CHECK 把自己打死。
+     * 真 Linux 上没有 dbus-daemon 时 socket() 是成功的、connect() 才回
+     * ECONNREFUSED，Chrome 在容器里天天这么跑也没事。所以这里必须让
+     * socket() 成功，把失败推到 connect()。 */
+    if (domain == 1u) {
+        if (base != 1 && base != 2) {
+            return (uint64_t)-94;
+        }
+        fd = file_alloc_kind(tab, ZH_MAX_FDS, ZH_FD_UNIX, (void *)(uintptr_t)1u, 0u);
+        if (fd < 0) {
+            return (uint64_t)-24;
+        }
+        return (uint64_t)(uint32_t)fd;
+    }
     if (domain != 2u) {
-        return (uint64_t)-97;          /* EAFNOSUPPORT：只支持 AF_INET */
+        return (uint64_t)-97;          /* EAFNOSUPPORT：只支持 AF_INET / AF_UNIX */
     }
     /* glibc 的 DNS 解析器实际传的是 SOCK_DGRAM|SOCK_CLOEXEC(0x80000)，
      * 早期版本只认 type==2，socket() 直接 EPROTONOSUPPORT，
@@ -1860,7 +1880,16 @@ static uint64_t linux_connect(uint64_t fd, uint64_t addr, uint64_t len)
     int id = lx_sock_id_from_fd(fd);
     uint8_t ip[4];
     uint16_t port;
+    void *n = (void *)0;
 
+    /* [N7] AF_UNIX：没有 dbus-daemon、也没有任何 unix 监听者，
+     * 按 Linux 语义回 ECONNREFUSED(-111)。 */
+    if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, (int)fd, &n) == ZH_FD_UNIX) {
+        (void)addr;
+        (void)len;
+        ++g_unix_refused;
+        return (uint64_t)-111;
+    }
     if (id < 0) {
         return (uint64_t)-9;           /* EBADF */
     }
@@ -1875,7 +1904,16 @@ static uint64_t linux_bind(uint64_t fd, uint64_t addr, uint64_t len)
     int id = lx_sock_id_from_fd(fd);
     uint8_t ip[4];
     uint16_t port;
+    void *n = (void *)0;
 
+    /* [N7] AF_UNIX 的 bind：真出个目录项也没意义，直接认下来。
+     * （ProcessSingleton 会 bind 一个 profile 目录下的路径，然后 connect 自己，
+     *  拿到 ECONNREFUSED 就认为"只有我一个实例"，正是想要的行为。） */
+    if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, (int)fd, &n) == ZH_FD_UNIX) {
+        (void)addr;
+        (void)len;
+        return 0u;
+    }
     if (id < 0) {
         return (uint64_t)-9;
     }
@@ -2263,6 +2301,7 @@ static uint32_t g_futex_wakes;
 static uint32_t g_tfd_creates;      /* timerfd_create 调用次数 */
 static uint32_t g_ep_adds;          /* epoll_ctl(ADD) 次数 */
 static uint32_t g_sp_w, g_sp_r, g_sp_wb, g_sp_rb;
+static uint32_t g_scm_rx;      /* [N7] 成功交付过 fd 的 recvmsg 次数 */
 
 uint32_t syscall64_ring_get(uint32_t pid, uint32_t back)
 {
@@ -2311,6 +2350,10 @@ void syscall64_event_stats(void)
     sh_print_u32(SH_PLAIN, g_sp_w);
     sh_print(SH_PLAIN, "/");
     sh_print_u32(SH_PLAIN, g_sp_r);
+    sh_print(SH_PLAIN, " scm=");
+    sh_print_u32(SH_PLAIN, g_scm_rx);
+    sh_print(SH_PLAIN, " ux=");
+    sh_print_u32(SH_PLAIN, g_unix_refused);
     sh_print(SH_PLAIN, " bytes=");
     sh_print_u32(SH_PLAIN, g_sp_wb);
     sh_print(SH_PLAIN, "/");
@@ -2366,6 +2409,10 @@ void syscall64_event_stats(void)
     }
 }
 
+/* [N7] 一条 socketpair 消息最多能带几个 fd。Chrome 的 zygote 传 sandbox fd 时
+ * 一般 1～2 个，4 个足够；多了直接 EPIPE 掉整条消息也不划算。 */
+#define LX_SP_MAXFDS 4
+
 typedef struct {
     int used;
     int closed[2];
@@ -2381,6 +2428,11 @@ typedef struct {
     uint32_t mhead[2];                 /* 每个方向的消息长度队列 */
     uint32_t mcount[2];
     uint32_t mlen[2][LX_SP_MSGS];
+    /* [N7] SCM_RIGHTS：一条消息可以顺带几个 fd。存的是发送方那一侧 fd 表项的
+     * 快照（kind/node/off/flags），接收方 recvmsg 时再在自己的表里分一个新号。
+     * 消息是成对入队出队的，所以这两个队列跟 mlen 用同一套下标。 */
+    int8_t   nfd[2][LX_SP_MSGS];
+    zfile_t  fdq[2][LX_SP_MSGS][LX_SP_MAXFDS];
     uint8_t buf[2][LX_SP_BYTES];
 } lx_sp_t;
 
@@ -2407,11 +2459,15 @@ static int lx_sp_idx(zfile_t *tab, int fd, int *ep)
 }
 
 /* 从端点 ep 收：数据来自对端写进来的 buf[ep ^ 1]。 */
-static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
+static int lx_sp_read_ex(int slot, int ep, uint8_t *buf, uint32_t len,
+                         zfile_t *out_fds, int *out_n)
 {
     lx_sp_t *s = &g_sps[slot];
     int dir = ep ^ 1;
 
+    if (out_n != (int *)0) {
+        *out_n = 0;
+    }
     for (;;) {
         if (s->used == 0) {
             return -9;
@@ -2424,6 +2480,19 @@ static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
                 /* 只取一条消息；调用方缓冲小就把这条消息剩下的字节丢掉
                  * （Linux 上等价于 MSG_TRUNC 的"截断"语义）。 */
                 msg = s->mlen[dir][s->mhead[dir]];
+                /* [N7] 顺手把这条消息带的 fd 快照交出去，然后清空该槽，
+                 * 免得下一条消息复用下标时把旧 fd 又发一遍。 */
+                if (out_fds != (zfile_t *)0 && out_n != (int *)0) {
+                    int k = s->nfd[dir][s->mhead[dir]];
+                    if (k > LX_SP_MAXFDS) {
+                        k = LX_SP_MAXFDS;
+                    }
+                    for (i = 0u; i < (uint32_t)k; ++i) {
+                        out_fds[i] = s->fdq[dir][s->mhead[dir]][i];
+                    }
+                    *out_n = (int)k;
+                }
+                s->nfd[dir][s->mhead[dir]] = 0;
                 s->mhead[dir] = (s->mhead[dir] + 1u) % LX_SP_MSGS;
                 s->mcount[dir]--;
                 if (msg > s->count[dir]) {
@@ -2454,7 +2523,13 @@ static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
     }
 }
 
-static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
+static int lx_sp_read(int slot, int ep, uint8_t *buf, uint32_t len)
+{
+    return lx_sp_read_ex(slot, ep, buf, len, (zfile_t *)0, (int *)0);
+}
+
+static int lx_sp_write_ex(int slot, int ep, const uint8_t *buf, uint32_t len,
+                          const zfile_t *fds, int nfds)
 {
     lx_sp_t *s = &g_sps[slot];
 
@@ -2488,6 +2563,14 @@ static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
             if (s->seqpacket != 0u) {
                 uint32_t slot2 = (s->mhead[ep] + s->mcount[ep]) % LX_SP_MSGS;
                 s->mlen[ep][slot2] = n;
+                /* [N7] fd 快照跟着这条消息一起入队。 */
+                if (nfds > LX_SP_MAXFDS) {
+                    nfds = LX_SP_MAXFDS;
+                }
+                s->nfd[ep][slot2] = (int8_t)nfds;
+                for (i = 0u; i < (uint32_t)nfds; ++i) {
+                    s->fdq[ep][slot2][i] = fds[i];
+                }
                 s->mcount[ep]++;
             }
             ++g_sp_w;
@@ -2498,10 +2581,17 @@ static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
     }
 }
 
+static int lx_sp_write(int slot, int ep, const uint8_t *buf, uint32_t len)
+{
+    return lx_sp_write_ex(slot, ep, buf, len, (const zfile_t *)0, 0);
+}
+
 /* [N6] sendmsg / recvmsg：Chromium 的 zygote 通信全部走 SOCK_SEQPACKET socketpair，
  * 第一条就是 base::UnixDomainSocket::SendMsg()。以前这里一律 ENOSYS，浏览器当场
  * FATAL "Cannot communicate with zygote"。先把 iovec 收成连续缓冲再交给 lx_sp_*，
  * SCM_RIGHTS（fd 传递）暂不处理 —— 启动阶段的 getSandboxStatus 用不到。 */
+static void lx_sp_retain_fd(zfile_t *tab, int fd);
+
 struct lx_iovec {
     void    *iov_base;
     uint64_t iov_len;
@@ -2523,11 +2613,13 @@ static uint64_t linux_sendmsg(uint64_t fd, uint64_t msg_ptr, uint64_t flags)
     zfile_t *tab = task_current_fds();
     struct lx_msghdr mh;
     uint8_t buf[LX_PIPE_BYTES + 8u];
+    zfile_t cap_fds[LX_SP_MAXFDS];
     uint64_t total = 0u;
     uint32_t i;
     int slot;
     int ep = 0;
     int n;
+    int nfds = 0;
 
     (void)flags;
     if (tab == (zfile_t *)0 ||
@@ -2560,7 +2652,47 @@ static uint64_t linux_sendmsg(uint64_t fd, uint64_t msg_ptr, uint64_t flags)
     if (slot < 0) {
         return (uint64_t)-38;          /* 不是 socketpair：维持 ENOSYS */
     }
-    n = lx_sp_write(slot, ep, buf, (uint32_t)total);
+    /* [N7] SCM_RIGHTS：把 msg_control 里的 fd 号换成 fd 表项快照。
+     * x86_64 上 cmsghdr 是 {size_t cmsg_len; int cmsg_level; int cmsg_type;}
+     * 共 16 字节，后面紧跟 4 字节的 fd 数组，下一段按 8 字节对齐。 */
+    {
+        uint64_t coff = 0u;
+
+        while (coff + 16u <= mh.msg_controllen && nfds < LX_SP_MAXFDS) {
+            struct { uint64_t len; int32_t level; int32_t type; } ch;
+            uint64_t clen;
+
+            if (syscall_copy_from_user((uint64_t)(uintptr_t)((uint8_t *)mh.msg_control + coff),
+                                       (uint8_t *)(void *)&ch, sizeof(ch)) != 0) {
+                break;
+            }
+            clen = ch.len;
+            if (clen < 16u || coff + clen > mh.msg_controllen || clen > 512u) {
+                break;
+            }
+            if (ch.level == 1 && ch.type == 1) {          /* SOL_SOCKET / SCM_RIGHTS */
+                uint32_t k = (uint32_t)((clen - 16u) / 4u);
+                uint32_t j;
+                for (j = 0u; j < k && nfds < LX_SP_MAXFDS; ++j) {
+                    int fdv = -1;
+                    uint32_t raw = 0u;
+
+                    if (syscall_copy_from_user((uint64_t)(uintptr_t)
+                                                   ((uint8_t *)mh.msg_control + coff + 16u + j * 4u),
+                                               (uint8_t *)(void *)&raw, 4u) != 0) {
+                        break;
+                    }
+                    fdv = (int)raw;
+                    if (fdv >= 0 && fdv < ZH_MAX_FDS && tab[fdv].used != 0u) {
+                        cap_fds[nfds] = tab[fdv];
+                        nfds += 1;
+                    }
+                }
+            }
+            coff += (clen + 7u) & ~(uint64_t)7u;
+        }
+    }
+    n = lx_sp_write_ex(slot, ep, buf, (uint32_t)total, cap_fds, nfds);
     if (n < 0) {
         return (uint64_t)(int64_t)n;
     }
@@ -2572,12 +2704,14 @@ static uint64_t linux_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t flags)
     zfile_t *tab = task_current_fds();
     struct lx_msghdr mh;
     uint8_t buf[LX_PIPE_BYTES + 8u];
+    zfile_t got_fds[LX_SP_MAXFDS];
     uint64_t cap = 0u;
     uint64_t done = 0u;
     uint32_t i;
     int slot;
     int ep = 0;
     int n;
+    int ngot = 0;
 
     (void)flags;
     if (tab == (zfile_t *)0 ||
@@ -2603,7 +2737,7 @@ static uint64_t linux_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t flags)
     if (slot < 0) {
         return (uint64_t)-38;
     }
-    n = lx_sp_read(slot, ep, buf, (uint32_t)cap);
+    n = lx_sp_read_ex(slot, ep, buf, (uint32_t)cap, got_fds, &ngot);
     if (n < 0) {
         return (uint64_t)(int64_t)n;
     }
@@ -2629,7 +2763,60 @@ static uint64_t linux_recvmsg(uint64_t fd, uint64_t msg_ptr, uint64_t flags)
         done += take;
     }
     mh.msg_flags = 0;
-    mh.msg_controllen = 0u;            /* 没有 SCM_RIGHTS：告诉对端"无 fd" */
+    /* [N7] SCM_RIGHTS：把收下来的 fd 快照在接收方表里分新号，再按 Linux 语义
+     * 写回一个 cmsghdr + fd 数组到 msg_control（放不下就一个都不给，并置
+     * MSG_CTRUNC(0x20)）。 */
+    if (ngot > 0 && mh.msg_control != (void *)0 &&
+        mh.msg_controllen >= 16u + (uint64_t)ngot * 4u) {
+        uint8_t ctl[16 + LX_SP_MAXFDS * 4];
+        int lvl = 1;                    /* SOL_SOCKET */
+        int typ = 1;                    /* SCM_RIGHTS */
+        uint64_t clen = 16u + (uint64_t)ngot * 4u;
+        int k;
+        int added = 0;
+        uint32_t i2;
+
+        for (i2 = 0u; i2 < 8u; ++i2) {
+            ctl[i2] = (uint8_t)(clen >> (8u * i2));
+        }
+        for (i2 = 0u; i2 < 4u; ++i2) {
+            ctl[8u + i2] = (uint8_t)((uint32_t)lvl >> (8u * i2));
+            ctl[12u + i2] = (uint8_t)((uint32_t)typ >> (8u * i2));
+        }
+        for (k = 0; k < ngot; ++k) {
+            int nfd = file_alloc_kind(tab, ZH_MAX_FDS, got_fds[k].kind,
+                                      got_fds[k].node, got_fds[k].off);
+            if (nfd < 0) {
+                break;
+            }
+            tab[nfd].flags = got_fds[k].flags;
+            if (got_fds[k].kind == ZH_FD_SP) {
+                lx_sp_retain_fd(tab, nfd);
+            }
+            ctl[16 + k * 4] = (uint8_t)(uint32_t)nfd;
+            ctl[17 + k * 4] = (uint8_t)((uint32_t)nfd >> 8);
+            ctl[18 + k * 4] = (uint8_t)((uint32_t)nfd >> 16);
+            ctl[19 + k * 4] = (uint8_t)((uint32_t)nfd >> 24);
+            added += 1;
+        }
+        if (added > 0) {
+            clen = 16u + (uint64_t)added * 4u;
+            for (i2 = 0u; i2 < 8u; ++i2) {
+                ctl[i2] = (uint8_t)(clen >> (8u * i2));
+            }
+            mh.msg_controllen = (clen + 7u) & ~(uint64_t)7u;
+            (void)syscall_copy_to_user((uint64_t)(uintptr_t)mh.msg_control, ctl,
+                                       (clen + 7u) & ~(uint64_t)7u);
+            ++g_scm_rx;
+        } else {
+            mh.msg_controllen = 0u;
+        }
+    } else {
+        mh.msg_controllen = 0u;
+        if (ngot > 0) {
+            mh.msg_flags = 0x20;        /* MSG_CTRUNC */
+        }
+    }
     (void)syscall_copy_to_user(msg_ptr, (const uint8_t *)(const void *)&mh,
                                sizeof(mh));
     return (uint64_t)(uint32_t)n;
@@ -4777,7 +4964,28 @@ static uint64_t linux_getsockname(uint64_t fd, uint64_t addr, uint64_t alen_ptr)
     int id = lx_sock_id_from_fd(fd);
     zh_sock_t *s;
     uint16_t be;
+    void *un = (void *)0;
 
+    /* [N7] AF_UNIX：回一个 family=AF_UNIX、path 全 0 的 sockaddr_un。
+     * 长度按 sun_family(2) + 108 报，符合 Linux 的 sizeof(sockaddr_un)。 */
+    if (file_fd_kind(task_current_fds(), ZH_MAX_FDS, (int)fd, &un) == ZH_FD_UNIX) {
+        uint8_t sa[110];
+        uint64_t i;
+
+        if (addr == 0u || alen_ptr == 0u || !syscall_user_ptr_ok(addr, 110u) ||
+            !syscall_user_ptr_ok(alen_ptr, 4u)) {
+            return (uint64_t)-22;
+        }
+        for (i = 0u; i < sizeof(sa); ++i) {
+            sa[i] = 0u;
+        }
+        sa[0] = 1u;                    /* AF_UNIX */
+        if (syscall_copy_to_user(addr, sa, sizeof(sa)) != 0) {
+            return (uint64_t)-14;
+        }
+        *(uint32_t *)(uintptr_t)alen_ptr = 110u;
+        return 0u;
+    }
     if (id < 0) {
         return (uint64_t)-9;
     }

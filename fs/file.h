@@ -21,6 +21,10 @@
 #define ZH_FD_PIPE   4u   /* [N5.5] node 指向 lx_pipe_t，off 0=读端 1=写端 */
 #define ZH_FD_DEV    5u   /* [N6] 伪设备：node 里存 ZH_DEV_*（null/zero/urandom） */
 #define ZH_FD_SP     6u   /* [N6] AF_UNIX socketpair：node 存槽号，off 0/1 = 端点 */
+#define ZH_FD_UNIX   7u   /* [N7] AF_UNIX 命名套接字（socket/bind/listen/connect）。node 不指向
+                           * 任何表：真 Linux 上没有 dbus-daemon 时 connect 就是 ECONNREFUSED，
+                           * 我们照这个语义回，绝不假装连上（假装连上反而让 ProcessSingleton
+                           * 以为有另一个实例在跑，直接卡死）。 */
 
 /* [N6] 伪设备编号，存在 zfile_t.node 的低位。 */
 #define ZH_DEV_NULL    1u

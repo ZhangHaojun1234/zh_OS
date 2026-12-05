@@ -1888,3 +1888,112 @@ Mojo channel → 任何 Mojo 调用都撞上 `thunks.cc:40` 的 FATAL。
 
 这一条补上，`Mojo has not been initialized` 才有解，多进程才有资格谈 `--dump-dom`。
 在此之前多进程跑多久都没意义 —— 它一定死在同一个 FATAL 上。
+
+## 批次 31：两个内核 bug 打穿沙箱线程启动，然后卡在 XDG portal
+
+### 31.1 SCM_RIGHTS 补上了，Mojo FATAL 消失
+
+`lx_sp_t` 加了每消息 fd 队列（`nfd[2][16]` + `fdq[2][16][4]`，跟 `mlen` 同一套下标），
+`lx_sp_read`/`lx_sp_write` 拆出 `_ex` 版本，`sendmsg` 按 x86_64 布局解析
+`cmsghdr`（8 字节 len + 4 字节 level + 4 字节 type = 16，fd 数组每项 4 字节，段间 8 对齐），
+`recvmsg` 在接收方表里重新分配 fd 号并回填 `cmsg`（放不下置 `MSG_CTRUNC`）。
+`ZH_FD_SP` 接收时要 `lx_sp_retain_fd` 把端点引用数 +1，否则接收方一关就把整对 socketpair 拆了。
+
+效果：`FATAL:mojo/public/c/system/thunks.cc:40 Mojo has not been initialized`
+**再没出现过**。多进程路子上的第一个致命点被拔掉。
+
+### 31.2 AF_UNIX 命名套接字：必须让 socket() 成功，把失败推到 connect()
+
+`linux_socket` 原来 `domain != 2` 一律 `EAFNOSUPPORT(-97)`。真 Linux 上没有
+dbus-daemon 时 `socket(AF_UNIX)` 是成功的、`connect()` 才回 `ECONNREFUSED`，
+Chrome 在容器里天天这么跑没事。我们让 `socket()` 直接失败，等于把 Chrome 推进
+一条它从没在真机上走过的分支。
+
+新增 `ZH_FD_UNIX`：`socket(AF_UNIX, STREAM|DGRAM)` 分配 fd；`bind` 认下来；
+`connect` 一律回 `ECONNREFUSED(-111)`（**故意不假装连上**——假装连上会让
+ProcessSingleton 以为有第二个实例在跑，直接卡死）；`getsockname` 回 family=1
+的 110 字节 `sockaddr_un`；`fstat` 把 `ZH_FD_UNIX`/`ZH_FD_SP` 一起按 socket 报
+（以前 `ZH_FD_SP` 的 node 是槽号小整数，会被当 `ramfs_node_t*` 解引用）。
+`[ipc]` 行加了 `scm=` / `ux=` 两列计数。
+
+### 31.3 真凶：FUTEX_WAIT 的"比对-入队"不是原子的（丢唤醒）
+
+加上 AF_UNIX 之后整机反而更早就死了：615 秒里**只创建了 1 个线程**，
+chrome 一行日志都没打，`[ipc] pipe w/r=0/0`、`epoll_in=0`。
+
+全任务定格里 pid=1 停在 `futex_wait 0x102400022f48`，pid=2 还在 poll。抓 `rbp` 链：
+
+```
+0x4558ae6b  content/browser/sandbox_host_linux.cc   SandboxHostLinux 的 Start()
+0x43afc9b9  sandbox_ipc_thread                      '!initialized_'
+0x43afcce6  base/threading/simple_thread.cc         Start()
+0x420cce26  base/synchronization/waitable_event_posix.cc
+0x420cd84b  ScopedBlockingCallWithBaseSyncPrimitives
+```
+
+也就是说主线程在 `SimpleThread::Start()` 里等 `start_event_`，而 `sandbox_ipc_thread`
+**已经跑进 Run() 并在 poll 了**——它早就 signal 过一次，主线程却永远没醒。
+
+根因在我们的 futex：先比对用户字，再 `cur->state = TASK_FUTEX`。
+Linux 把"比对用户字"和"挂进桶队列"放在同一把桶锁里，我们没有这层保护。
+唤醒方如果正好落在两步之间完成 `store(新值) + wake`，唤醒循环扫不到任何人
+（我们还没挂上），之后用户字虽然变了，但再也没有人会来叫 —— 永久睡死。
+
+修法：**入队之后再比一次**。唤醒方的顺序一定是"先写用户字，再 wake"，于是
+写值在入队前 → 复查看得见，回 EAGAIN 让用户态重判；写值在入队后 → 随后的
+wake 一定扫得到我们。另外如果复查时发现 `futex_waiting` 已经被别人清零
+（说明 waker 已经把 rax 设成 0），直接返回 0 不再睡。
+
+效果立刻可见：`clone:` 从 1 条变成 7 条、`[ipc] pipe w/r=1/0 bytes=1/0`
+（沙箱生命线管道的那个字节终于写进去了）、chrome 越过
+`SandboxHostLinux::Init()` 一路走到 `ContentMainRunnerImpl::RunBrowser`。
+
+### 31.4 新的停点：headless_shell 起来查 XDG portal
+
+`vector=14`（页错误），`cr2 == rip == 0x413bfdb4`，`err=0x7`（P|W|U）。
+`rbp` 链：
+
+```
+0x45e1ab07  headless/app/headless_shell.cc            OnBrowserStart
+0x4458b247  content/app/content_main_runner_impl.cc   RunBrowser
+0x44e4fc4b  'D-Bus thread'
+0x455890f9  'org.freedesktop.portal.PowerProfileMonitor'
+```
+
+`OnBrowserStart` 里去问 XDG portal 拿电源配置文件（省电/平衡/性能），
+`ux=0` 说明 `connect()` 根本没被调到——崩在更早的 bus 建立阶段。
+`0x13bfdb4` 落在 ELF 第一段 `R`（只读 rodata，0x0–0x202ae60）里；
+`fp3=0x49fb6c4` 旁边挂着 `std::get: wrong alternative for variant`、
+`variant is valueless`、`bad_variant_access` 这几条串。
+
+下一步：把 `0x13bfdb4` 附近和 `browser_task_executor` 那一层反汇编出来，
+确认是"野指针写进 rodata"（栈/堆被踩坏的老问题换了个落点），还是
+`std::variant` 取错分支在 no-exceptions 模式下把返回地址带飞了。
+### 31.5 复跑（b31q）：越过 rodata 那次，这次崩在 zygote 回 ping
+
+重新编译后 `elf cm` 复跑：线程数从 fx1 的 7 条涨到 **22 条**，
+dbus system bus 按预期回 `Connection refused`，Chrome 走到
+`StoragePartition.Initialize` / `reconnectable_url_loader_factory.cc Initialize`。
+
+这次是 `vector=6`（SIGABRT/CHECK），不再是 rodata 页错误：
+
+```
+0x43995bc  InlinedVector::emplace_back failed length check
+0x538cf76  reconnectable_url_loader_factory.cc  Initialize
+0x538e3ec  StoragePartition.InitializeDuration 链
+```
+
+串口里另一条独立问题：
+
+```
+[zygote_communication_linux.cc:174] NOTREACHED hit.
+Did not receive ping from zygote child
+```
+
+两条待办：
+1. zygote 子进程 fork 出来后没在 zygote socketpair 上回 ping —— 查
+   fork/clone 是否把 socketpair fd 表完整复制进子进程、子进程的消息循环
+   是否真的跑起来（SCM_RIGHTS 之外，普通消息收发也要在子进程里通）。
+2. `InlinedVector::emplace_back failed length check`：容量/长度被读成
+   异常值，先看是哪一路内核返回的列表计数（NETLINK/udev 之类）被当成
+   容器长度喂进去，还是子进程内存没复制干净导致的垃圾长度。
