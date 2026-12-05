@@ -2858,3 +2858,75 @@ execve=2  killed=0
    一轮就能确定，别再猜。
 2. 修 `mod=...+0x0x` 的重复前缀。
 3. SIGABRT 钩子留着，等下一次真走到 abort 就会打出调用栈。
+
+## 批次 46：定位到 writev —— 拿到 abort 的完整调用栈
+
+### 46.1 上一批的谜底
+
+b46a 先用探针确认了一件事：**`linux_write(fd=1/2)` 一次都没被调用过**
+（`[w2]` 计数 = 0）。也就是说 Chrome 的 stderr 输出**根本不走 `write`**。
+
+查 `LX_SYS_WRITEV` 的处理就明白了：
+
+```c
+case LX_SYS_WRITEV:
+    for (i = 0; i < cnt; ++i) {
+        base/blen = iovec[i];
+        r->rdi = base; r->rsi = blen; r->rax = ZH_SYS_WRITE;
+        syscall_dispatch(r);          /* ← 转交给 ZH 老路径 */
+    }
+```
+
+它把每个 iovec 拆成一次 **`ZH_SYS_WRITE`** 丢给 `syscall_dispatch`，
+那条路直接往 shell 控制台打，压根不经过 `linux_write`。所以：
+**文字能看见，是 writev 转 ZH 路径打印的；钩子不响，是因为挂错了地方。**
+b43/b44 两批关于"fd 2 接通"的叙述全部作废。
+
+### 46.2 改动
+
+1. `signal.c` 里的 `lx_bt_dump` 改名导出为 `task_abort_backtrace(struct regs *)`，
+   声明进 `task.h`。
+2. `syscall64.c` 新增 `lx_wv_probe()`，在 writev 转交之前扫缓冲区，
+   命中 `"bad_array_new_length"` 就抓栈。关键字可能跨 iovec，用 19 字节尾巴带过去。
+3. 顺手修了 `mod=...+0x0x...` 的重复前缀（`show_hex64` 自带 `0x`）。
+
+### 46.3 实测：栈出来了
+
+```
+execve=2  killed=0
+... fd=8 spW sbad_array_new_length was thrown in -fno-exceptions mode
+[bt] rsp=0x000000005fffefe0 rip=0x0000000060bea16c
+[bt] 1  libc.so.6+0x706e2
+[bt] 2  chrome-headless-shell+0xcf1c480
+[bt] 4  libc.so.6+0x636d0
+[bt] 9  libc.so.6+0x45b7e
+[bt] 13 libc.so.6+0x288ec          ← 落在 abort() 内（abort 起点 0x288c5）
+[bt] 39 chrome-headless-shell+0x5e0880d
+[bt] 49 chrome-headless-shell+0x203d050    ← partition_alloc 分配器垫片
+[bt] 55 chrome-headless-shell+0x20d68be
+[bt] 69 chrome-headless-shell+0x2a0287f
+[bt] 77 chrome-headless-shell+0x2a0788d
+[bt] 102 chrome-headless-shell+0xf3a32b
+[bt] 121 chrome-headless-shell+0x2a07c9c
+[bt] 126 chrome-headless-shell+0x1006b06
+```
+
+几点判读：
+
+- `13 = libc+0x288ec` 正好在 `abort` 里，说明这条链**穿过了 abort 本身**，
+  不是"打印后立刻崩"的两段，而是 abort 内部又做了一次输出。
+- `0xcf1c480` 反复出现在 2/22/26/60/112 号槽，而它已经超出 chrome 的
+  `.text` 末地址 `0xc7d5f60` —— 这是 **`.data` 里的重复指针，不是返回地址**，
+  栈上还夹着大量这种值，所以帧序号不连续（跳 1→2→4→9→13）。
+- `0x203d050` / `0x20d68be` 属于 partition_alloc 的分配器垫片；
+  `0x2a0287f / 0x2a0788d / 0x2a07c9c / 0x2a071be` 聚在一起，是同一个模块，
+  很可能就是 `vector`/`basic_string` 的 `__vallocate` 一类调用点。
+
+### 46.4 下一步
+
+1. 把 `0x2a0287f`、`0x2a0788d`、`0x2a07c9c`、`0x2a071be` 四个偏移反汇编，
+   看它们是不是同一个函数的相邻位置，以及各自调的是哪个 PLT 项
+   （重点看有没有调到 `__throw_bad_array_new_length` / `operator new[]`）。
+2. 帧里 0xcf1c480 这类 `.data` 假帧要过滤掉：只保留落在 `.text`
+   （`0x202c000–0xc7d5f60`）和 `.plt` 段内的值，栈会干净很多。
+3. 真正确定"谁传了负长度"之后，才是改 Chrome 侧数据的那一步。

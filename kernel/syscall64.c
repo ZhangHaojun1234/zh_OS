@@ -1294,9 +1294,21 @@ static uint64_t linux_write(uint64_t fd, uint64_t buf_ptr, uint64_t len)
      * 限 256KB，防止刷屏把 VGA/串口顶掉。 */
     if (fd == 1u || fd == 2u) {
         static uint32_t g_con_bytes;
+        static uint32_t g_con_probe;
         char chunk[65];
         uint32_t off = 0u;
 
+        /* [N9] 探针：确认这条路径到底有没有被 fd 2 命中、每次写多长。
+         * b45 里 abort 文本打到了串口但钩子没响，最可能的解释是
+         * 它被拆成很小的几次 write（20 字节的关键字跨不了块）。 */
+        if (g_con_probe < 4u) {
+            ++g_con_probe;
+            sh_print(SH_PLAIN, "[w2] fd=");
+            sh_print_u32(SH_PLAIN, (uint32_t)fd);
+            sh_print(SH_PLAIN, " len=");
+            sh_print_u32(SH_PLAIN, (uint32_t)want);
+            sh_print(SH_PLAIN, "\n");
+        }
         if (g_con_bytes >= (256u << 10)) {
             return want;
         }
@@ -5366,6 +5378,58 @@ uint64_t g_cur_sys_b;
 uint64_t g_cur_sys_seq;
 
 /* Linux ABI 分发：只覆盖 N1.3 需要的五个号，其余仍回落到 zh_OS 私有号。 */
+/* [N9] writev 才是 Chrome 写 stderr 真正走的路。
+ * 它把每个 iovec 拆成一次 ZH_SYS_WRITE 丢给 syscall_dispatch，所以
+ * linux_write() 里的钩子永远不会响 —— 这就解释了 b45 里"文字打出来了
+ * 但钩子没触发"。这里在转交之前扫一遍缓冲区，命中就抓调用栈。
+ * 关键字可能跨 iovec，用 19 字节的尾巴带过去。 */
+static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)
+{
+    static const char key[] = "bad_array_new_length";
+    static char carry[19];
+    static uint32_t carry_n;
+    uint8_t buf[256];
+    uint32_t off = 0u;
+
+    if (carry_n >= 20u) {
+        carry_n = 0u;
+    }
+    while (off < (uint32_t)blen) {
+        uint32_t n = (uint32_t)blen - off;
+        uint32_t i;
+        uint32_t tl = 0u;
+        char tmp[19 + 256];
+
+        if (n > (uint32_t)sizeof(buf)) {
+            n = (uint32_t)sizeof(buf);
+        }
+        if (syscall_copy_from_user(base + off, buf, n) != 0) {
+            return;
+        }
+        for (i = 0u; i < carry_n; ++i) {
+            tmp[tl++] = carry[i];
+        }
+        for (i = 0u; i < n; ++i) {
+            tmp[tl++] = (char)buf[i];
+        }
+        for (i = 0u; i + 20u <= tl; ++i) {
+            uint32_t j = 0u;
+            while (j < 20u && tmp[i + j] == key[j]) {
+                ++j;
+            }
+            if (j == 20u) {
+                task_abort_backtrace(r);
+                return;
+            }
+        }
+        carry_n = (tl < 19u) ? tl : 19u;
+        for (i = 0u; i < carry_n; ++i) {
+            carry[i] = tmp[tl - carry_n + i];
+        }
+        off += n;
+    }
+}
+
 static void syscall64_linux_dispatch(struct regs *r)
 {
     g_cur_sys_nr = r->rax;
@@ -5684,6 +5748,7 @@ static void syscall64_linux_dispatch(struct regs *r)
                 if (base == 0u || blen == 0u) {
                     continue;
                 }
+                lx_wv_probe(base, blen, r);   /* [N9] stderr 真正走的这条路 */
                 r->rdi = base;
                 r->rsi = blen;
                 r->rax = ZH_SYS_WRITE;

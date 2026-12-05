@@ -2959,7 +2959,7 @@ void task_fault(struct regs *r)
             if (lx_mod_lookup(r->rip, &mname, &moff) != 0) {
                 sh_print(SH_ERR, " mod=");
                 sh_print(SH_ERR, mname);
-                sh_print(SH_ERR, "+0x");
+                sh_print(SH_ERR, "+");
                 show_hex64(moff);
             } else {
                 sh_print(SH_ERR, " mod=?");

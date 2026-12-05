@@ -28,7 +28,7 @@ static void lx_bt_hex(uint64_t v)
     sh_print(SH_PLAIN, b);
 }
 
-static void lx_bt_dump(struct regs *r)
+void task_abort_backtrace(struct regs *r)
 {
     static uint32_t done;
     uint32_t k;
@@ -428,7 +428,7 @@ void task_check_signals(struct regs *r)
             cur->sig_pending &= ~bit;
             ++g_sig_delivered;
             if (sig == 6u) {            /* [N8] SIGABRT：先把调用栈抓下来 */
-                lx_bt_dump(r);
+                task_abort_backtrace(r);
             }
             if (cur->sig_linux_frame != 0u && cur->sig_restorer[sig] != 0u) {
                 deliver_linux_frame(cur, r, sig);

@@ -211,6 +211,9 @@ int task_clone_current(struct regs *r, uint64_t flags, uint64_t child_stack,
 uint32_t task_thread_count(void);
 
 /* [N2.2] futex(FUTEX_WAIT/WAKE)：等/唤醒同一个用户地址上的线程。 */
+/* [N9] Chrome 自杀时把用户栈上的返回地址反查成 模块+偏移。只做一次。 */
+void task_abort_backtrace(struct regs *r);
+
 int task_futex_wait_current(struct regs *r, uint64_t uaddr, uint64_t val,
                             uint64_t timeout, uint32_t absolute, uint32_t bits);
 uint32_t task_futex_wake(uint64_t uaddr, uint32_t count);
