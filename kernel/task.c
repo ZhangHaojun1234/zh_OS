@@ -2955,12 +2955,14 @@ void task_fault(struct regs *r)
             sh_print(SH_ERR, " ret=");
             show_hex64(*(uint64_t *)(uintptr_t)r->rsp);
         }
-        /* [N6] 栈上一排返回地址：CHECK/int3 不打印信息时靠它反查调用者。 */
+        /* [N6] 栈上一排返回地址：CHECK/int3 不打印信息时靠它反查调用者。
+         * [N7] 6 个太少：libc++abi 的 abort_message 会把异常文本写在自己栈帧里，
+         * 真正的调用者往往在 100~200 字节之外，放宽到 20 个才捞得到。 */
         if (dsp != (vmm_space_t *)0 && vmm_probe(dsp, r->rsp) != 0u &&
-            vmm_probe(dsp, r->rsp + 40u) != 0u) {
+            vmm_probe(dsp, r->rsp + 160u) != 0u) {
             uint32_t k;
             sh_print(SH_ERR, " [stk]");
-            for (k = 0u; k < 6u; ++k) {
+            for (k = 0u; k < 20u; ++k) {
                 sh_print(SH_ERR, " ");
                 show_hex64(*(uint64_t *)(uintptr_t)(r->rsp + (uint64_t)k * 8u));
             }
@@ -2987,6 +2989,46 @@ void task_fault(struct regs *r)
                 uint32_t pos = (g_rip_pos[g_current] + 16u - 12u + lvl) & 15u;
                 sh_print(SH_ERR, " ");
                 show_hex64(g_rip_ring[g_current][pos]);
+            }
+        }
+    }
+    /*
+     * [N7] 通用寄存器快照。Chromium 的 CHECK 失败走 IMMEDIATE_CRASH（ud2/ud1，
+     * vector=6），崩溃指令本身不带任何参数，光看 rip 只能定位到"哪一行"，
+     * 定位不到"哪个对象、哪个下标"。把 15 个 GPR 打出来，配合反汇编里的
+     * 取数偏移（size 在 +0xa0、data 在 +0x88 之类）就能直接读出越界下标。
+     */
+    {
+        sh_print(SH_ERR, " [r] rax=");
+        show_hex64(r->rax);
+        sh_print(SH_ERR, " rbx=");
+        show_hex64(r->rbx);
+        sh_print(SH_ERR, " rcx=");
+        show_hex64(r->rcx);
+        sh_print(SH_ERR, " rdx=");
+        show_hex64(r->rdx);
+        sh_print(SH_ERR, " rsi=");
+        show_hex64(r->rsi);
+        sh_print(SH_ERR, " rdi=");
+        show_hex64(r->rdi);
+        sh_print(SH_ERR, " r8=");
+        show_hex64(r->r8);
+        sh_print(SH_ERR, " r15=");
+        show_hex64(r->r15);
+        /* 顺手把疑似容器对象的 size/data 两个字段读出来（映射了才读）。 */
+        {
+            vmm_space_t *osp = vmm_current_space_ptr();
+            if (osp != (vmm_space_t *)0 && vmm_probe(osp, r->rax) != 0u &&
+                vmm_probe(osp, r->rax + 0xa8u) != 0u) {
+                const uint64_t *o = (const uint64_t *)(uintptr_t)r->rax;
+                sh_print(SH_ERR, " [o] 88=");
+                show_hex64(o[0x88u / 8u]);
+                sh_print(SH_ERR, " 90=");
+                show_hex64(o[0x90u / 8u]);
+                sh_print(SH_ERR, " a0=");
+                show_hex64(o[0xa0u / 8u]);
+                sh_print(SH_ERR, " a8=");
+                show_hex64(o[0xa8u / 8u]);
             }
         }
     }

@@ -2283,6 +2283,7 @@ static void lx_pipe_close_one(int slot, int end)
 static uint32_t g_rd0_dbg;
 /* [N6] 每个任务最后一次进的 Linux 系统调用号，看门狗杀任务前打印。 */
 static uint32_t g_task_last_nr[64];
+static uint32_t g_task_nr_count[64];   /* [N7] 每个任务累计进过的 Linux 系统调用数 */
 /* [N6] 每个任务最近 8 个系统调用号（环形）。崩溃时看门狗只打得出"最后停在哪个号"，
  * 有这一段就能看出"崩之前连续调了哪几个"，chrome 的 abort 现场全靠它。 */
 static uint32_t g_task_nr_ring[64][8];
@@ -3213,6 +3214,10 @@ static void lx_wd_tasks(void)
         sh_print_u32(SH_PLAIN, (uint32_t)tt->state);
         sh_print(SH_PLAIN, " last_nr=");
         sh_print_u32(SH_PLAIN, g_task_last_nr[pi]);
+        sh_print(SH_PLAIN, " nrs=");
+        sh_print_u32(SH_PLAIN, g_task_nr_count[pi]);
+        sh_print(SH_PLAIN, " sw=");
+        sh_print_u32(SH_PLAIN, (uint32_t)tt->switches);
         sh_print(SH_PLAIN, " urip=");
         lx_wd_hex((tt->syscall_rip != 0u) ? tt->syscall_rip : tt->dbg_rip);
         if (tt->state == TASK_FUTEX) {
@@ -3901,9 +3906,16 @@ static uint64_t linux_rt_sigaction(uint64_t sig, uint64_t act, uint64_t oldact,
         return (uint64_t)-22;          /* EINVAL */
     }
     /* [N6] 33..64 是实时信号（SIGRTMIN+）。本版没有 RT 队列，但 Chrome 会
-     * 给 33/34 装空处理器，回 EINVAL 会让它认为"信号不可用"，所以直接收下。 */
+     * 给 33/34 装空处理器，回 EINVAL 会让它认为"信号不可用"，所以这段要收下。
+     * [N7 修] 但**只能收到 64 为止**。真 Linux 的 _NSIG 是 65，合法信号 1..64，
+     * rt_sigaction(65) 必须回 EINVAL。Chromium 在 LaunchProcess 的子进程里
+     * 有一段"逐个信号读旧处置再写回默认"的遍历，它的终止条件就是拿到 EINVAL；
+     * 我们原来 s >= ZH_SIG_MAX(32) 一律 return 0，等于告诉它"信号号没有上限"，
+     * 于是 fork 出来的 zygote 子进程陷在死循环里刷 rt_sigaction（实测 6600 万次、
+     * 信号号一路涨过 73），永远走不到 execve，宿主那边就只能报
+     * "Did not receive ping from zygote child"。 */
     if (s >= ZH_SIG_MAX) {
-        return 0u;
+        return (s <= 64u) ? 0u : (uint64_t)-22;
     }
     if (oldact != 0u) {
         uint64_t *o;
@@ -5191,12 +5203,33 @@ static void syscall64_linux_dispatch(struct regs *r)
         uint32_t cur = task_current_pid();
         if (cur < (uint32_t)TASK_MAX) {
             g_task_last_nr[cur] = (uint32_t)r->rax;   /* [N6] 看门狗用：每个线程停在哪个号上 */
+            ++g_task_nr_count[cur];                   /* [N7] 累计次数：区分"卡住"和"死循环" */
             task_dbg_set_nr((uint64_t)(uint32_t)r->rax);
             task_dbg_set_call((uint64_t)(uint32_t)r->rax, r->rdi, r->rsi);
             task_dbg_set_frame((uint64_t)(uintptr_t)r);
             g_lx_regs = r;
             g_task_nr_ring[cur][g_task_nr_pos[cur] & 7u] = (uint32_t)r->rax;
             g_task_nr_pos[cur] = (g_task_nr_pos[cur] + 1u) & 7u;
+            /* [N7] 只在前 40 个系统调用内记录 rt_sigaction 的实参。
+             * zygote 子进程实测在死循环里刷 6600 万次 nr=13，只要看它循环的
+             * 是不是同一个信号、act 指针是不是一直在变，就能判断是它自己
+             * 在遍历信号表还是被我们的返回值顶回去重试。 */
+            if (r->rax == 13u && g_task_nr_count[cur] <= 3000u &&
+                ((uint32_t)r->rdi == 1u || (uint32_t)r->rdi >= 60u)) {
+                sh_print(SH_PLAIN, "  [sa] pid=");
+                sh_print_u32(SH_PLAIN, cur);
+                sh_print(SH_PLAIN, " n=");
+                sh_print_u32(SH_PLAIN, g_task_nr_count[cur]);
+                sh_print(SH_PLAIN, " sig=");
+                sh_print_u32(SH_PLAIN, (uint32_t)r->rdi);
+                sh_print(SH_PLAIN, " sz=");
+                sh_print_u32(SH_PLAIN, (uint32_t)r->r10);
+                sh_print(SH_PLAIN, " act=");
+                sh_print_u32(SH_PLAIN, (uint32_t)r->rsi);
+                sh_print(SH_PLAIN, " old=");
+                sh_print_u32(SH_PLAIN, (uint32_t)r->rdx);
+                sh_newline();
+            }
         }
     }
 

@@ -1997,3 +1997,99 @@ Did not receive ping from zygote child
 2. `InlinedVector::emplace_back failed length check`：容量/长度被读成
    异常值，先看是哪一路内核返回的列表计数（NETLINK/udev 之类）被当成
    容器长度喂进去，还是子进程内存没复制干净导致的垃圾长度。
+
+## 批次 32：rt_sigaction 的 EINVAL 边界修好，zygote 子进程终于 execve 了
+
+### 32.1 症状：zygote 子进程在 rt_sigaction 里死循环
+
+上一批停止在 `zygote_communication_linux.cc:174 NOTREACHED hit. Did not receive
+ping from zygote child`。给每个任务加 `nrs=`（累计系统调用数）和 `sw=`（被调度次数）
+之后一眼就看出来了：
+
+```
+[wd] pid=3 st=1 last_nr=13 nrs=7829548  sw=460
+[wd] pid=4 st=1 last_nr=13 nrs=18223458 sw=474
+[wd] pid=4 st=1 last_nr=13 nrs=66495696 sw=850
+```
+
+主进程只有 271 次系统调用，这两个 fork 出来的 zygote 子进程刷了 **6600 万次**，
+`last_nr` 恒为 13（rt_sigaction），`sw` 还在涨 —— 不是卡死，是死循环。
+
+再打 `[sa]` 实参，循环体露出来了：
+
+```
+[sa] pid=3 n=7   sig=1  act=0        old=1610608208
+[sa] pid=3 n=8   sig=1  act=1610608208 old=0
+[sa] pid=3 n=123 sig=60 act=0        old=1610608208
+...
+[sa] pid=3 n=133 sig=65 act=0        old=1610608208
+```
+
+每个信号做一对"读旧处置 / 写回默认处置"，信号号 1、2、3… 一路涨过 64、过 73，
+没有尽头。这是 Chromium `LaunchProcess` 子进程里复位信号处置的那段遍历，
+**它的终止条件就是拿到 EINVAL**。
+
+### 32.2 根因：我们把"非法信号号"也说成了成功
+
+`linux_rt_sigaction` 里有一段历史补丁：
+
+```c
+if (s >= ZH_SIG_MAX) {      /* ZH_SIG_MAX = 32 */
+    return 0u;              /* 本意：33/34 是实时信号，别回 EINVAL */
+}
+```
+
+本意是让 Chrome 别以为 RT 信号不可用，但写成了"32 以上一律成功"。
+真 Linux 的 `_NSIG` 是 65，合法信号号 1..64，`rt_sigaction(65)` 必须回 EINVAL。
+我们等于告诉 Chromium"信号号没有上限"，那段遍历于是永远走不完，
+子进程一辈子到不了 execve，宿主那边就只能报没收到 ping。
+
+修法只改一个边界：
+
+```c
+if (s >= ZH_SIG_MAX) {
+    return (s <= 64u) ? 0u : (uint64_t)-22;   /* 33..64 收下，65 以上 EINVAL */
+}
+```
+
+效果立竿见影，同一次运行里紧接着就是：
+
+```
+[sa] pid=4 n=133 sig=65 ...
+[lx fail] pid=4 nr=13 ret=4294967274 a=65        <- -22 EINVAL，循环收尾
+[kernel] execve path=/chrome/chrome-headless-shell size=216759632 argc=6
+[kernel] execve: pid 4 entry=0x000000004e0232c0
+```
+
+**zygote 子进程第一次真正 execve 成功。**
+
+### 32.3 新停点：zygote 刚进 ld.so 就 #GP，把字符串当指针
+
+下一轮 `vector=13`（#GP），死的是 pid=4（刚 exec 的 zygote）：
+
+```
+rip=0x4e014d24  (ld.so，基址 0x4E000000)
+[r] rax=0x10 rbx=0x60e729e0 rcx=0x600064c0 rdx=0x60c46ff0
+    rsi=0x6e696c657362696c  rdi=0x5ffef1e0 r15=0x150
+fp0=0x4e0151fe fp1=0x4e00455b fp2=0x4e0261cf fp3=0x4e022d46
+fp4=0x4e024461 fp5=0x4e0232c8   <- 0x4e0232c0 就是 ld.so 入口 +8
+```
+
+`rsi` 拆成小端正好是 `"libselin"` —— ld.so 在处理 `libselinux.so` 的名字匹配时，
+把**字符串内容本身**当成了指针去解引用。
+
+这形态指向 `_dl_name_match_p` / `l_libname` 那条链：`libname_list` 节点的
+`name` 字段本应指向字符串，实际却等于字符串的头 8 个字节。要么是 ld.so 自己的
+堆（brk/mmapped）和字符串缓冲重叠，要么是 exec 之后新地址空间里某一页没被
+真正重建。注意 pid=1（开机那次 exec）走到同一段是好的，pid=4 是
+"fork 出 COW 空间 → execve 换新空间"这条路径，差别只在后者。
+
+### 32.4 顺带加的两处取证
+
+- `task_fault` 现在打印 15 个通用寄存器，以及疑似容器对象的
+  `+0x88/+0x90/+0xa0/+0xa8` 四个字段。`ud2` 型 CHECK 崩溃（如
+  `InlinedVector::emplace_back failed length check`）从此能直接读出越界下标。
+- `[stk]` 从 6 个 qword 放宽到 20 个：`bad_array_new_length` 这类
+  "libc++abi 把异常文本写在自己栈帧里"的崩溃，真正的调用者往往在
+  100~200 字节之外，6 个根本捞不到。
+- 看门狗行加 `nrs=` / `sw=`，这是本轮判定"死循环 vs 卡住"的关键。
