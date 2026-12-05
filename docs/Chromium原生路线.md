@@ -2529,3 +2529,55 @@ cr2=0xfffffffffffffdff  err=0x0000000000000004
 `[ubad] cr2=... rip=... mod=...`，把"谁拿这个负值去解引用"直接钉到函数上。
 现在 `mod` 反查已经能用（对 chrome 自己要靠 ELF 装载表，还没接），
 所以下一步顺便把 execve 装载的段也登记进模块表。
+
+## 批次 40：模块反查覆盖 chrome 自身；主进程真正的死因是栈打到了 64MB 下限
+
+### 40.1 chrome 的段现在也能反查
+
+之前 `mod=?`：chrome 是通过 `execve` 由 `elf_load_node` 铺段的，不走 `mmap`
+的文件分支，模块表里没有它。现在两条路都登记：
+
+- `elf_load_at()`：按 PT_LOAD 逐个 `lx_mod_add(g_elf_cur_name, bias+p_vaddr, p_memsz, p_offset)`
+- `elf_load_node()`：同样在 PT_LOAD 循环里 `lx_mod_add(node->name, va, len, file_off)`
+
+`lx_mod_add()` 是 `lx_mod_record()` 的公开包装，`syscall64.h` 里声明。
+
+效果：
+
+```
+pid=1 vector=14 rip=0x4203addf ripte=0x054b8225 p=1 nx=0 cw=1
+      mod=chrome-headless-shell+0x0x0000000002039ddf
+cr2=0x000000005bfffeb8
+```
+
+### 40.2 这个 CR2 把死因说清楚了
+
+- `err=0x6` = **写** + 用户态 + 页不存在
+- `cr2=0x5bfffeb8`
+- `0x5bfffeb8 + 0x148 = 0x5C000000`
+- `0x5C000000 = 0x60000000 - 64MB` ← **正是用户栈的下限**
+
+用户栈从 `0x60000000` 往下长，上限 64MB。崩点那条指令附近是
+
+```
+2039dd0: push %rax
+2039dd1: push %r10
+2039dd3: call 203c390   ; allocator_shim::DelegatedAllocFn
+2039dd8: add  $0x10,%rsp
+2039ddc: test %rax,%rax
+2039ddf: je   203a4c6
+```
+
+`push` 写到了下限之外 → #PF（写、用户、不存在的页）。
+
+**所以主进程不是被内存损坏打死的，是栈用光了。** 前几批看到的
+`"libnssut"`/`"libselin"`/`bad_array_new_length` 是栈快耗尽时函数帧被压到
+不属于它的页上造成的连带症状 —— 栈一越界，相邻内存里的对象就互相踩。
+
+### 40.3 下一步（已明确）
+
+1. 把用户栈上限从 64MB 抬到 512MB，同时把 `VMM_USER_HEAP_BASE` 往上挪
+   （0x60000000 → 0xA0000000），让栈和堆之间留出真正的余量；
+   否则栈涨到 512MB 会直接撞进堆区。
+2. 或者按 Chrome 的做法：线程栈显式 `mmap` 固定大小，主线程栈给足。
+3. 抬完再跑，看是不是能越过 `OnBrowserStart` 继续往下。

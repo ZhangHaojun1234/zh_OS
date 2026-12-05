@@ -4,9 +4,14 @@
 
 #include "paging.h"
 #include "vmm.h"   /* [ADD] M16：vmm_space_want() / VMM_WANT_WRITE */
+#include "syscall64.h"  /* [N7] lx_mod_add：把装进来的段登记进模块表 */
 #include "../fs/ramfs.h"   /* [N6] elf_load_node：从 ramfs 节点按页装大程序 */
 #include "../mm/phys.h"
 #include "../shell/shell.h"
+
+/* [N7] 当前正在装载的模块名。崩溃行里的 `mod=?` 就是因为 chrome 走 execve
+ * 由 elf_load_at 铺段、不经过 mmap 的文件分支，模块表里没有它。 */
+const char *g_elf_cur_name = "?";
 
 /* [N5.2c] ELF 装载器只会把 PT_LOAD 段放进低 64MB 窗口（解释器在 +0x300000），
  * 所以 touched 位图只需覆盖 VMM_USER_SPAN，16384 页 = 2048 字节，留在内核栈上。
@@ -631,6 +636,17 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
         }
     }
 
+    /* [N7] 把每个 PT_LOAD 登记进模块表：va 区间 + 文件偏移。
+     * 这样崩在 chrome 自己身上时，崩溃行也能给出 `chrome-headless-shell+0x...`。 */
+    for (i = 0u; i < (uint32_t)eh->e_phnum; ++i) {
+        const elf64_phdr_t *ph =
+            (const elf64_phdr_t *)(const void *)(blob + eh->e_phoff
+                                                 + (uint64_t)i * sizeof(elf64_phdr_t));
+        if (ph->p_type == PT_LOAD) {
+            lx_mod_add(g_elf_cur_name, bias + ph->p_vaddr, ph->p_memsz, ph->p_offset);
+        }
+    }
+
     /* N4：PT_INTERP 的装载是下一小步（需要同时映射 ld.so 和共享库），
      * 这里先识别并明确拒绝，不能让动态可执行文件悄悄跑错。 */
     for (i = 0u; i < (uint32_t)eh->e_phnum; ++i) {
@@ -959,6 +975,9 @@ int elf_load_node(vmm_space_t *space, struct ramfs_node *node, uint64_t base_hin
             if (img->load_base == 0u) {
                 img->load_base = va;
             }
+            /* [N7] chrome 走的就是这条路径：把每个 PT_LOAD 登记进模块表，
+             * 崩溃行才能显示 `chrome-headless-shell+0x...` 而不是 `mod=?`。 */
+            lx_mod_add(node->name, va, len, file_off);
             if (vmm_file_map(space, va, len, (void *)node, file_off, writable) != 0) {
                 g_elf_err = "vmm_file_map failed (file VMA table full?)";
                 return -1;

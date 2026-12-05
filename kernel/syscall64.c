@@ -215,9 +215,16 @@ static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t 
     ++g_mod_count;
 }
 
-/* 给崩溃诊断用：va 落在哪个模块里，返回 1 并填名字/文件偏移。 */
-int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off)
+/* [N7] 给 ELF 装载器用：把它铺好的每个 PT_LOAD 段登记进来。
+ * 以前 chrome 自己走 execve，段是 elf_load_at 铺的，不经过 mmap 文件分支，
+ * 所以模块表里没有它，崩溃行只能显示 `mod=?`。 */
+void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off)
 {
+    lx_mod_record(name, va, len, off);
+}
+
+/* 给崩溃诊断用：va 落在哪个模块里，返回 1 并填名字/文件偏移。 */
+int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off){
     uint32_t i;
 
     for (i = 0u; i < g_mod_count; ++i) {
