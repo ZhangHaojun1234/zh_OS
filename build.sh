@@ -424,7 +424,18 @@ build_iso() {
   mkdir -p "$ISO_DIR/boot/grub/i386-pc"
   cp -f /usr/lib/grub/i386-pc/*.mod "$ISO_DIR/boot/grub/i386-pc/" 2>/dev/null || true
   cp -f /usr/lib/grub/i386-pc/*.lst "$ISO_DIR/boot/grub/i386-pc/" 2>/dev/null || true
-  cp -f /usr/lib/grub/i386-pc/eltorito.img "$ISO_DIR/boot/grub/i386-pc/" 2>/dev/null || true
+  # [N13] 有些发行版（如 Ubuntu 22.04 的 grub-pc-bin）不随包提供 eltorito.img，
+  # 它本来是 grub-mkrescue 临时生成的；缺了就自己用 grub-mkimage 打一个。
+  local elt="/usr/lib/grub/i386-pc/eltorito.img"
+  if [ ! -f "$elt" ]; then
+    info "系统 grub 未提供 eltorito.img，自行生成 ..."
+    run_cmd grub-mkimage -O i386-pc-eltorito -d /usr/lib/grub/i386-pc \
+      -p /boot/grub -o "$BUILD_DIR/eltorito.img" \
+      biosdisk iso9660 part_msdos part_gpt multiboot2 normal configfile \
+      search search_label
+    elt="$BUILD_DIR/eltorito.img"
+  fi
+  cp -f "$elt" "$ISO_DIR/boot/grub/i386-pc/eltorito.img"
   run_cmd xorriso -as mkisofs -quiet -volid ZH_OS -o "$ROOT/$ISO_NAME" \
     -b boot/grub/i386-pc/eltorito.img -no-emul-boot -boot-load-size 4 \
     -boot-info-table --grub2-boot-info \
