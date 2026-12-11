@@ -1,0 +1,9 @@
+# 本机 NAS 上传脚本的配置（已被 .gitignore 忽略，不会进仓库）
+# 复制这个文件为 nas.conf 再填自己的值。
+host = 192.168.2.28
+port = 22
+user = zhanghaojun
+# 私钥路径支持 ~ 展开；不填则默认 ~/.ssh/zhos_nas
+key = ~/.ssh/zhos_nas
+# 远端根目录，脚本会清空它再整目录覆盖
+dir = /vol2/1000/ISO/zh_OS

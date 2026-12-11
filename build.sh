@@ -45,6 +45,19 @@ if [[ "${ZH_VGA_SELFTEST:-0}" == "1" ]]; then
   CFLAGS+=(-DZH_VGA_SELFTEST=1)
 fi
 
+# [N13] 源码指纹：版本号一直是 1.0，但 ISO 每次构建都不一样。
+# 用全部源码内容的 sha256 前 8 位做 build 号，写进 uname / 启动横幅，
+# 这样别人贴一张截图就能对上具体是哪次构建。
+SRC_LIST="$(find "$ROOT"/arch "$ROOT"/kernel "$ROOT"/drivers "$ROOT"/fs \
+                 "$ROOT"/mm "$ROOT"/gui "$ROOT"/shell "$ROOT"/users \
+                 -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null || true)"
+SRC_HASH="$(printf '%s\n' "$SRC_LIST" | LC_ALL=C sort | xargs cat 2>/dev/null | sha256sum | cut -c1-8)"
+CFLAGS+=(-DZH_OS_SRC_HASH="\"${SRC_HASH:-nohash}\"")
+
+# [N13] 诊断探针默认关闭：writev 热路径的缓冲扫描、[fx]/[w2] 流水都要
+# ZH_DIAG=1 才编进二进制，发布版不再把调试输出带到串口上。
+CFLAGS+=(-DZH_DIAG="${ZH_DIAG:-0}")
+
 SOURCES=()
 OBJECTS=()
 

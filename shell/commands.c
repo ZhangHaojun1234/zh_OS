@@ -217,8 +217,9 @@ static int cmd_uname(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    /* 与启动横幅、GRUB 菜单共用同一版本字符串。 */
-    ok(ZH_OS_VERSION_TEXT);
+    /* 与启动横幅、GRUB 菜单共用同一版本字符串；[N13] 后面再跟源码指纹，
+     * 这样同一版 1.0 的不同构建能区分开。 */
+    ok(ZH_OS_VERSION_TEXT " build " ZH_OS_SRC_HASH);
     return SHELL_CONTINUE;
 }
 

@@ -3181,3 +3181,60 @@ Chrome 启动早期一定会 `readlink("/proc/self/exe")`、`readlink("/proc/sel
    `/proc/self/cwd` → `/`，其余返回 EINVAL 但**长度写 0**（而不是 -1）。
 3. 顺带把 `access` 的 2 次失败也记下来 —— sandbox 用的 `access(F_OK)` 失败会让
    Chrome 走降级路径，虽然不致命但会改变行为。
+
+## 批次 51：发布前清理（诊断探针下线、构建指纹、配置外置）
+
+### 51.1 更正说明（针对本文件前面的批次 43 / 44）
+
+批次 43、44 写的 **"fd 2 接通生效，抓到了 Chrome 死因原文"** 这个归因是**错的**。
+批次 45 的实测已经推翻：`linux_write(fd=1/2)` 一次都没被调用过（`[w2]` 计数 = 0），
+那段 abort 文本实际是 `writev` 把每个 iovec 拆成 `ZH_SYS_WRITE` 交给
+`syscall_dispatch` 之后、由 ZH 老路径直接打到控制台的。
+读到这里请以批次 45 之后的结论为准。
+
+### 51.2 诊断探针改为编译期开关
+
+`--enable-logging=stderr` 那条链上原本每个 `writev` 都要把用户缓冲再拷一遍
+做子串扫描（`lx_wv_probe`），而且 `static carry[19]` 是多线程共享的，
+并发 writev 时可能拼出假匹配、误触发一次 128 qword 的栈转储。
+
+现在：
+
+```c
+#ifndef ZH_DIAG
+#define ZH_DIAG 0
+#endif
+```
+
+- `lx_wv_probe`、`[fx]` futex 流水、`[w2]` fd 探针都只在 `ZH_DIAG=1` 时编入；
+- 默认构建里这些字符串在 ELF 里已经查不到（`strings | grep '\[fx\]'` = 0）；
+- 需要继续查崩溃时：`ZH_DIAG=1 ./build.sh`。
+- `[bt]` / `[bt!]` / `[neg]` 保留 —— 它们只在 abort 路径上触发。
+
+### 51.3 构建指纹
+
+版本号一直是 1.0，但 ISO 每次构建都不一样，下载的人没法区分。现在
+`build.sh` 把所有 `.c/.h` 排序后取 sha256 前 8 位，编成 `ZH_OS_SRC_HASH`：
+
+```
+zh_OS 1.0 (x86_64) build ab9f5130 (gcc 15.2.0) #1 Dec 11 2026 20:41:55
+```
+
+`uname` 也会打印同一串。别人贴一张截图就能对上具体是哪次构建。
+
+### 51.4 配置外置 + 仓库卫生
+
+- `upload_to_nas.py` 里的 `192.168.2.28` / 账号 / 私钥路径移出源码，
+  改为 **环境变量 > `nas.conf` > 报错**；`nas.conf` 进 `.gitignore`，
+  仓库里只留 `nas.conf.example`。
+- `.gitignore` 不再整目录忽略 `iso/`：那里有 308 个 GRUB 运行时文件是有意入库的，
+  整目录忽略会让以后新加的文件静默丢失。
+- `drivers/acpi.c` 的 `-Wint-to-pointer-cast` 改成显式 `(uintptr_t)`：
+  复核后确认那条路径本来就是 32 位恒等映射，不是 bug，只是把意图写清楚。
+
+### 51.5 发布前自查结果（供发布说明引用）
+
+- 127 个 `.c` 用 build.sh 同款 CFLAGS 全量编译，0 error。
+- 仓库内无 token / 私钥（扫 `ghp_` / `github_pat_` / `OPENSSH PRIVATE KEY`，0 命中）。
+- 三个 `.sh` 是 LF + 755，Linux 上 clone 即可执行。
+- 已知未修：`elf_load_node` 对 ET_EXEC 的 `AT_PHDR` 仍错（chrome 是 ET_DYN 不受影响）。

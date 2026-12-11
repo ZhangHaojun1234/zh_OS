@@ -19,12 +19,44 @@ except ImportError:
     input("\n按回车退出...")
     sys.exit(1)
 
-HOST = "192.168.2.28"
-PORT = 22
-USER = "zhanghaojun"
-KEY = os.path.join(os.path.expanduser("~"), ".ssh", "zhos_nas")
-REMOTE_DIR = "/vol2/1000/ISO/zh_OS"
+# [N13] 主机/账号/私钥路径不再写死在源码里（这是要推到公共仓库的）。
+# 优先级：环境变量 > 同目录 nas.conf > 报错。
+# nas.conf 已在 .gitignore 里，格式见 nas.conf.example。
 LOCAL_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_conf():
+    conf = {}
+    conf_path = os.path.join(LOCAL_DIR, "nas.conf")
+    try:
+        with open(conf_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                conf[k.strip().lower()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return conf
+
+
+_CONF = _load_conf()
+
+HOST = os.environ.get("ZHOS_NAS_HOST") or _CONF.get("host") or ""
+PORT = int(os.environ.get("ZHOS_NAS_PORT") or _CONF.get("port") or 22)
+USER = os.environ.get("ZHOS_NAS_USER") or _CONF.get("user") or ""
+KEY = os.environ.get("ZHOS_NAS_KEY") or _CONF.get("key") or \
+    os.path.join(os.path.expanduser("~"), ".ssh", "zhos_nas")
+KEY = os.path.expanduser(KEY)      # 配置文件里的 ~ 也要展开
+REMOTE_DIR = os.environ.get("ZHOS_NAS_DIR") or _CONF.get("dir") or "/vol2/1000/ISO/zh_OS"
+
+if not HOST or not USER:
+    print("[错误] 没有配置 NAS 主机/账号。")
+    print("  复制 nas.conf.example 为 nas.conf 并填好，")
+    print("  或设置环境变量 ZHOS_NAS_HOST / ZHOS_NAS_USER。")
+    input("\n按回车退出...")
+    sys.exit(1)
 
 
 def human(n):

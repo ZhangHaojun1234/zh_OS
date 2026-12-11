@@ -266,7 +266,9 @@ static void parse_s5(void)
         uint32_t dlen;
 
         dsdt = map_phys(dsdt, 36u);
-        dlen = *(const uint32_t *)(const void *)(dsdt + 4u);
+        /* map_phys 返回的是 32 位恒等映射后的物理地址，这里显式经 uintptr_t
+         * 转成指针，免得编译器按"整数截断成指针"报 -Wint-to-pointer-cast。 */
+        dlen = *(const uint32_t *)(uintptr_t)(dsdt + 4u);
         if (dlen >= 40u && dlen <= (1u << 20)) {
             dsdt = map_phys(dsdt, dlen);
             g_s5_type = dsdt_slp_type(dsdt, dlen);

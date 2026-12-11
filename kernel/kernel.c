@@ -103,7 +103,8 @@ static void klog(enum log_level level, const char *message)
 static void print_banner(void)
 {
     /* 首行以统一版本号开头：zh_OS 1.0 (x86_64) */
-    vga_print(ZH_OS_VERSION_TEXT " (", VGA_WHITE, VGA_BLACK);
+    /* [N13] 再跟一段源码指纹，同一个 1.0 的不同构建靠它区分。 */
+    vga_print(ZH_OS_VERSION_TEXT " build " ZH_OS_SRC_HASH " (", VGA_WHITE, VGA_BLACK);
 #if defined(__clang__)
     vga_print("clang ", VGA_WHITE, VGA_BLACK);
     vga_print(__clang_version__, VGA_WHITE, VGA_BLACK);

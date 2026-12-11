@@ -16,6 +16,13 @@
 #include "../shell/shell.h"
 #include "socket.h"
 
+/* [N13] 诊断探针开关：build.sh 默认传 -DZH_DIAG=0。
+ * 打开后才会编入 writev 热路径的缓冲扫描（lx_wv_probe）、[fx] futex 流水
+ * 和 [w2] fd 探针；发布版不带这些，避免在正常程序的写路径上多拷一遍内存。 */
+#ifndef ZH_DIAG
+#define ZH_DIAG 0
+#endif
+
 extern uint64_t syscall_user_rsp;   /* [N5.4d] syscall64_entry.asm 里定义的入口栈 */
 
 #define USER_MSG_OFF   0x200u
@@ -1294,10 +1301,13 @@ static uint64_t linux_write(uint64_t fd, uint64_t buf_ptr, uint64_t len)
      * 限 256KB，防止刷屏把 VGA/串口顶掉。 */
     if (fd == 1u || fd == 2u) {
         static uint32_t g_con_bytes;
+#if ZH_DIAG
         static uint32_t g_con_probe;
+#endif
         char chunk[65];
         uint32_t off = 0u;
 
+#if ZH_DIAG
         /* [N9] 探针：确认这条路径到底有没有被 fd 2 命中、每次写多长。
          * b45 里 abort 文本打到了串口但钩子没响，最可能的解释是
          * 它被拆成很小的几次 write（20 字节的关键字跨不了块）。 */
@@ -1309,6 +1319,8 @@ static uint64_t linux_write(uint64_t fd, uint64_t buf_ptr, uint64_t len)
             sh_print_u32(SH_PLAIN, (uint32_t)want);
             sh_print(SH_PLAIN, "\n");
         }
+#endif
+
         if (g_con_bytes >= (256u << 10)) {
             return want;
         }
@@ -2472,6 +2484,7 @@ static uint32_t g_scm_rx;      /* [N7] 成功交付过 fd 的 recvmsg 次数 */
  * 早停模式（b41a / b43a）里 pid=1 卡在 futex 上、只被调度 6 次就再没醒过，
  * 而"谁该唤醒它"完全不可见 —— 用 g_futex_wakes 这种计数器只能看出总数，
  * 看不出那个地址到底有没有人来 WAKE。这里按时间顺序打前 48 次 futex 操作。 */
+#if ZH_DIAG
 static void lx_fx_note(const char *kind, uint64_t uaddr, uint32_t v)
 {
     static uint32_t n;
@@ -2489,6 +2502,14 @@ static void lx_fx_note(const char *kind, uint64_t uaddr, uint32_t v)
     sh_print_u32(SH_PLAIN, v);
     sh_print(SH_PLAIN, "\n");
 }
+#else
+static void lx_fx_note(const char *kind, uint64_t uaddr, uint32_t v)
+{
+    (void)kind;
+    (void)uaddr;
+    (void)v;
+}
+#endif
 
 uint32_t syscall64_ring_get(uint32_t pid, uint32_t back)
 {
@@ -5391,7 +5412,9 @@ uint64_t g_cur_sys_seq;
  * 它把每个 iovec 拆成一次 ZH_SYS_WRITE 丢给 syscall_dispatch，所以
  * linux_write() 里的钩子永远不会响 —— 这就解释了 b45 里"文字打出来了
  * 但钩子没触发"。这里在转交之前扫一遍缓冲区，命中就抓调用栈。
- * 关键字可能跨 iovec，用 19 字节的尾巴带过去。 */
+ * 关键字可能跨 iovec，用 19 字节的尾巴带过去。
+ * [N13] 这活儿在写路径上，要按块把用户内存再拷一遍，默认不编入。 */
+#if ZH_DIAG
 static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)
 {
     static const char key[] = "bad_array_new_length";
@@ -5438,6 +5461,14 @@ static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)
         off += n;
     }
 }
+#else
+static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)
+{
+    (void)base;
+    (void)blen;
+    (void)r;
+}
+#endif
 
 static void syscall64_linux_dispatch(struct regs *r)
 {
