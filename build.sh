@@ -23,6 +23,7 @@ ELF="$BUILD_DIR/zh_OS.elf"
 KERNEL_NAME_FB="zh_OS_fb.elf"           # [ADD] M25：带帧缓冲请求的同一份内核
 ELF_FB="$BUILD_DIR/$KERNEL_NAME_FB"
 KERNEL_NAME="zh_OS.elf"
+UEFI_READY=0                            # [N13] build_efi_image 成功时置 1，构建摘要里如实打印
 
 # [ADD] M34：真机分辨率变体（各自在 multiboot2 头里请求一个固定模式）
 FB1800_NAME="zh_OS_fb1800.elf"
@@ -413,7 +414,11 @@ build_iso() {
 
   build_efi_image
 
-  info "生成 $ISO_NAME（BIOS + UEFI 双启动）..."
+  if ((UEFI_READY)); then
+    info "生成 $ISO_NAME（BIOS + UEFI 双启动）..."
+  else
+    info "生成 $ISO_NAME（仅 BIOS 引导）..."
+  fi
   # [ADD] M29：手工拼 ISO，一张盘同时带 El Torito(BIOS) 与 El Torito(EFI)。
   # grub-mkrescue 只会按本机装的平台出图，这里两个都自己装。
   mkdir -p "$ISO_DIR/boot/grub/i386-pc"
@@ -435,13 +440,16 @@ build_iso() {
 # 这样 BIOS 走 eltorito.img、UEFI 走 BOOTX64.EFI，同一张盘两种固件都能起。
 build_efi_image() {
   local efi_mods="$ROOT/build/grub-efi"
+  # [N13] 仓库里不带 build/，所以也认 tools/grub-efi（tools/get_grub_efi.sh 生成）。
+  [ -d "$efi_mods" ] || efi_mods="$ROOT/tools/grub-efi"
   local efi_cfg="$ROOT/build/efi_grub.cfg"
   local bootx="$ROOT/build/BOOTX64.EFI"
   local efi_img="$ROOT/build/efi.img"
 
   if [ ! -d "$efi_mods" ]; then
-    warn "缺少 $efi_mods（x86_64-efi 模块），本次只做 BIOS 引导"
-    warn "修复：bash build/get_grub_efi.sh"
+    UEFI_READY=0
+    warn "缺少 grub 的 x86_64-efi 模块目录，本次 ISO 只做 BIOS 引导"
+    warn "修复：bash tools/get_grub_efi.sh   然后重新构建"
     mkdir -p "$ISO_DIR/EFI"
     dd if=/dev/zero of="$ISO_DIR/EFI/efi.img" bs=1M count=1 status=none
     return 0
@@ -465,6 +473,7 @@ build_efi_image() {
   mcopy -i "$efi_img" "$bootx" ::/EFI/BOOT/BOOTX64.EFI
   mkdir -p "$ISO_DIR/EFI"
   cp -f "$efi_img" "$ISO_DIR/EFI/efi.img"
+  UEFI_READY=1
 }
 
 # [ADD] M29：UEFI 下没有 VGA 文本模式，只留图形模式这一项，
@@ -537,6 +546,11 @@ main() {
   printf ' 内核 ELF : %s\n' "$ELF"
   printf '%s\n' '----------------------------------------'
   printf ' 测试命令 : qemu-system-x86_64 -cdrom %s -m 128\n' "$ISO_NAME"
+  if ((UEFI_READY)); then
+    printf ' 启动支持 : BIOS + UEFI\n'
+  else
+    printf ' 启动支持 : 仅 BIOS（UEFI 需要先跑 bash tools/get_grub_efi.sh）\n'
+  fi
   printf '%s\n' '========================================'
 }
 

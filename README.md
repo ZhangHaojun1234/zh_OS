@@ -119,6 +119,7 @@ zh_OS/
 
 ```bash
 cd ~/zh_OS
+bash tools/get_grub_efi.sh   # 可选：准备 UEFI 引导模块（不跑也能构建，只是 ISO 仅 BIOS 启动）
 ./build.sh
 ```
 
@@ -127,6 +128,12 @@ cd ~/zh_OS
 | `zh_OS-1.0.iso` | 可启动 ISO，供 QEMU / VirtualBox / VMware 使用 |
 | `build/zh_OS.elf` | 内核 ELF（调试用） |
 | `iso/` | ISO 组织目录（`iso/boot/zh_OS.elf`、`iso/boot/grub/grub.cfg`） |
+
+ISO 是 **BIOS + UEFI 双启动**的：BIOS 走 `boot/grub/i386-pc/eltorito.img`，UEFI 走
+`EFI/efi.img`（内含 `grub-mkstandalone` 打出来的 `BOOTX64.EFI`）。后者需要 grub 的
+`x86_64-efi` 模块，仓库里不带（4MB 二进制），所以先跑 `bash tools/get_grub_efi.sh`
+把它下到 `tools/grub-efi/`；没跑也能构建，但构建结束时会明确打印
+`启动支持 : 仅 BIOS（UEFI 需要先跑 bash tools/get_grub_efi.sh）`，不会悄悄少东西。
 
 `build.sh` 读取 `env.mode` 决定工具链（`system-gcc` 用系统 gcc/ld，`cross` 用
 `toolchain/bin/x86_64-elf-gcc`）。它会自动扫描
