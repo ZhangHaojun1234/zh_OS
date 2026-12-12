@@ -68,7 +68,7 @@ void lx_sp_retain_table(void *tab, int n);
 int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off);
 
 /* [N7] 给 ELF 装载器登记它铺好的段（chrome 走 execve，不经过 mmap 文件分支）。 */
-void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off);
+void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off, uint64_t delta);
 
 /* [N11] 按 (pid, syscall nr) 累计"返回 -1"的次数；abort 时一次性打出来，
  * 用来找"哪个返回长度的系统调用把 -1 喂成了容器长度"。 */

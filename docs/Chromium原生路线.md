@@ -3384,3 +3384,62 @@ Check failed: . : Operation not permitted (1)
    `0x5e1d2d0` 这几个偏移全部重新对一遍；
 2. 查 zygote 子进程为什么 exit：在 `exit_group` 分支里把 pid、退出码和 argv[0]
    打到串口（现在的 `child exit=127` 看不出是谁）。
+
+## 批次 60：校准坐标 —— `chrome+0x...` 之前一直少了 0x1000
+
+b59 里"文件字节和现场对不上"的谜底找到了，不是内核装载错，是**模块表报错了坐标系**。
+
+`readelf -lW` 显示 chrome 的文本段 `p_offset=0x202b000`、`p_vaddr=0x202c000`，
+两者差 0x1000。而 `lx_mod_lookup()` 返回的是
+`file_off + (rip - 段起始虚拟地址)` —— **文件偏移**，不是链接时的 vaddr。
+于是崩溃行写着 `chrome+0x53f2d6a`，拿这个数去 `objdump -d --start-address=` 看到的
+是"文件偏移 0x53f2d6a 那一带的字节"，差整整一页，反汇编出来的指令自然是错的。
+
+修法：`lx_mod_add()` 多收一个 `delta = p_vaddr - p_offset`，`lx_mod_lookup()` 返回
+`delta + file_off + (rip - start)`，也就是链接时的 vaddr。两个装载路径（`elf_load_at`
+的逐页拷贝、`elf_load_node` 的按需文件映射）都传这个 delta；`mmap` 文件分支没有
+ELF 段的概念，传 0。
+
+同时在 `elf_load_node()` 里加一行坐标打印：
+
+```
+[n6] node bias=0x40000000 entry=0x4597d990
+```
+
+实测确认 **bias 就是 0x40000000**，`entry = 0x4597d990`（= bias + e_entry 0x597d990）。
+所以 b59 把 int3 种在 `0x45e1d2d0` 那页没有打中，原因不是 bias 偏了，而是
+`0x5e1d2d0` 这个"入口"本身还需要再核实（那页文件字节是 `40 02 cc cc`，不像函数开头）。
+
+校准之后的崩溃行（`elf cr`，单进程）：
+
+```
+vector=3 rip=0x453f3d6a ... mod=chrome-headless-shell+0x53f3d6a
+rsi=6 rdi=0 rdx=0 rax=0 rbx=0x6f2a82d0
+[stk] ... 0x453c9d84 ... 0x453f3f18 ... 0x453f3a78 ... 0x453f3a1a ...
+```
+
+`0x53f3d6a` 附近在文件里是 `0f 0b`（ud2）+ 一串 `cc`，`0x53f3d69` 才是那个 `cc`：
+也就是说 rip 已经被 int3 推进了一条，落点正好在 Chrome 的
+`IMMEDIATE_CRASH`（`int3`）代码块里 —— **这是一次 CHECK 失败**，只是这次的
+CHECK 文本没有留在栈上，`[asc]` 也就没扫到。
+
+## 批次 60 附带：`exit_group` 带 pid / 退出码 / 程序名
+
+b59 的多进程现场里，zygote 子进程"悄悄退了"，父进程只报
+`Did not receive ping from zygote child`，看不出是谁退的、退成什么码。
+现在 `exit_group` 会打一行：
+
+```
+[lx] exit_group pid=N code=C name=/chrome/chrome-headless-shell
+```
+
+下一轮跑 `elf cm` 就能直接看到 zygote 子进程的退出码。
+
+## 当前状态
+
+- 依赖树、zygote fork、资源包 mmap 都通了；两条路线的卡点已经分开：
+  - 单进程（`elf cr`）：Chrome 自己的 CHECK 失败，落在 `chrome+0x53f3d6a` 的 int3 块，
+    现场缺 CHECK 文本；
+  - 多进程（`elf cm`）：zygote 子进程先退出，父进程等 ping 20s 后 NOTREACHED。
+- 下一步：用新加的 `exit_group` 行确认 zygote 的退出码；同时把 `0x53f3d6a`
+  的调用者 `0x53c9d84` 反汇编出来，判断是哪一类 CHECK（mojo/文件描述符/线程）。

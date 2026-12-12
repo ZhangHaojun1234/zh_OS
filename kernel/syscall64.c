@@ -201,9 +201,13 @@ static char g_mod_name[LX_MOD_MAX][28];
 static uint64_t g_mod_va[LX_MOD_MAX];
 static uint64_t g_mod_len[LX_MOD_MAX];
 static uint64_t g_mod_off[LX_MOD_MAX];
+/* [N6] 每个 PT_LOAD 的 (p_vaddr - p_offset)。chrome 的段这两者差 0x1000，
+ * 只报文件偏移会和 objdump 的地址对不上（拿 objdump 反汇编时会看错一条指令）。 */
+static uint64_t g_mod_delta[LX_MOD_MAX];
 static uint32_t g_mod_count;
 
-static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t off)
+static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t off,
+                          uint64_t delta)
 {
     uint32_t n;
     uint32_t i;
@@ -219,18 +223,19 @@ static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t 
     g_mod_va[n] = va;
     g_mod_len[n] = len;
     g_mod_off[n] = off;
+    g_mod_delta[n] = delta;
     ++g_mod_count;
 }
 
 /* [N7] 给 ELF 装载器用：把它铺好的每个 PT_LOAD 段登记进来。
  * 以前 chrome 自己走 execve，段是 elf_load_at 铺的，不经过 mmap 文件分支，
  * 所以模块表里没有它，崩溃行只能显示 `mod=?`。 */
-void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off)
+void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off, uint64_t delta)
 {
-    lx_mod_record(name, va, len, off);
+    lx_mod_record(name, va, len, off, delta);
 }
 
-/* 给崩溃诊断用：va 落在哪个模块里，返回 1 并填名字/文件偏移。 */
+/* 给崩溃诊断用：va 落在哪个模块里，返回 1 并填名字/链接地址偏移。 */
 int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off){
     uint32_t i;
 
@@ -240,7 +245,9 @@ int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off){
                 *name = g_mod_name[i];
             }
             if (off != (uint64_t *)0) {
-                *off = g_mod_off[i] + (va - g_mod_va[i]);
+                /* off 存的是文件偏移，加 delta 换回链接时的 vaddr：
+                 * 这样 `objdump -d --start-address=0x...` 能直接对上。 */
+                *off = g_mod_delta[i] + g_mod_off[i] + (va - g_mod_va[i]);
             }
             return 1;
         }
@@ -852,7 +859,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         /* [N6] 每个文件映射打一行（chrome 只加载几十个 .so，日志可接受）。
          * 崩溃时只有 RIP 落在 0x60xxxxxx 这种堆区地址，没这条就不知道
          * 到底跑进了哪个库。只打前 40 条，避免刷屏把 VGA 顶掉。 */
-        lx_mod_record(node->name, va, len, off);
+        lx_mod_record(node->name, va, len, off, 0u);
         if (g_fm_lines < 200u) {
             ++g_fm_lines;
             sh_print(SH_PLAIN, "  [fm] ");
@@ -6290,7 +6297,21 @@ static void syscall64_linux_dispatch(struct regs *r)
         return;
     case LX_SYS_EXIT_GROUP:
         /* [N6] 线程组退出：chrome 主线程结束时要连带收掉所有 worker，
-         * 否则 task_run_all 会一直等那些还在 futex 上的线程。 */
+         * 否则 task_run_all 会一直等那些还在 futex 上的线程。
+         * [N6 b59] 顺带把 pid / 退出码 / 程序名打到串口：
+         * zygote 子进程"悄悄退了、父进程等 ping 超时"时，这一行是唯一的凭据。 */
+        {
+            task_t *me = task_current_slot();
+            sh_print(SH_PLAIN, "[lx] exit_group pid=");
+            sh_print_u32(SH_PLAIN, task_current_pid());
+            sh_print(SH_PLAIN, " code=");
+            sh_print_u32(SH_PLAIN, (uint32_t)(int32_t)r->rdi);
+            sh_print(SH_PLAIN, " name=");
+            if (me != (task_t *)0) {
+                sh_print(SH_PLAIN, me->name);
+            }
+            sh_newline();
+        }
         task_exit_group((int)r->rdi);
         return;
     default:

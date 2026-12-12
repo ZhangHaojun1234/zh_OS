@@ -643,7 +643,8 @@ int elf_load_at(vmm_space_t *space, const uint8_t *blob, uint64_t size,
             (const elf64_phdr_t *)(const void *)(blob + eh->e_phoff
                                                  + (uint64_t)i * sizeof(elf64_phdr_t));
         if (ph->p_type == PT_LOAD) {
-            lx_mod_add(g_elf_cur_name, bias + ph->p_vaddr, ph->p_memsz, ph->p_offset);
+            lx_mod_add(g_elf_cur_name, bias + ph->p_vaddr, ph->p_memsz, ph->p_offset,
+                       (ph->p_vaddr >= ph->p_offset) ? (ph->p_vaddr - ph->p_offset) : 0u);
         }
     }
 
@@ -923,6 +924,13 @@ int elf_load_node(vmm_space_t *space, struct ramfs_node *node, uint64_t base_hin
 
     img->entry = bias + eh.e_entry;
     img->main_entry = img->entry;
+    /* [N6 b59] 一行坐标：偏了 0x1000 的话，`chrome+0x...` 和 objdump 的地址就会差一页，
+     * 之前几批就是拿这种偏移去反汇编，看到的字节和现场对不上。 */
+    sh_print(SH_PLAIN, "[n6] node bias=");
+    show_hex(bias);
+    sh_print(SH_PLAIN, " entry=");
+    show_hex(img->entry);
+    sh_newline();
     img->segments = 0u;
     img->pages = 0u;
     img->file_bytes = node->size;
@@ -977,7 +985,8 @@ int elf_load_node(vmm_space_t *space, struct ramfs_node *node, uint64_t base_hin
             }
             /* [N7] chrome 走的就是这条路径：把每个 PT_LOAD 登记进模块表，
              * 崩溃行才能显示 `chrome-headless-shell+0x...` 而不是 `mod=?`。 */
-            lx_mod_add(node->name, va, len, file_off);
+            lx_mod_add(node->name, va, len, file_off,
+                       (ph.p_vaddr >= ph.p_offset) ? (ph.p_vaddr - ph.p_offset) : 0u);
             if (vmm_file_map(space, va, len, (void *)node, file_off, writable) != 0) {
                 g_elf_err = "vmm_file_map failed (file VMA table full?)";
                 return -1;
