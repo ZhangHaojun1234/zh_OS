@@ -3344,3 +3344,43 @@ Check failed: . : Operation not permitted (1)
    看到"谁传了个 -1 当长度"的办法；
 2. 补 `/proc/self/mem`（读路径即可），排除 `fcntl(3)` 的 -22 分支；
 3. 把 `[fx]` 只对 pid=1 打开，确认 int3 那轮的 futex 等待是不是丢了唤醒。
+
+## 批次 59：在抛异常入口种 int3（第一步没打中，但换来一个新现场）
+
+计划是：把 chrome 的 `__throw_bad_array_new_length` 入口临时改成 `0xCC`，
+崩溃线程在"抛异常那一瞬"停下，内核照例打印 `rsi`（count）和栈上一排返回地址。
+按老规矩做成编译期开关：`ZH_N6_BP=1 bash build.sh` 才编，发布版一行都不带。
+
+实现方式是改**文件缺页装帧**那一刻：`vmm_file_fault()` 把页内容填进物理帧、
+挂 PTE 之前，如果这一页正是目标页，就把页内 `0xD0` 处写成 `0xCC`。
+这样改的是将来真正执行的那份内容，不用给用户代码开可写窗口。
+
+两次运行的现场：
+
+1. `elf cm`（多进程）：**没有崩**。Chrome fork 出 zygote（pid 3/4）、两次 execve 重进、
+   mmap 两个 `.pak`，然后父进程自己报
+   `ERROR:content/common/zygote/zygote_communication_linux.cc:174 NOTREACHED hit.
+   Did not receive ping from zygote child` —— 子进程 `last_nr=231`（exit_group）先退了，
+   父进程在后面等不到 ping。**卡点从"抛异常"前移到了 zygote 握手**。
+2. `elf cr`（单进程）：死在 `vector=3`、`rip=0x453f3d6a`、`mod=chrome-headless-shell+0x53f2d6a`，
+   现场是一串 `rsi=6 rdi=0 rdx=0`、`[stk]` 里第一层返回地址 0x453c9d84。
+   我们的 `[n6] armed` 一次都没打出来 —— 也就是说这两次都没走到那个 throw 入口。
+
+顺手发现一个**坐标系问题**（下一批必须先校准）：
+
+`readelf -lW` 显示 chrome 各段 `p_offset` 与 `p_vaddr` 差 0x1000
+（文本段 `off=0x202b000 / vaddr=0x202c000`），所以"运行时地址 - 0x40000000"
+不等于文件偏移，要看段落在哪一段。用文件偏移直接 `dd` 到的 0x53f2d6a 是 `0f 0b`（ud2
+填充），跟"这条指令真的被执行"这件事对不上，说明现在 `mod=...+0x53f2d6a` 这个
+偏移的基准点（0x40000000 还是 0x40001000）需要先用一条已知指令验证。
+`__throw_bad_array_new_length` 那页也同理：`0x5e1d2d0` 处的文件字节是 `40 02 cc cc`，
+不像函数入口，得先把 bias 校准，再决定 int3 种在哪个偏移。
+
+结论（诚实）：b59 没有拿到 count，但把多进程路线的卡点从"崩溃"推进到
+"zygote 子进程退出、父进程等 ping 超时"，这是一条全新的、可继续查的线索。
+下一步两条并行：
+
+1. 校准 chrome 的 bias（用一条已知指令/已知字符串地址反推），把 `0x39bdb75`、`0x53f2d6a`、
+   `0x5e1d2d0` 这几个偏移全部重新对一遍；
+2. 查 zygote 子进程为什么 exit：在 `exit_group` 分支里把 pid、退出码和 argv[0]
+   打到串口（现在的 `child exit=127` 看不出是谁）。
