@@ -338,6 +338,25 @@ int vmm_space_create(vmm_space_t *s, uint64_t va_base)
     return 0;
 }
 
+static void ff_hex64(const char *label, uint64_t v);  /* [N6 b69x2] 前置声明 */
+
+/* [N6 b69x] 该 VA 的 PTE 是否已有页。预拷贝用它避免把别人的页顶掉。 */
+int vmm_page_present(vmm_space_t *s, uint64_t va)
+{
+    uint64_t *pt;
+    uint64_t idx;
+
+    if (s == (vmm_space_t *)0 || s->pd_pa == 0u) {
+        return 0;
+    }
+    pt = vmm_pte_page(s, va, 0);
+    if (pt == (uint64_t *)0) {
+        return 0;
+    }
+    idx = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+    return ((pt[idx] & PAGE_PRESENT) != 0u) ? 1 : 0;
+}
+
 int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable)
 {
     uint64_t flags;
@@ -362,6 +381,22 @@ int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable)
             return -1;
         }
         index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+        /* [N6 b69x] 换页取证：目标 PTE 已存在就把现场打出来。TLS/金丝雀归零、
+         * link_map 字段变 0 这类"数据被顶掉"都从这里找凶手。限量 8 条防刷屏。 */
+        if ((pt[index] & PAGE_PRESENT) != 0u &&
+            (pt[index] & PHYS_MASK) != (pa & PHYS_MASK)) {
+            static uint32_t g_repl;
+            if (g_repl < 8u) {
+                ++g_repl;
+                sh_print(SH_PLAIN, "  [repl] va=");
+                ff_hex64("", va);
+                sh_print(SH_PLAIN, " oldpa=");
+                ff_hex64("", pt[index] & PHYS_MASK);
+                sh_print(SH_PLAIN, " newpa=");
+                ff_hex64("", pa);
+                sh_newline();
+            }
+        }
         flags = PAGE_PRESENT | PAGE_USER;
         if (writable) {
             flags |= PAGE_WRITABLE;
@@ -1333,6 +1368,43 @@ static struct vmm_vma *vmm_vma_new(uint64_t start, uint64_t end, uint32_t prot)
 }
 
 /* [N5.2d] 16TB 高区里的 bump 分配：只登记 VMA，不碰页表。 */
+/* [N6 b69] 高区 [va, va+need) 是否已被占用。返回 0=空闲，否则返回占用末端
+ * （页对齐），bump 游标直接跳到那里继续找。
+ * 占用有两种来源，必须都查：
+ *  1) VMA 链上登记过的区间：ld.so 的 PROT_NONE 缺口、懒映射文件区、V8 的
+ *     2TB cage 预留都只有 VMA 没页；
+ *  2) 已存在的 PTE：.so 段预拷贝装的页可能超出 VMA 记录的长度。 */
+static uint64_t vmm_high_busy_end(vmm_space_t *s, uint64_t va, uint64_t need)
+{
+    struct vmm_vma *v;
+    uint64_t p;
+
+    for (v = s->vmas; v != (struct vmm_vma *)0; v = v->next) {
+        if (va < v->end && v->start < va + need) {
+            return (v->end + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
+        }
+    }
+    /* [N6 b69x] 库段懒登记在 file_vmas 里、页还没拷，PTE 查不到；
+     * 不把它算进占用，TLS/malloc 的 bump 发址就可能落进将来要装库的地带。 */
+    {
+        uint32_t fi;
+        for (fi = 0u; fi < (uint32_t)VMM_FILE_VMA_MAX; ++fi) {
+            const vmm_file_vma_t *fv = &s->file_vmas[fi];
+            if (fv->used != 0u && va < fv->va + fv->len && fv->va < va + need) {
+                return (fv->va + fv->len + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
+            }
+        }
+    }
+    for (p = va; p < va + need; p += VMM_PAGE_SIZE) {
+        uint64_t *pt = vmm_pte_page(s, p, 0);
+        uint64_t idx = (p >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
+        if (pt != (uint64_t *)0 && (pt[idx] & PAGE_PRESENT) != 0u) {
+            return p + VMM_PAGE_SIZE;
+        }
+    }
+    return 0u;
+}
+
 uint64_t vmm_high_alloc(vmm_space_t *s, uint64_t len, uint32_t prot)
 {
     uint64_t need;
@@ -1343,10 +1415,26 @@ uint64_t vmm_high_alloc(vmm_space_t *s, uint64_t len, uint32_t prot)
         return 0u;
     }
     need = (len + VMM_PAGE_SIZE - 1u) & ~(VMM_PAGE_SIZE - 1u);
-    if (need == 0u || s->high_top + need > VMM_HIGH_SPAN) {
+    if (need == 0u) {
         return 0u;
     }
     va = VMM_HIGH_BASE + s->high_top;
+    if (va + need > VMM_HIGH_END) {
+        return 0u;
+    }
+    /* [N6 b69] 跳过已占用区间再发址（见 vmm_high_busy_end 注释）：
+     * 高区 bump 与 ld.so 的 MAP_FIXED 库段共处一带，纯增量发址会把后续
+     * mmap 发进已装好的 .so 段里，换 PTE 就把别人的页踩了。 */
+    for (;;) {
+        uint64_t busy = vmm_high_busy_end(s, va, need);
+        if (busy == 0u) {
+            break;
+        }
+        va = busy;
+        if (va < VMM_HIGH_BASE || va + need > VMM_HIGH_END) {
+            return 0u;
+        }
+    }
     vmm_dup_check(s, va, need, 1u);
     v = vmm_vma_new(va, va + need, prot);
     if (v == (struct vmm_vma *)0) {
@@ -1354,7 +1442,9 @@ uint64_t vmm_high_alloc(vmm_space_t *s, uint64_t len, uint32_t prot)
     }
     v->next = s->vmas;
     s->vmas = v;
-    s->high_top += need;
+    if (va + need - VMM_HIGH_BASE > s->high_top) {
+        s->high_top = va + need - VMM_HIGH_BASE;
+    }
     vmm_dup_record(s, va, need, 1u);
     return va;
 }
@@ -1483,20 +1573,28 @@ int vmm_high_protect(vmm_space_t *s, uint64_t va, uint64_t len, uint32_t prot)
     /* 已经存在的页同步 W 位；PROT_NONE 的页只清 W，不从页表里摘掉，
      * 免得 Chrome 把 JIT 页在 RW/ RX 之间来回切时丢内容。 */
     {
-        uint64_t cur;
-        for (cur = va; cur < end; cur += 0x200000ULL) {
-            uint64_t *pt = vmm_pte_page(s, cur, 0);
-            uint64_t slot_end = cur + 0x200000ULL;
+        /* [N6 b69x] 原来 cur 从 va（未必 2MB 对齐）起步、拿 pt[i] 当 va+i*4k，
+         * 但 PTE 页的第 i 项其实对应"槽基址+i*4k"——不对齐时整页扫偏，
+         * 把 [va,end) 之外的页也改了 W 位（金丝雀页被清 W 就是这么来的）。
+         * 改成按槽对齐遍历，只动 [va,end) 范围内的页。 */
+        uint64_t slot;
+        for (slot = va & ~(uint64_t)0x1FFFFFULL; slot < end; slot += 0x200000ULL) {
+            uint64_t *pt = vmm_pte_page(s, slot, 0);
+            uint64_t lo = (va > slot) ? va : slot;
+            uint64_t hi = slot + 0x200000ULL;
             uint32_t i;
-            if (slot_end > end) {
-                slot_end = end;
+            if (hi > end) {
+                hi = end;
             }
             if (pt == (uint64_t *)0) {
                 continue;
             }
             for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
-                uint64_t page = cur + (uint64_t)i * VMM_PAGE_SIZE;
-                if (page >= slot_end) {
+                uint64_t page = slot + (uint64_t)i * VMM_PAGE_SIZE;
+                if (page < lo) {
+                    continue;
+                }
+                if (page >= hi) {
                     break;
                 }
                 if ((pt[i] & PAGE_PRESENT) == 0u) {

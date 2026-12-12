@@ -272,6 +272,7 @@ int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off){
 static uint32_t g_lx_fail_lines;  /* [N6] 失败 syscall 只打前 40 条 */
 static uint32_t g_open_fail_lines;  /* [N6] /chrome/ 打开失败，只打前 24 条 */
 static int g_fstat_lines;      /* [N6] fstat 取证行的上限计数器 */
+static uint32_t g_ovl_log;   /* [N6 b69x] 预拷贝撞已存在页的取证，限量 8 条 */
 /* [N6] mmap 预拷贝的 64KB 中转缓冲（16 页一批，一次 ATA 读填满） */
 static uint8_t g_mmap_pre[16u * 4096u];
 
@@ -305,7 +306,7 @@ void syscall64_trace_dump(void)
     uint32_t n;
     uint32_t i;
     sh_println(SH_PLAIN, "  [lx trace] nr/rip/a/b/c (low 32 bits):");
-    n = (g_lx_trace_count > 20u) ? 20u : g_lx_trace_count;
+    n = (g_lx_trace_count > 64u) ? 64u : g_lx_trace_count;
     start = (g_lx_trace_pos + LX_TRACE_MAX - n) % LX_TRACE_MAX;
     for (i = 0u; i < n; ++i) {
         const lx_trace_ent_t *e = &g_lx_trace[(start + i) % LX_TRACE_MAX];
@@ -787,24 +788,23 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
             }
             return addr;
         }
-        /* 大块或高地址提示走 2TB 懒映射区；小 mmap 仍留在低 1GB，保持旧行为。 */
-        if (addr >= VMM_HIGH_BASE || len > VMM_USER_HEAP_SPAN) {
-            va = vmm_high_alloc(sp, len, hprot);
-            if (len >= (1ull << 30) && g_cage_lines < 8u) {
-                ++g_cage_lines;
-                sh_print(SH_PLAIN, "  [cage] prot=");
-                sh_print_u32(SH_PLAIN, (uint32_t)prot);
-                sh_print(SH_PLAIN, " want=0x");
-                lx_wd_hex(len);
-                sh_print(SH_PLAIN, " got=0x");
-                lx_wd_hex(va);
-                sh_newline();
-            }
-            return va;
-        }
-        va = vmm_heap_alloc(sp, len, want);
-        if (va == 0u) {
-            va = vmm_high_alloc(sp, len, hprot);   /* 低堆用尽后自动上高区 */
+        /* [N6 b69] 匿名 mmap 一律走 2TB 高区。低 1GB 堆区是 brk（glibc malloc /
+         * ld.so dl-minimal sbrk）的独占地盘：b65-b68 追查的"随机踩内存"总根源
+         * 就是这里曾把 mmap bump 和 brk 混在同一个游标上——mmap 发出的地址可能
+         * 已被 ld.so MAP_FIXED 拼好的库段占着（预拷贝换 PTE 直接毁页），反过来
+         * brk 增长 [heap_top,new) 也会盖进已发出的 mmap 段（malloc 写坏
+         * link_map/l_libname，find_needed 返回 NULL 就是这么来的）。
+         * 高区 bump 游标（high_top）与 brk 的 heap_top 完全隔离，分带后互不相干。 */
+        va = vmm_high_alloc(sp, len, hprot);
+        if (len >= (1ull << 30) && g_cage_lines < 8u) {
+            ++g_cage_lines;
+            sh_print(SH_PLAIN, "  [cage] prot=");
+            sh_print_u32(SH_PLAIN, (uint32_t)prot);
+            sh_print(SH_PLAIN, " want=0x");
+            lx_wd_hex(len);
+            sh_print(SH_PLAIN, " got=0x");
+            lx_wd_hex(va);
+            sh_newline();
         }
         return (va == 0u) ? (uint64_t)-1 : va;
     }
@@ -851,10 +851,11 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                 va = addr;
             }
         } else {
-            va = vmm_heap_alloc(sp, len, writable ? VMM_WANT_WRITE : 0u);
-            if (va == 0u) {
-                va = vmm_high_alloc(sp, len, 0x3u);  /* 大文件映射上高区 */
-            }
+            /* [N6 b69] 文件 mmap 同样统一上高区（与匿名分支同一理由：低堆是
+             * brk 的独占地盘，混 bump 游标会互相踩页）。内容仍走下面的逐页
+             * 预拷贝（vmm_map_4k 高区分支支持），writable=1 语义不变：
+             * ld.so 要对映射做重定位写入。 */
+            va = vmm_high_alloc(sp, len, 0x3u);
         }
         if (g_lx_verbose != 0) {
             sh_print(SH_PLAIN, " va=");
@@ -971,6 +972,22 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                 }
                 for (j2 = 0u; j2 < chunk_pages; ++j2) {
                     uint64_t z2;
+                    /* [N6 b69x] 目标页已存在就不换 PTE：保留原内容，先到先得。
+                     * 换页正是 TLS 金丝雀 / link_map 字段被顶成 0 的通道。 */
+                    {
+                        extern int vmm_page_present(vmm_space_t *s, uint64_t va);
+                        if (vmm_page_present(sp, va + (k2 + j2) * VMM_PAGE_SIZE)) {
+                            if (g_ovl_log < 8u) {
+                                ++g_ovl_log;
+                                sh_print(SH_PLAIN, "  [ovl] keep name=");
+                                sh_print(SH_PLAIN, node->name);
+                                sh_print(SH_PLAIN, " va=0x");
+                                lx_wd_hex(va + (k2 + j2) * VMM_PAGE_SIZE);
+                                sh_newline();
+                            }
+                            continue;
+                        }
+                    }
                     pa2 = (uint64_t)(uintptr_t)phys_alloc_frame();
                     if (pa2 == 0u) {
                         sh_print(SH_PLAIN, "  [mmap fail] noframe name=");
@@ -5523,23 +5540,56 @@ uint64_t g_cur_sys_seq;
  * 之前一边写一边打，被 shell 自己的输出穿插成一团乱码，
  * 只知道 zygote 在打 LD_DEBUG 的 "search path"，看不到它到底哪一行放弃。
  * 改成退出时一次性倾倒，能拿到 ld.so 最后那几行原文。 */
-#define LX_ERRBUF_MAX 16384u
-static char g_eb[LX_ERRBUF_MAX];
-static uint32_t g_ebn;
-static uint32_t g_ebpid;
-static uint32_t g_eb_total;
+#define LX_ERRBUF_MAX 8192u
+#define LX_ERRBUF_SLOTS 4u
+/* [N6 b69] 每个 pid 一份缓冲：zygote 父子是同时在往 stderr 写的，
+ * 共用一份的话后写的会把先写的整段清掉，上一批就只剩 111 字节的断言。 */
+typedef struct {
+    uint32_t pid;
+    uint32_t n;
+    uint32_t used;
+    char buf[LX_ERRBUF_MAX];
+} lx_eb_t;
+static lx_eb_t g_ebs[LX_ERRBUF_SLOTS];
+static uint32_t g_eb_rr;
+
+static lx_eb_t *lx_eb_slot(uint32_t pid, int create)
+{
+    uint32_t i;
+
+    for (i = 0u; i < LX_ERRBUF_SLOTS; ++i) {
+        if (g_ebs[i].used != 0u && g_ebs[i].pid == pid) {
+            return &g_ebs[i];
+        }
+    }
+    if (create == 0) {
+        return (lx_eb_t *)0;
+    }
+    for (i = 0u; i < LX_ERRBUF_SLOTS; ++i) {
+        if (g_ebs[i].used == 0u) {
+            g_ebs[i].used = 1u;
+            g_ebs[i].pid = pid;
+            g_ebs[i].n = 0u;
+            return &g_ebs[i];
+        }
+    }
+    ++g_eb_rr;
+    i = g_eb_rr % LX_ERRBUF_SLOTS;
+    g_ebs[i].pid = pid;
+    g_ebs[i].n = 0u;
+    return &g_ebs[i];
+}
 
 static void lx_errbuf_add(uint32_t pid, uint64_t base, uint64_t blen)
 {
     uint8_t tmp[64];
     uint64_t off = 0u;
+    lx_eb_t *e = lx_eb_slot(pid, 1);
 
-    if (pid != g_ebpid) {
-        g_ebpid = pid;
-        g_ebn = 0u;
-        g_eb_total = 0u;
+    if (e == (lx_eb_t *)0) {
+        return;
     }
-    while (off < blen && g_ebn < LX_ERRBUF_MAX) {
+    while (off < blen && e->n < LX_ERRBUF_MAX) {
         uint32_t n = (uint32_t)(blen - off);
         uint32_t i;
 
@@ -5547,40 +5597,40 @@ static void lx_errbuf_add(uint32_t pid, uint64_t base, uint64_t blen)
             n = (uint32_t)sizeof(tmp);
         }
         if (syscall_copy_from_user(base + off, tmp, n) != 0) {
-            if (g_ebn + 4u < LX_ERRBUF_MAX) {
-                g_eb[g_ebn++] = (char)0x3c;   /* '<' */
-                g_eb[g_ebn++] = (char)0x21;   /* '!' */
-                g_eb[g_ebn++] = (char)0x3e;   /* '>' */
+            if (e->n + 4u < LX_ERRBUF_MAX) {
+                e->buf[e->n++] = (char)0x3c;   /* '<' */
+                e->buf[e->n++] = (char)0x21;   /* '!' */
+                e->buf[e->n++] = (char)0x3e;   /* '>' */
             }
             return;
         }
-        for (i = 0u; i < n && g_ebn < LX_ERRBUF_MAX; ++i) {
-            g_eb[g_ebn++] = (char)tmp[i];
+        for (i = 0u; i < n && e->n < LX_ERRBUF_MAX; ++i) {
+            e->buf[e->n++] = (char)tmp[i];
         }
-        ++g_eb_total;
         off += n;
     }
 }
 
-/* 退出码非 0 时把这段 stderr 打出来（只留最后 1200 字节）。 */
+/* 退出码非 0 时把该 pid 的 stderr 打出来（只留最后 3000 字节）。 */
 static void lx_errbuf_dump(uint32_t pid)
 {
+    lx_eb_t *e = lx_eb_slot(pid, 0);
     uint32_t start_n;
     uint32_t i;
     char one[2];
 
-    if (pid != g_ebpid || g_ebn == 0u) {
+    if (e == (lx_eb_t *)0 || e->n == 0u) {
         return;
     }
-    start_n = (g_ebn > 4000u) ? (g_ebn - 4000u) : 0u;
+    start_n = 0u;
     sh_print(SH_PLAIN, "[err] pid=");
     sh_print_u32(SH_PLAIN, pid);
     sh_print(SH_PLAIN, " bytes=");
-    sh_print_u32(SH_PLAIN, g_ebn);
+    sh_print_u32(SH_PLAIN, e->n);
     sh_print(SH_PLAIN, " >>> ");
     one[1] = 0;
-    for (i = start_n; i < g_ebn; ++i) {
-        char c = g_eb[i];
+    for (i = start_n; i < e->n; ++i) {
+        char c = e->buf[i];
 
         if (c == '\n') {
             c = '|';
@@ -5592,7 +5642,7 @@ static void lx_errbuf_dump(uint32_t pid)
         sh_print(SH_PLAIN, one);
     }
     sh_newline();
-    g_ebn = 0u;
+    e->n = 0u;
 }
 
 static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)

@@ -8,6 +8,7 @@
 #include "../users/users.h"   /* user_current / user_is_root：权限判断 */
 #include "../mm/heap.h"       /* kmalloc / kfree：节点与文件内容分配 */
 #include "../drivers/ata.h"   /* [N6] ata_read_sector_slave：磁盘 pak 后备 */
+#include "../drivers/pit.h"  /* [N6 b69] pit_get_ticks：读盘重试之间的退避 */
 
 /* 本地常量与工具                                                     */
 
@@ -818,7 +819,7 @@ static int zh_pak_ata_read(uint32_t lba, uint8_t *buf, uint32_t nsec)
 {
     uint32_t tries;
 
-    for (tries = 0u; tries < 3u; ++tries) {
+    for (tries = 0u; tries < 4u; ++tries) {
         int rc;
 
         if (nsec == 1u) {
@@ -830,6 +831,25 @@ static int zh_pak_ata_read(uint32_t lba, uint8_t *buf, uint32_t nsec)
             return 0;
         }
         (void)ata_read_sector_slave(0u, buf);   /* 读一次 0 号扇区清错误状态 */
+        /* [N6 b69] 重试之间空转约 1 个 PIT tick（10ms），等 QEMU 宿主文件
+         * 后端的 IO 抖动过去。只有失败路径才付这个代价。 */
+        {
+            uint32_t t0 = pit_get_ticks();
+            while ((uint32_t)(pit_get_ticks() - t0) < 1u) {
+            }
+        }
+    }
+    /* [N6 b69] 整块命令反复失败就拆半递归重读：小命令对宿主 IO 抖动的容忍
+     * 度高得多，最坏退化成单扇区读——慢，但不会把 .so 读成一片 0 去喂 ld.so
+     * （此前 libXdmcp 整段读失败 -> DT_GNU_HASH 全 0 -> dl-setup_hash 断言）。 */
+    if (nsec > 1u) {
+        uint32_t half = nsec >> 1;
+        if (zh_pak_ata_read(lba, buf, half) == 0 &&
+            zh_pak_ata_read(lba + half, buf + ((uint64_t)half << 9),
+                            nsec - half) == 0) {
+            return 0;
+        }
+        return -1;
     }
     sh_print(SH_PLAIN, "  [ram] read fail lba=");
     sh_print_u32(SH_PLAIN, lba);

@@ -2174,16 +2174,20 @@ static uint64_t build_execve_stack(uint64_t stack_pa, uint64_t stack_va,
      * 让 ld.so 把找库全过程打到 stderr，直接看它卡在哪个 .so 上。
      * 是否注入、envc 该加多少，早在算布局之前就定好了（inject_dbg / envc_src）。 */
 #if ZH_DIAG
-    if (inject_dbg != 0u && str_off + 14u < 0xF80u) {
-        const char *dbg = "LD_DEBUG=libs";
-        uint64_t k;
+    if (inject_dbg != 0u && str_off + 23u < 0xF80u) {
+        const char *dbg = "LD_DEBUG=libs,versions";
+        uint64_t k = 0u;
 
-        for (k = 0u; k < 13u; ++k) {
+        /* [N6 b69] 以前这里按 13 字节拷，LD_DEBUG=libs,versions 被截成
+         * LD_DEBUG=libs —— versions 那一路的输出根本没开过，永远看不到
+         * "checking for version" 行。改成按实际长度拷。 */
+        while (dbg[k] != '\0') {
             mem[str_off + k] = (uint8_t)dbg[k];
+            ++k;
         }
-        mem[str_off + 13u] = '\0';
+        mem[str_off + k] = '\0';
         env_va[envc_src] = stack_va + str_off;
-        str_off += 14u;
+        str_off += k + 1u;
         sh_println(SH_PLAIN, "[n6] LD_DEBUG=libs 注入 zygote 子进程 envp");
     }
 #endif

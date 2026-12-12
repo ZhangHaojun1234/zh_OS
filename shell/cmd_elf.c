@@ -1570,6 +1570,9 @@ static const char *const g_chrome_argv_blank[] = {
 };
 
 static int run_chrome(int do_run, int blank){
+    /* [N6 b69] 打开 syscall trace 环：死前最后 64 个系统调用在任务终止时
+     * 由 syscall64_trace_dump() 打出来（以前从未打开，dump 永远为空）。 */
+    syscall64_set_trace(1);
     const char *const *argv_sel = (blank == 2) ? g_chrome_argv_mp
                                  : (blank ? g_chrome_argv_blank : g_chrome_argv);
     int argc_sel = (blank == 2) ? (int)(sizeof(g_chrome_argv_mp) / sizeof(g_chrome_argv_mp[0]))
@@ -1807,7 +1810,9 @@ static int run_chrome(int do_run, int blank){
      * 卡在哪个等待上（futex / epoll / read / clone）。 */
     syscall64_set_verbose(0);   /* 关掉逐条 mmap/open 打印：它会把启动拖慢一个数量级 */
     vmm_fault_dbg_set(0);       /* [N6] 缺页取证打印会拖慢一个数量级；要查缺页再改 1 */
-    syscall64_set_trace(0);   /* [N6] 关 trace：chrome 自己的 FATAL 才留得住 */
+    /* [N6 b69] 保持 trace 环打开：环只有 64 条、只记不打，死后统一 dump。
+     * 以前这里 set_trace(0) 会把入口刚开的环顺手清空，dump 永远为空。 */
+    syscall64_set_trace(1);
     syscall64_set_linux_abi(1);
     task_watchdog_set(1);
     syscall64_idle_watchdog_set(1);

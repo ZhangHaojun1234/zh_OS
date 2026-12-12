@@ -43,6 +43,58 @@ void task_abort_backtrace(struct regs *r)
     sh_print(SH_PLAIN, " rip=");
     lx_bt_hex(r->rip);
     sh_print(SH_PLAIN, "\n");
+    /* [N6 b69w] 栈金丝雀现场：fs 基址 + fs:0x28 的金丝雀值 + 栈上同值副本数。
+     * 栈保护比对失败只有两种可能：帧内金丝雀被写坏，或 fs:0x28 在函数执行中被改。
+     * 副本数为 0 说明帧内金丝雀全被踩；fs28 异常说明 TLS 区被踩。 */
+    {
+        uint64_t fsb = task_fs_base_current();
+        uint8_t cb[8];
+        uint64_t canary = 0u;
+        uint64_t slot = 0u;
+        uint32_t bi;
+        uint32_t hits = 0u;
+
+        sh_print(SH_PLAIN, "[bt] fs=");
+        lx_bt_hex(fsb);
+        if (syscall_copy_from_user(fsb + 0x28u, cb, 8u) == 0) {
+            for (bi = 0u; bi < 8u; ++bi) {
+                canary |= ((uint64_t)cb[bi]) << (8u * bi);
+            }
+        }
+        sh_print(SH_PLAIN, " fs28=");
+        lx_bt_hex(canary);
+        if (syscall_copy_from_user(r->rbp - 0x20u, cb, 8u) == 0) {
+            for (bi = 0u; bi < 8u; ++bi) {
+                slot |= ((uint64_t)cb[bi]) << (8u * bi);
+            }
+        }
+        sh_print(SH_PLAIN, " rbp20=");
+        lx_bt_hex(slot);
+        for (bi = 0u; bi < 256u; ++bi) {
+            uint8_t qb[8];
+            uint64_t q = 0u;
+            uint32_t bj;
+
+            if (syscall_copy_from_user(r->rsp + (uint64_t)bi * 8u, qb, 8u) != 0) {
+                break;
+            }
+            for (bj = 0u; bj < 8u; ++bj) {
+                q |= ((uint64_t)qb[bj]) << (8u * bj);
+            }
+            if (q == canary) {
+                ++hits;
+            }
+        }
+        sh_print(SH_PLAIN, " canary_copies=");
+        {
+            char hb[8];
+            hb[0] = (char)('0' + ((hits / 10u) % 10u));
+            hb[1] = (char)('0' + (hits % 10u));
+            hb[2] = 0;
+            sh_print(SH_PLAIN, hb);
+        }
+        sh_print(SH_PLAIN, "\n");
+    }
     for (k = 0u; k < 128u; ++k) {
         uint8_t qb[8];
         uint64_t q = 0u;
@@ -486,6 +538,11 @@ void task_check_signals(struct regs *r)
 
         cur->sig_pending &= ~bit;
         ++g_sig_delivered;
+        if (sig == 6u) {
+            /* [N6 b69] SIGABRT 默认动作终止（如 stack smashing 的 abort）也要
+             * 现场：以前只有装了 handler 的分支才抓 [bt]，abort 路径全瞎。 */
+            task_abort_backtrace(r);
+        }
         task_terminate_by_signal(sig);   /* 不返回 */
     }
 }

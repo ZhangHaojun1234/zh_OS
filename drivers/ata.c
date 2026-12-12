@@ -55,8 +55,9 @@ static int g_ata_present = 0;
 /* 等待设备就绪（BSY 清、DRDY 置），超时返回 ATA_EIO。 */
 static int ata_wait_ready(void)
 {
-    /* [N6] 同上：100 万次 port I/O 在 KVM 下能卡住几分钟，降到 5 万次。 */
-    for (uint32_t i = 0; i < 2000u; ++i) {
+    /* [N6] 同上：100 万次 port I/O 在 KVM 下能卡住几分钟，降到 5 万次。
+     * [N6 b69] 误改的 2000 次一并恢复：这层超时同样会把抖动放大成 EIO。 */
+    for (uint32_t i = 0; i < 20000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
         if ((st & ATA_SR_BSY) == 0u && (st & ATA_SR_DRDY) != 0u) {
             return ATA_OK;
@@ -73,8 +74,11 @@ static int ata_wait_drq(int *err)
 {
     /* [N6] 超时从 100 万次降到 5 万次。原来一旦 DRQ 等不到就是 100 万次
      * port I/O（KVM 下每次都是 VMExit），一个页要 8 个扇区，整条加载链会
-     * 卡在内核态几分钟，看起来就像死机。5 万次约 100ms，足够正常命令完成。 */
-    for (uint32_t i = 0; i < 2000u; ++i) {
+     * 卡在内核态几分钟，看起来就像死机。5 万次约 100ms，足够正常命令完成。
+     * [N6 b69] 之前误改成 2000 次（约 4ms）：QEMU 宿主文件后端 IO 一抖动
+     * 就整条命令报 EIO，.so 被读成一片 0（dl-setup_hash 断言的根因）。
+     * 恢复 5 万次——轮询一旦 DRQ 就返回，只有真失败才吃满超时。 */
+    for (uint32_t i = 0; i < 50000u; ++i) {
         const uint8_t st = ata_inb(ATA_PRIMARY_CMD);
         if (st & ATA_SR_ERR) {
             if (err != 0) {

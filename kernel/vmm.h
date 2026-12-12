@@ -121,6 +121,8 @@ int vmm_space_create(vmm_space_t *s, uint64_t va_base);
  * 成功 0，失败 -1。
  */
 int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable);
+/* [N6 b69x] 该 VA 的 PTE 是否已有页 */
+int vmm_page_present(vmm_space_t *s, uint64_t va);
 
 /*
  * [M7] 克隆地址空间：新建 PML4/PDPT/PD 和 1GB arena 的描述符，PTE 页按需建；把 src
