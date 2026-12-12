@@ -889,6 +889,26 @@ int vmm_file_unmap(vmm_space_t *s, uint64_t va, uint64_t len)
 static uint8_t g_file_pre_buf[VMM_FILE_PRE_PAGES * VMM_PAGE_SIZE];
 static uint32_t g_ff_seq;   /* [N6] 缺页序号：只给前几次打印细节用 */
 
+#ifdef ZH_N6_BP
+/*
+ * [N6] b59：chrome 的 __throw_bad_array_new_length 入口（链接地址 0x5e1d2d0，
+ * 运行时 0x45e1d2d0）临时换成 int3。这一页是按需从 ramfs 读进来的，
+ * 所以在它被缺页装进物理帧、挂进 PTE 之前改，改的就是将来真正执行的那份内容。
+ * 目的：让崩溃线程在"抛异常那一瞬"停下——任务被 #BP 打死时内核会打印
+ * rsi（count）和栈上一排返回地址，那才是"谁传了个负数当长度"的直接证据。
+ */
+#define ZH_N6_THROW_PAGE 0x45e1d200ULL
+#define ZH_N6_THROW_OFF  0x0d0ULL
+static void zh_n6_patch_throw_page(uint64_t va, uint64_t pa)
+{
+    if (va != ZH_N6_THROW_PAGE) {
+        return;
+    }
+    ((uint8_t *)(uintptr_t)pa)[ZH_N6_THROW_OFF] = 0xCCu;
+    sh_println(SH_PLAIN, "  [n6] armed int3 at chrome+0x5e1d2d0");
+}
+#endif
+
 static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
 {
     vmm_file_vma_t *v;
@@ -1027,6 +1047,9 @@ static int vmm_file_fault(vmm_space_t *s, uint64_t va, uint64_t err)
             flags |= PAGE_WRITABLE;
         }
         ppt[pidx] = (pa & PHYS_MASK) | flags;
+#ifdef ZH_N6_BP
+        zh_n6_patch_throw_page(pva, pa);
+#endif
         if (s->desire != (uint8_t *)0) {
             vmm_want_set(s->desire, (pva - s->va_base) >> 12, 0u);
         }

@@ -59,6 +59,12 @@ CFLAGS+=(-DZH_OS_SRC_HASH="\"${SRC_HASH:-nohash}\"")
 # ZH_DIAG=1 才编进二进制，发布版不再把调试输出带到串口上。
 CFLAGS+=(-DZH_DIAG="${ZH_DIAG:-0}")
 
+# [N6] b59：ZH_N6_BP=1 时把 chrome 的 __throw_bad_array_new_length 入口换成 int3，
+# 让崩溃现场能读到 rsi=count 和调用链。发布版不编。
+if [[ "${ZH_N6_BP:-0}" == "1" ]]; then
+  CFLAGS+=(-DZH_N6_BP=1)
+fi
+
 SOURCES=()
 OBJECTS=()
 
