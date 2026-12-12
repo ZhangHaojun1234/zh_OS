@@ -2353,6 +2353,36 @@ int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
         err("execve: initial stack overflow");
         return -1;
     }
+#if ZH_DIAG
+    /* [N6 b63] zygote 子进程 exit_group(127) 且 ld.so 一句话都不打，先分清两件事：
+     * ① 它的 fd 0/1/2 还在不在（不在的话 ld.so 的报错写不出去，只能静默退出）；
+     * ② 交给 ld.so 的 auxv 三项对不对（AT_PHDR 对 ET_EXEC 一直是错的）。
+     * 只对 argv 很小、疑似 zygote 子进程的那一支打。 */
+    if (argc <= 8u) {
+        zfile_t *ft = task_current_fds();
+
+        sh_print(SH_PLAIN, "[n6] child exec fd0/1/2 =");
+        if (ft != (zfile_t *)0) {
+            uint32_t k;
+
+            for (k = 0u; k < 3u; ++k) {
+                sh_print(SH_PLAIN, " ");
+                sh_print_u32(SH_PLAIN, ft[k].used);
+                sh_print(SH_PLAIN, "/");
+                sh_print_u32(SH_PLAIN, ft[k].kind);
+            }
+        } else {
+            sh_print(SH_PLAIN, " none");
+        }
+        sh_print(SH_PLAIN, " AT_PHDR=");
+        show_hex64(img->phdr);
+        sh_print(SH_PLAIN, " AT_ENTRY=");
+        show_hex64(img->entry);
+        sh_print(SH_PLAIN, " interp=");
+        show_hex64(img->interp_base);
+        sh_newline();
+    }
+#endif
     old_space = t->space;
     t->space = ns;
     t->cr3 = ns.cr3;

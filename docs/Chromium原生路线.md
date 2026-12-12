@@ -3514,3 +3514,40 @@ ld.so 解析 auxv 时把这个指针当成字符串地址，`movzbl (%rdi)` 直�
 验证办法（下一批）：在 exec 完成、跳到用户态之前，把 fd 0/1/2 是否打开、
 以及 `AT_EXECFN` / `AT_PHDR` / `AT_ENTRY` 三项打到串口；再把
 `AT_PHDR`（已知对 ET_EXEC 仍是错的）在 chrome 子进程这一支单独核对。
+
+## 批次 63：子进程的 fd 2 是好的，问题在 ld.so 更前面
+
+诊断构建（`ZH_DIAG=1`）里，exec 跳到用户态之前打了一行：
+
+```
+[n6] child exec fd0/1/2 = 1/5 1/5 1/5  AT_PHDR=0x40000040
+     AT_ENTRY=0x4e0232c0  interp=0x4e000000
+```
+
+- 三个 fd 都是 `used=1 / kind=5`（`ZH_FD_DEV` 控制台）——**fd 2 是开着的**，
+  "ld.so 报错写不出去所以静默"这条假设可以划掉了（至少不是 fd 被关）。
+- `AT_PHDR=0x40000040` 与 bias 0x40000000 自洽；`AT_ENTRY` 指向 ld.so 入口
+  （解释器入口，符合 `has_interp` 分支的处理）；`interp=0x4e000000` 也对。
+
+所以 127 是 ld.so（或 chrome 自己在 ld.so 之后）**主动**退的，而且没留任何 stderr 文本。
+这一轮里 pid=4 还换了一种死法：
+
+```
+vector=6 rip=0x486e423f  mod=chrome-headless-shell+0x86e423f
+rcx=rdx=0x2020202020202020   ; 一整串空格
+r15=0xe                      ; 14
+```
+
+`vector=6` 是 `ud2`（Chrome 的 `__builtin_trap`），寄存器里是一整片空格——
+很像在格式化/拼接字符串（`base::StringPrintf` 那类）。pid=3 依旧是 `exit_group(127)`。
+主进程最后也倒了：`vector=13 rip=0x4479001`（空指针解引用），
+说明子进程死掉之后主进程的后续流程也没撑住。
+
+## 现状与下一步
+
+- 已知：fd 通道正常、auxv 三项自洽、zygote 子进程在 ld.so 早期主动 `exit(127)`，
+  且 stderr 没有任何输出。
+- 下一步最直接的一招：**在 `lx_mod` 表里给 ld.so 也登记段**（现在 `mod=?+0x175c6`
+  就是没登记的表现），然后在 `exit_group` 时把"最后一个用户态 rip"打出来 ——
+  这样即使子进程静默退出，也能知道它最后一条指令落在 ld.so 的哪个函数里。
+  这批先落这个改动，下一轮直接看数据。
