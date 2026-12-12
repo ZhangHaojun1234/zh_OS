@@ -2397,6 +2397,8 @@ int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
         show_hex64(img->entry);
         sh_print(SH_PLAIN, " interp=");
         show_hex64(img->interp_base);
+        sh_print(SH_PLAIN, " mods=");
+        sh_print_u32(SH_PLAIN, lx_mod_count_get());
         sh_newline();
     }
 #endif

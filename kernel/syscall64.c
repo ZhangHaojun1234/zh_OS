@@ -196,7 +196,7 @@ static uint32_t g_fm_lines;   /* [N6] [fm] 只打前 40 条，防止刷屏 */
 /* [N7] 已加载模块表：崩溃时 rip 落在哪个 .so、文件内偏移多少。
  * 之前靠事后 grep `[fm]` 日志反查，结果 `[fm]` 只打前 40 条、chrome 有 176 条
  * 映射，直接查成空的，把"库代码"误判成"堆里执行"，白走两批。 */
-#define LX_MOD_MAX 200u
+#define LX_MOD_MAX 512u
 static char g_mod_name[LX_MOD_MAX][28];
 static uint64_t g_mod_va[LX_MOD_MAX];
 static uint64_t g_mod_len[LX_MOD_MAX];
@@ -233,6 +233,13 @@ static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t 
 void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off, uint64_t delta)
 {
     lx_mod_record(name, va, len, off, delta);
+}
+
+/* [N6 b65] 模块表现在是 512 项、全局共享，塞满就会静默丢登记
+ * （现场表现就是崩在 ld.so 里却显示 mod=?）。这条给诊断打印用。 */
+uint32_t lx_mod_count_get(void)
+{
+    return g_mod_count;
 }
 
 /* 给崩溃诊断用：va 落在哪个模块里，返回 1 并填名字/链接地址偏移。 */
@@ -2495,6 +2502,7 @@ static void lx_pipe_close_one(int slot, int end)
 #define LX_SP_MSGS   16u
 /* [N6] read() 返回 0 的取证计数器（收尾清理）。 */
 static uint32_t g_rd0_dbg;
+static uint32_t g_rd_fail_lines;   /* [N6 b65] read 失败取证行上限 */
 /* [N6] 每个任务最后一次进的 Linux 系统调用号，看门狗杀任务前打印。 */
 static uint32_t g_task_last_nr[64];
 static uint32_t g_task_nr_count[64];   /* [N7] 每个任务累计进过的 Linux 系统调用数 */
@@ -5824,6 +5832,37 @@ static void syscall64_linux_dispatch(struct regs *r)
         }
         r->rax = ZH_SYS_READ;
         syscall_dispatch(r);
+#if ZH_DIAG
+        /* [N6 b65] 读失败要说清楚是哪个 fd：zygote 子进程 exit(127) 之前
+         * 最后一次动作就是 read(fd=14) 返回 -1，但不知道 14 是谁。 */
+        {
+            int64_t rr = (int64_t)r->rax;
+
+            if (rr < 0 && g_rd_fail_lines < 24u) {
+                void *nd = (void *)0;
+                uint32_t kind = file_fd_kind(task_current_fds(), ZH_MAX_FDS,
+                                             (int)r->rdi, &nd);
+
+                ++g_rd_fail_lines;
+                sh_print(SH_PLAIN, "  [rd!] t=");
+                sh_print_u32(SH_PLAIN, (uint32_t)pit_get_ticks());
+                sh_print(SH_PLAIN, " fd=");
+                sh_print_u32(SH_PLAIN, (uint32_t)r->rdi);
+                sh_print(SH_PLAIN, " kind=");
+                sh_print_u32(SH_PLAIN, kind);
+                sh_print(SH_PLAIN, " len=");
+                sh_print_u32(SH_PLAIN, (uint32_t)r->rdx);
+                sh_print(SH_PLAIN, " ret=");
+                sh_print_u32(SH_PLAIN, (uint32_t)rr);
+                if ((kind == ZH_FD_FILE || kind == ZH_FD_DIR) &&
+                    nd != (void *)0) {
+                    sh_print(SH_PLAIN, " path=");
+                    sh_print(SH_PLAIN, ((ramfs_node_t *)nd)->name);
+                }
+                sh_newline();
+            }
+        }
+#endif
         return;
     case LX_SYS_PREAD64:
         r->rax = linux_pread64(r->rdi, r->rsi, r->rdx, r->r10);
