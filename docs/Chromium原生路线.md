@@ -3238,3 +3238,109 @@ zh_OS 1.0 (x86_64) build ab9f5130 (gcc 15.2.0) #1 Dec 11 2026 20:41:55
 - 仓库内无 token / 私钥（扫 `ghp_` / `github_pat_` / `OPENSSH PRIVATE KEY`，0 命中）。
 - 三个 `.sh` 是 LF + 755，Linux 上 clone 即可执行。
 - 已知未修：`elf_load_node` 对 ET_EXEC 的 `AT_PHDR` 仍错（chrome 是 ET_DYN 不受影响）。
+
+## 批次 52：源码构建的 UEFI 缺口（发布前体检发现）
+
+`iso/`、`build/` 的入库策略改完之后，用**全新 clone + 干净 Ubuntu 22.04** 复现了一遍
+"用户拿到源码之后会怎样"，结果两步都不对：
+
+1. `build.sh` 直接失败：
+   `xorriso ... Cannot find in ISO image: bin_path='/boot/grub/i386-pc/eltorito.img'`。
+   `eltorito.img` 本来是 `grub-mkrescue` 临时生成的，Ubuntu 22.04 的 `grub-pc-bin`
+   包里根本没有，只有作者本机（以前跑过 mkrescue）才有。
+   现在 `build.sh` 检查 `/usr/lib/grub/i386-pc/eltorito.img`，没有就用
+   `grub-mkimage -O i386-pc-eltorito` 现造一个。
+2. 就算能构建，ISO 也**只有 BIOS**：UEFI 需要 `x86_64-efi` 模块，而它在 `build/` 里，
+   仓库不带，准备脚本也从没发布过（`build/` 整目录被忽略）。
+   现在仓库里有 `tools/get_grub_efi.sh`（`apt-get download grub-efi-amd64-bin` +
+   `dpkg-deb -x`，不需要 root），`build.sh` 认 `tools/grub-efi`。
+   构建摘要会如实打印 `启动支持 : BIOS + UEFI` 或 `仅 BIOS（UEFI 需要先跑 ...）`。
+
+云主机上验证：clone → `bash build.sh`（仅 BIOS，10,512,384 字节）→
+`bash tools/get_grub_efi.sh` → 再构建（22,046,720 字节，双启动）→
+QEMU 起盘打印 `zh_OS 1.0 (x86_64) build ab9f5130` 到登录页。
+
+## 批次 53：readlink("/proc/self/cwd") 与 "/proc/self/root"
+
+批次 50 留下的怀疑是 `readlink` 返回 -1 被当成长度。这轮把失败路径本身打出来
+（`[rl] EINVAL <path> size=N`，最多 16 条），并补上：
+
+- `/proc/self/cwd` → `/`
+- `/proc/self/root` → `/`
+
+内核里所有路径本来都是绝对的，工作目录就是根，这个返回值不是编的。
+补完之后 `[rl]` 一条都没有了 —— readlink 这条线到此为止，它不再是嫌疑。
+
+## 批次 54：LD_DEBUG 打开了一扇窗，也暴露了栈布局的一个 bug
+
+为了知道 ld.so 到底走到哪一步，给初始栈的 envp 临时加了一条 `LD_DEBUG=reloc`。
+第一次跑直接崩在 `ld.so+0x175c6: movzbl (%rdi),%esi`，`rdi=0x60000000`
+（正好是栈顶上面一页）。
+
+原因是只加了字符串、忘了把它算进 `strings_bytes`：`blob_off` 少了 16 字节，
+最后一串 env 写到页外去了。补上 `strings_bytes += sizeof(env_dbg)` 之后正常。
+
+**这是自己造的 bug，不是内核缺陷**，但它顺便证明了：
+`LD_DEBUG` 的输出能出现在本机控制台上，也就是说 Chrome/ld.so 往 fd 2 写的东西是能看到的。
+
+`LD_DEBUG=reloc` 的结果很有价值：`calling init:` 一路列到
+`libnss3 / libnssutil3 / libatk-bridge / libudev / libasound ...`，
+说明**ld.so 把整棵依赖树都重定位完了**。这比批次 46 时的进度远了整整一个阶段。
+
+## 批次 55：把失败系统调用连同路径一起打出来
+
+`[lx fail]` 原来只对 open/stat/openat/newfstatat 打路径，这轮加上
+`access(21) / statfs(137) / readlink(89) / readlinkat(267)`。这批失败全是"正常失败"：
+`/etc/ld.so.preload`、`/etc/selinux/config`、`/sys/fs/selinux`、`/selinux`、
+`/proc/filesystems`、`/proc/mounts`、`/etc/localtime`、`/usr/share/zoneinfo/`、
+`/proc/self/mem`（EPERM）。真 Linux 上这些也都会失败，Chrome 有兜底。
+
+## 批次 56：抓到了 Chrome 自己的 FATAL 原文
+
+崩溃线程的栈里有明文：
+
+```
+[1101/000000.760000:FATAL:sandbox/linux/services/thread_helpers.cc:41] \
+Check failed: . : Operation not permitted (1)
+```
+
+把栈上那 16 个 qword 按小端拼起来就是上面这句。对应的调用是
+`ThreadHelpers::IsSingleThreaded()`：它 `open("/proc/self/task")` 再 `getdents64`，
+数目录里是不是只有自己一个 tid。我们没有这条路径，open 直接失败，PCHECK 把 zygote 打死。
+
+## 批次 57：实现 /proc/self/task
+
+新增伪设备 `ZH_DEV_PROCTASK`：
+
+- `open("/proc/self/task")`（以及 `self/task`）成功；
+- `getdents64` 只回 `.`、`..` 和当前 tid 三项，`IsSingleThreaded()` 数到 1 就放行。
+
+改完这一条，`thread_helpers.cc:41` 的 FATAL 消失，Chrome 继续往下走：
+**fork 出 zygote 子进程（pid 3/4）、execve 重新进来、mmap `headless_lib_strings.pak`
+（5,047,246 字节）和 `headless_lib_data.pak` 都发生了**。
+这是本项目第一次让 Chrome 走到"多进程 + 资源包"这一层。
+
+## 批次 58：栈上 ASCII 扫描器 + 仍然存在的 bad_array_new_length
+
+`CHECK`/`int3` 那条路的报错文本是先拼在自己栈缓冲里、再往 fd 2 写的，
+本机只要丢一次字就什么也看不到。加了个只在"任务被信号打死"时跑的扫描器：
+按页 `vmm_probe` 跳过未映射页，在 `rsp-1KB .. rsp+8KB` 里找长度 ≥16 的连续可打印串，
+最多贴 6 条。批次 56 那句 FATAL 就是这种文本。
+
+当前状态（诚实记录）：
+
+- 依赖树全部重定位完成，残留的 `localtime64` / `localtime64_r` 符号缺失只是
+  ld.so 的 `symbol lookup error` 警告，Chrome 用的是自有时间实现，不影响；
+- 仍然有两类收尾崩溃，且**同一份 ISO 连跑两次结果不同**：
+  1. 多数轮次：`bad_array_new_length was thrown in -fno-exceptions mode`，
+     仍然是 `chrome+0x39bdb75`（`count >> 61 != 0` 的 resize）；
+  2. 少数轮次：`int3`（vector=3）停在 `chrome+0x2b6f2d8`，`[asc]` 没扫到文本。
+- `child exit=127`、`/proc/self/mem` EPERM 都没排除，但都不足以单独解释这两条。
+
+下一步方向（按优先级）：
+
+1. 在 chrome 的 `0x5e1d2d0`（`__throw_bad_array_new_length`）入口临时种一个 `int3`，
+   让内核在抛异常那一刻把 `rsi`（count）和真实调用链打出来 —— 这是唯一能直接
+   看到"谁传了个 -1 当长度"的办法；
+2. 补 `/proc/self/mem`（读路径即可），排除 `fcntl(3)` 的 -22 分支；
+3. 把 `[fx]` 只对 pid=1 打开，确认 int3 那轮的 futex 等待是不是丢了唤醒。

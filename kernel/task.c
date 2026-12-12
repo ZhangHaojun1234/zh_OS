@@ -2690,6 +2690,48 @@ static void schedule_away(void)
     }
 }
 
+/* [N6] 崩溃现场在用户栈上找可打印 ASCII 串。
+ * Chrome 的 CHECK/FATAL 文本是先拼进自己的栈缓冲、再往 fd 2 写的；本机 fd 2
+ * 这条链只要有一处丢字，控制台上就什么也看不到。栈上那段原文还在，
+ * 扫出来比继续猜是哪个 CHECK 快得多。 */
+static void lx_scan_ascii(vmm_space_t *dsp, uint64_t lo, uint64_t hi)
+{
+    uint64_t a;
+    uint32_t printed = 0u;
+
+    if (dsp == (vmm_space_t *)0 || lo > hi) {
+        return;
+    }
+    a = lo;
+    while (a + 1u < hi && printed < 6u) {
+        char buf[80];
+        uint32_t n = 0u;
+        uint64_t b = a;
+
+        if (vmm_probe(dsp, a) == 0u) {
+            a += 0x1000u - (a & 0xFFFu);      /* 整页没映射：跳到下一页开头 */
+            continue;
+        }
+        while (b < hi && n < 79u && vmm_probe(dsp, b) != 0u) {
+            uint8_t c = *(const uint8_t *)(uintptr_t)b;
+            if (c < 0x20u || c > 0x7Eu) {
+                break;
+            }
+            buf[n++] = (char)c;
+            ++b;
+        }
+        if (n >= 16u) {
+            buf[n] = '\0';
+            sh_print(SH_ERR, "\n  [asc] ");
+            sh_print(SH_ERR, buf);
+            ++printed;
+            a = b;
+        } else {
+            a += (n == 0u) ? 1u : n;
+        }
+    }
+}
+
 /* [N6] 把当前这批任务整批收掉并回 shell。给"事件循环卡死"的兜底用：
  * chrome 会 fork/clone 出子进程，只杀当前那一个是不够的，父进程没了子进程
  * 还在继续装库，shell 照样拿不回来。调用点（syscall64 的空闲看门狗）已经把
@@ -3108,6 +3150,13 @@ void task_fault(struct regs *r)
     }
     sh_print(SH_ERR, "  (fatal: whole thread group torn down)");
     sh_newline();
+    {
+        vmm_space_t *asp = vmm_current_space_ptr();
+        if (asp != (vmm_space_t *)0) {
+            lx_scan_ascii(asp, r->rsp - 0x400u, r->rsp + 0x2000u);
+            sh_newline();
+        }
+    }
 
     notify_parent(cur, -1);            /* [M7] 父进程的 wait() 会拿到 -1 */
     schedule_away();

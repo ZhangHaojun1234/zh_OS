@@ -33,6 +33,10 @@
 #define ZH_DEV_CONSOLE 4u   /* [N6] fd 0/1/2 的控制台：写走 shell 打印，读回 EOF */
 #define ZH_DEV_PROCDIR 5u   /* [N6] 合成 /proc/ 目录 fd（getdents 只回 "." ".." "self"） */
 #define ZH_DEV_PROCFD  6u   /* [N6] 合成 /proc/self/fd 目录 fd（getdents 只回 "." ".."） */
+#define ZH_DEV_PROCTASK 8u  /* [N6] 合成 /proc/self/task 目录 fd（只为 "." ".." "<tid>"）：
+                             * Chromium 的 ThreadHelpers::IsSingleThreaded() 拿它数线程数，
+                             * 以前这里 open 失败，PCHECK 直接
+                             * "Check failed: . : Operation not permitted (1)" 打死 zygote。 */
 
 typedef struct {
     uint32_t used;        /* 0 = 这个 fd 空闲 */

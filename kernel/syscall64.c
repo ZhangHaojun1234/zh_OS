@@ -1213,6 +1213,14 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
         int df = file_alloc_dev(tab, ZH_MAX_FDS, ZH_DEV_PROCFD);
         return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
     }
+    /* [N6] /proc/self/task：Chromium 的 ThreadHelpers::IsSingleThreaded() 打开它
+     * 再 getdents64，期望目录里只有自己一个 tid。以前没有这个路径，
+     * open 失败 → PCHECK "Operation not permitted (1)" 把 zygote 打死。 */
+    if (lx_str_eq(path, "/proc/self/task") || lx_str_eq(path, "/proc/self/task/") ||
+        lx_str_eq(path, "self/task") || lx_str_eq(path, "self/task/")) {
+        int df = file_alloc_dev(tab, ZH_MAX_FDS, ZH_DEV_PROCTASK);
+        return (df < 0) ? (uint64_t)-24 : (uint64_t)(uint32_t)df;
+    }
 
     /* [N6] 伪设备：Chromium 启动第一件事就是打开 /dev/null，再把共享内存放 /dev/shm。
      * 这些不是 ramfs 节点，按设备号占一个 fd，读写语义在 READ/WRITE 里分流。 */
@@ -1754,10 +1762,33 @@ static uint64_t linux_getdents64(uint64_t fd, uint64_t buf_ptr, uint64_t count)
         uint64_t start = tab[fd].off;
         uint64_t produced = 0u;
 
-        if (dev == ZH_DEV_PROCDIR || dev == ZH_DEV_PROCFD) {
-            static const char *const names[3] = { ".", "..", "self" };
-            uint32_t nn = (dev == ZH_DEV_PROCDIR) ? 3u : 2u;
+        if (dev == ZH_DEV_PROCDIR || dev == ZH_DEV_PROCFD || dev == ZH_DEV_PROCTASK) {
+            const char *names[3] = { ".", "..", "self" };
+            char tidbuf[12];
+            uint32_t nn;
             uint32_t k;
+
+            if (dev == ZH_DEV_PROCTASK) {
+                /* 只放出当前 tid 一项：IsSingleThreaded() 数到 1 就放行。 */
+                uint32_t tid = task_current_pid();
+                uint32_t tlen = 0u;
+                char rev[12];
+                while (tid != 0u && tlen < 11u) {
+                    rev[tlen++] = (char)('0' + (tid % 10u));
+                    tid /= 10u;
+                }
+                if (tlen == 0u) {
+                    rev[tlen++] = '0';
+                }
+                for (k = 0u; k < tlen; ++k) {
+                    tidbuf[k] = rev[tlen - 1u - k];
+                }
+                tidbuf[tlen] = '\0';
+                names[2] = tidbuf;
+                nn = 3u;
+            } else {
+                nn = (dev == ZH_DEV_PROCDIR) ? 3u : 2u;
+            }
 
             for (k = (uint32_t)start; k < nn; ++k) {
                 uint32_t nl = 0u;
@@ -4405,7 +4436,8 @@ static uint64_t linux_prlimit64(uint64_t pid, uint64_t resource,
     return 0u;
 }
 
-/* readlinkat(267)：ramfs 里没有真符号链接；只认 /proc/self/exe，其余 EINVAL。 */
+/* readlinkat(267)：ramfs 里没有真符号链接；只认 /proc/self/exe 等少数几个，其余 EINVAL。 */
+static uint32_t g_rl_probe;     /* [N13] 只打前 16 条失败，带路径 */
 static uint64_t linux_readlinkat(uint64_t dirfd, uint64_t path, uint64_t buf, uint64_t size)
 {
     const char *target = (const char *)0;
@@ -4436,8 +4468,20 @@ static uint64_t linux_readlinkat(uint64_t dirfd, uint64_t path, uint64_t buf, ui
     if (lx_str_eq(q, "/proc/self/exe") || lx_str_eq(q, "/proc/thread-self/exe") ||
         lx_str_eq(q, "/proc/self/exe/") ) {
         target = "/chrome/chrome-headless-shell";
+    } else if (lx_str_eq(q, "/proc/self/cwd") || lx_str_eq(q, "/proc/self/cwd/") ||
+               lx_str_eq(q, "/proc/self/root") || lx_str_eq(q, "/proc/self/root/")) {
+        /* 内核里所有路径都是绝对的，工作目录就是根。 */
+        target = "/";
     }
     if (target == (const char *)0) {
+        if (g_rl_probe < 16u) {
+            ++g_rl_probe;
+            sh_print(SH_PLAIN, "[rl] EINVAL ");
+            sh_print(SH_PLAIN, q);
+            sh_print(SH_PLAIN, " size=");
+            sh_print_u32(SH_PLAIN, (uint32_t)size);
+            sh_print(SH_PLAIN, "\n");
+        }
         return (uint64_t)-22;   /* 不是符号链接：和 Linux 一致返回 EINVAL */
     }
     n = 0u;
@@ -6336,8 +6380,12 @@ void syscall64_dispatch(struct regs *r)
             sh_print(SH_PLAIN, " a=");
             sh_print_u32(SH_PLAIN, (uint32_t)g_cur_sys_a);
             if (g_cur_sys_nr == 2u || g_cur_sys_nr == 4u ||
-                g_cur_sys_nr == 257u || g_cur_sys_nr == 262u) {
-                uint64_t pp = (g_cur_sys_nr == 2u || g_cur_sys_nr == 4u)
+                g_cur_sys_nr == 257u || g_cur_sys_nr == 262u ||
+                g_cur_sys_nr == 21u || g_cur_sys_nr == 137u ||
+                g_cur_sys_nr == 89u || g_cur_sys_nr == 267u) {
+                uint64_t pp = (g_cur_sys_nr == 2u || g_cur_sys_nr == 4u ||
+                               g_cur_sys_nr == 21u || g_cur_sys_nr == 89u ||
+                               g_cur_sys_nr == 137u)
                                   ? g_cur_sys_a
                                   : g_cur_sys_b;
                 char pb[80];
