@@ -66,6 +66,7 @@ void lx_sp_retain_table(void *tab, int n);
 /* [N7] 崩溃诊断：查一个运行时地址落在哪个已加载模块（.so / 主程序）里，
  * 成功返回 1 并填模块名与文件内偏移，失败返回 0。 */
 int lx_mod_lookup(uint64_t va, const char **name, uint64_t *off);
+uint32_t lx_mod_drop_get(void);
 
 /* [N7] 给 ELF 装载器登记它铺好的段（chrome 走 execve，不经过 mmap 文件分支）。 */
 void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off, uint64_t delta);

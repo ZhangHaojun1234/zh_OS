@@ -3619,3 +3619,47 @@ r15=0xe                      ; 14
    `ld-linux-x86-64.so.2+...`）；
 2. 复现 `read(fd=14)` 失败：跑 2~3 次 `elf cm`，抓到 `[rd!]` 那一行就能知道
    fd 14 的 kind 和 path。
+
+## 批次 66：抓到 ld.so 的完整遗言 —— `_dl_check_map_versions` 断言
+
+b65 只是"扩表 + 加探针"，这一批把 zygote 子进程临死前写到 fd 2 的东西**整段**捞了出来。
+
+做法：内核在 `LX_SYS_WRITE` / `LX_SYS_WRITEV` 命中 fd 2 时，把字节按 pid 累积到
+4KB 缓冲里，`exit_group(code != 0)` 时一次性倒到串口（`[err] pid=N bytes=... >>> ...`）。
+中间踩到一个真 bug：`writev` 的循环里 `r->rdi` 会被改写成 iovec 的 base 当写缓冲，
+所以"这是不是 fd 2"必须在进循环前存下来（`wv_fd`）—— 之前只捞到第一段，
+后面的正文全被当成"不是 stderr"丢掉，这也是为什么错误信息老是被截成半句。
+
+拿到的原文：
+
+```
+[err] pid=3 >>> find library=libblkid.so.1 [0]; searching
+                search path=/chrome (LD_LIBRARY_PATH)
+                 trying file=/chrome/libblkid.so.1
+              find library=libselinux.so.1 [0]; searching
+                 trying file=/chrome/libselinux.so.1
+              find library=libsystemd.so.0 [0]; searching
+                 trying file=/chrome/libsystemd.so.0
+              Inconsistency detected by ld.so: dl-version.c: 204:
+              _dl_check_map_versions: Assertion `needed != NULL' failed!
+```
+
+结论变了：**不是"库找不到"就完了，而是 ld.so 在检查版本需求（DT_VERNEED）时
+断言炸了**。这段 LD_DEBUG 是 `libmount.so.1` 的依赖列表（libblkid + libselinux +
+libc），也就是说它正在给 libmount 做版本核对，`DT_VERNEED` 的指针读出来是 NULL。
+
+磁盘上这几个文件是齐的（`libblkid.so.1` / `libmount.so.1` 都在
+`build/n6/chrome-headless-shell-linux64/` 里，宿主机 `readelf -dW libmount.so.1`
+显示 `VERNEED 0x68b0 / VERNEEDNUM 3`，正常）。所以问题不在文件本身，而在
+**内核把库映射进用户空间后，ld.so 从 `l_info` 里取到的地址不对**：
+要么文件页偏移差了一页（老问题 0x1000），要么 `mmap` 文件分支给回的基址和
+ld.so 记账的基址不一致。
+
+## 下一步
+
+1. 在 `mmap` 文件分支打一行 `[mm] file=<name> off=<off> va=<va> len=<len>`，
+   和 ld.so 的 `trying file=` 对齐，确认 libblkid/libmount 的映射地址；
+2. 用 `readelf -lW libmount.so.1` 看它的 `p_offset` 与 `p_vaddr` 是否有 0x1000 差，
+   再看内核 `vmm_file_fault` 填页时用的是 `va - 段起点 + p_offset` 还是 `p_offset + (va & 0xfff)`；
+3. 如果确认是 off-by-one-page，那 b65/b66 之前的 `mod=?`、`read(fd=14)` 失败、
+   以及这次的 VERNEED=NULL 很可能是同一个根因。

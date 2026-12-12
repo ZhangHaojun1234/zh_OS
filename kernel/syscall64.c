@@ -205,6 +205,7 @@ static uint64_t g_mod_off[LX_MOD_MAX];
  * 只报文件偏移会和 objdump 的地址对不上（拿 objdump 反汇编时会看错一条指令）。 */
 static uint64_t g_mod_delta[LX_MOD_MAX];
 static uint32_t g_mod_count;
+static uint32_t g_mod_drop;  /* [N6 b66] 被丢掉的登记次数（表满/名字为空） */
 
 static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t off,
                           uint64_t delta)
@@ -213,6 +214,7 @@ static void lx_mod_record(const char *name, uint64_t va, uint64_t len, uint64_t 
     uint32_t i;
 
     if (name == (const char *)0 || g_mod_count >= LX_MOD_MAX) {
+        ++g_mod_drop;
         return;
     }
     n = g_mod_count;
@@ -240,6 +242,11 @@ void lx_mod_add(const char *name, uint64_t va, uint64_t len, uint64_t off, uint6
 uint32_t lx_mod_count_get(void)
 {
     return g_mod_count;
+}
+
+uint32_t lx_mod_drop_get(void)
+{
+    return g_mod_drop;
 }
 
 /* 给崩溃诊断用：va 落在哪个模块里，返回 1 并填名字/链接地址偏移。 */
@@ -5474,6 +5481,82 @@ uint64_t g_cur_sys_seq;
  * 关键字可能跨 iovec，用 19 字节的尾巴带过去。
  * [N13] 这活儿在写路径上，要按块把用户内存再拷一遍，默认不编入。 */
 #if ZH_DIAG
+/* [N6 b66] 把进程写到 fd 2 的原始字节按 pid 累积起来。
+ * 之前一边写一边打，被 shell 自己的输出穿插成一团乱码，
+ * 只知道 zygote 在打 LD_DEBUG 的 "search path"，看不到它到底哪一行放弃。
+ * 改成退出时一次性倾倒，能拿到 ld.so 最后那几行原文。 */
+#define LX_ERRBUF_MAX 4096u
+static char g_eb[LX_ERRBUF_MAX];
+static uint32_t g_ebn;
+static uint32_t g_ebpid;
+static uint32_t g_eb_total;
+
+static void lx_errbuf_add(uint32_t pid, uint64_t base, uint64_t blen)
+{
+    uint8_t tmp[64];
+    uint64_t off = 0u;
+
+    if (pid != g_ebpid) {
+        g_ebpid = pid;
+        g_ebn = 0u;
+        g_eb_total = 0u;
+    }
+    while (off < blen && g_ebn < LX_ERRBUF_MAX) {
+        uint32_t n = (uint32_t)(blen - off);
+        uint32_t i;
+
+        if (n > (uint32_t)sizeof(tmp)) {
+            n = (uint32_t)sizeof(tmp);
+        }
+        if (syscall_copy_from_user(base + off, tmp, n) != 0) {
+            if (g_ebn + 4u < LX_ERRBUF_MAX) {
+                g_eb[g_ebn++] = (char)0x3c;   /* '<' */
+                g_eb[g_ebn++] = (char)0x21;   /* '!' */
+                g_eb[g_ebn++] = (char)0x3e;   /* '>' */
+            }
+            return;
+        }
+        for (i = 0u; i < n && g_ebn < LX_ERRBUF_MAX; ++i) {
+            g_eb[g_ebn++] = (char)tmp[i];
+        }
+        ++g_eb_total;
+        off += n;
+    }
+}
+
+/* 退出码非 0 时把这段 stderr 打出来（只留最后 1200 字节）。 */
+static void lx_errbuf_dump(uint32_t pid)
+{
+    uint32_t start_n;
+    uint32_t i;
+    char one[2];
+
+    if (pid != g_ebpid || g_ebn == 0u) {
+        return;
+    }
+    start_n = (g_ebn > 1200u) ? (g_ebn - 1200u) : 0u;
+    sh_print(SH_PLAIN, "[err] pid=");
+    sh_print_u32(SH_PLAIN, pid);
+    sh_print(SH_PLAIN, " bytes=");
+    sh_print_u32(SH_PLAIN, g_ebn);
+    sh_print(SH_PLAIN, " >>> ");
+    one[1] = 0;
+    for (i = start_n; i < g_ebn; ++i) {
+        char c = g_eb[i];
+
+        if (c == '\n') {
+            c = '|';
+        }
+        if (c < 32 || c > 126) {
+            c = '.';
+        }
+        one[0] = c;
+        sh_print(SH_PLAIN, one);
+    }
+    sh_newline();
+    g_ebn = 0u;
+}
+
 static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)
 {
     static const char key[] = "bad_array_new_length";
@@ -5521,6 +5604,18 @@ static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)
     }
 }
 #else
+static void lx_errbuf_add(uint32_t pid, uint64_t base, uint64_t blen)
+{
+    (void)pid;
+    (void)base;
+    (void)blen;
+}
+
+static void lx_errbuf_dump(uint32_t pid)
+{
+    (void)pid;
+}
+
 static void lx_wv_probe(uint64_t base, uint64_t blen, struct regs *r)
 {
     (void)base;
@@ -5592,12 +5687,24 @@ static void syscall64_linux_dispatch(struct regs *r)
                 ZH_FD_DEV) {
                 if (r->rsi != 0u && r->rdx != 0u &&
                     !syscall_user_ptr_ok(r->rsi, r->rdx)) {
+                    if ((int)r->rdi == 2) {
+                        sh_print(SH_PLAIN, "  [werr-bad] pid=");
+                        sh_print_u32(SH_PLAIN, task_current_pid());
+                        sh_print(SH_PLAIN, " base=");
+                        lx_wd_hex(r->rsi);
+                        sh_print(SH_PLAIN, " len=");
+                        sh_print_u32(SH_PLAIN, (uint32_t)r->rdx);
+                        sh_newline();
+                    }
                     r->rax = (uint64_t)-14;
                     return;
                 }
                 if ((uint32_t)(uintptr_t)nd != ZH_DEV_CONSOLE) {
                     r->rax = r->rdx;
                     return;
+                }
+                if ((int)r->rdi == 2) {
+                    lx_errbuf_add(task_current_pid(), r->rsi, r->rdx);
                 }
                 r->rdi = r->rsi;
                 r->rsi = r->rdx;
@@ -5872,6 +5979,10 @@ static void syscall64_linux_dispatch(struct regs *r)
             uint64_t i = 0u;
             uint64_t cnt = r->rdx;
             uint64_t vec = r->rsi;
+            /* [N6 b66] fd 必须在进循环前记下来：循环里 r->rdi 会被改成 iovec
+             * 的 base 当"写缓冲"，第二次起的 iov 上就再也不是 2 了。 */
+            int wv_fd = (int)r->rdi;
+
             for (i = 0u; i < cnt; ++i) {
                 uint64_t base = *((uint64_t *)(uintptr_t)(vec + i * 16u));
                 uint64_t blen = *((uint64_t *)(uintptr_t)(vec + i * 16u + 8u));
@@ -5879,6 +5990,9 @@ static void syscall64_linux_dispatch(struct regs *r)
                     continue;
                 }
                 lx_wv_probe(base, blen, r);   /* [N9] stderr 真正走的这条路 */
+                if (wv_fd == 2) {
+                    lx_errbuf_add(task_current_pid(), base, blen);
+                }
                 r->rdi = base;
                 r->rsi = blen;
                 r->rax = ZH_SYS_WRITE;
@@ -6376,6 +6490,9 @@ static void syscall64_linux_dispatch(struct regs *r)
                 }
             }
             sh_newline();
+            if ((int32_t)r->rdi != 0) {
+                lx_errbuf_dump(task_current_pid());
+            }
         }
         task_exit_group((int)r->rdi);
         return;

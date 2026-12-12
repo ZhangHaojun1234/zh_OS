@@ -2363,6 +2363,34 @@ int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
          * `mod=?+0x175c6`，既分不清是 ld.so 还是别人的栈，也没法直接反汇编。
          * ld.so 只有 ~250KB，按"起点 + 文件大小"登记一段足够覆盖。 */
         lx_mod_add(img->interp, interp_img.load_base, interp_size, 0u, 0u);
+#if ZH_DIAG
+        /* [N6 b66] 登记完立刻自检一次：表项数有没有涨、同一个地址能不能查回来。
+         * 只靠 exit_group 那行分不清“没登记进去”和“登记了但查不到”。 */
+        {
+            const char *nm0 = (const char *)0;
+            const char *nm1 = (const char *)0;
+            uint64_t mo0 = 0u;
+            uint64_t mo1 = 0u;
+            int hit = lx_mod_lookup(interp_img.load_base + 0xf964u, &nm0, &mo0);
+            int hit2 = lx_mod_lookup(interp_img.load_base, &nm1, &mo1);
+
+            sh_print(SH_PLAIN, "[n6] interp reg mods=");
+            sh_print_u32(SH_PLAIN, lx_mod_count_get());
+            sh_print(SH_PLAIN, " name=");
+            sh_print(SH_PLAIN, img->interp);
+            sh_print(SH_PLAIN, " base=");
+            show_hex64(interp_img.load_base);
+            sh_print(SH_PLAIN, " len=");
+            show_hex64(interp_size);
+            sh_print(SH_PLAIN, " hit+964=");
+            sh_print(SH_PLAIN, (hit != 0) ? nm0 : "miss");
+            sh_print(SH_PLAIN, " drop=");
+            sh_print_u32(SH_PLAIN, lx_mod_drop_get());
+            sh_print(SH_PLAIN, " hit+0=");
+            sh_print(SH_PLAIN, (hit2 != 0) ? nm1 : "miss");
+            sh_newline();
+        }
+#endif
     }
 
     user_rsp = build_execve_stack(stack_pa, stack_va, img, argv, argc, envp, envc);
