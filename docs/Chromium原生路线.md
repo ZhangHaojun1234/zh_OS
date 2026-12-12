@@ -3443,3 +3443,39 @@ b59 的多进程现场里，zygote 子进程"悄悄退了"，父进程只报
   - 多进程（`elf cm`）：zygote 子进程先退出，父进程等 ping 20s 后 NOTREACHED。
 - 下一步：用新加的 `exit_group` 行确认 zygote 的退出码；同时把 `0x53f3d6a`
   的调用者 `0x53c9d84` 反汇编出来，判断是哪一类 CHECK（mojo/文件描述符/线程）。
+
+## 批次 61：zygote 子进程的退出码是 127
+
+新加的 `exit_group` 一行立刻给了答案（`elf cm`，多进程路线）：
+
+```
+[lx] exit_group pid=3 code=127 name=/chrome/chrome-headless-shell
+[lx] exit_group pid=4 code=127 name=/chrome/chrome-headless-shell
+```
+
+两个 zygote 子进程都是 **127**，而且是在 execve 成功之后自己走的。
+127 在 Chromium 里不是"随便一个数"：`base::LaunchProcess` 之类拿它表示
+"exec 失败 / 找不到东西"，glibc 的 ld.so 也用它表示"共享库加载失败"。
+换句话说，父进程等 ping 超时只是果，因在**子进程那边的动态链接或启动路径**。
+
+这一轮同时把单进程那条 CHECK 的现场看清楚了（`chrome+0x53f3d69` 附近）：
+
+```
+53f3d4a: mov $0xca,%edi          ; 202 = SYS_futex
+53f3d5b: call syscall@plt
+53f3d60: mov -0x8(%rbp),%rdi
+53f3d64: jmp  53f3cc1
+53f3d69: int3                    ; 崩溃落在这一条（rip 已经推进到 53f3d6a 的 ud2）
+53f3d6c: ud1 ...
+```
+
+也就是说崩溃点是 Chrome 自己的 **futex 包装函数尾部**：它直接用
+`syscall(202, ...)`，失败/异常时落到紧跟其后的 trap 块。这跟 `[wd]` 里
+"十几条线程 `last_nr=202`、停在 futex 上"是同一片区域。
+
+## 下一步（已收窄到两个具体动作）
+
+1. 给 chrome 的子进程 exec 加 `LD_DEBUG=libs`（只在 `argc <= 8`、也就是 zygote
+   子进程那一支），看 ld.so 到底是在找哪个库时放弃的 —— 127 的标准含义就是它；
+2. 把 `0x53f3d40` 这块 futex 包装的调用者找出来（`jmp 53f3cc1` 是它的正常出口），
+   确认 CHECK 是"futex 返回值不对"还是"等超时"。
