@@ -1,6 +1,7 @@
 /* ramfs.c - 内存文件系统：节点管理、路径解析、权限判断 */
 
 #include "ramfs.h"
+#include "../shell/shell.h"
 
 #include <stdbool.h>
 
@@ -809,6 +810,35 @@ uint64_t ramfs_node_size(const ramfs_node_t *node)
  * 从 node 的 off 处读最多 maxlen 字节。这里不查权限，open 时已经查过了，跟 Linux 一致：
  * read 只认 fd，不再回头查 inode 权限。
  */
+/* [N6 b68] pak 后备文件的运行期读：单次 ATAPI 失败就返回 INVAL，
+ * 上层 read() 变 -1，ld.so 只看到 “cannot read file data: Operation not permitted”，
+ * 整个浏览器启动就这么没了。这里把重试统一收口，失败也留一行痕迹。
+ * 批量读缩到 32 扇区（16KB）：一次要 128 扇区的命令在 PIO 下更容易超时。 */
+static int zh_pak_ata_read(uint32_t lba, uint8_t *buf, uint32_t nsec)
+{
+    uint32_t tries;
+
+    for (tries = 0u; tries < 3u; ++tries) {
+        int rc;
+
+        if (nsec == 1u) {
+            rc = ata_read_sector_slave(lba, buf);
+        } else {
+            rc = ata_read_sectors_slave(lba, nsec, buf);
+        }
+        if (rc == ATA_OK) {
+            return 0;
+        }
+        (void)ata_read_sector_slave(0u, buf);   /* 读一次 0 号扇区清错误状态 */
+    }
+    sh_print(SH_PLAIN, "  [ram] read fail lba=");
+    sh_print_u32(SH_PLAIN, lba);
+    sh_print(SH_PLAIN, " nsec=");
+    sh_print_u32(SH_PLAIN, nsec);
+    sh_newline();
+    return -1;
+}
+
 int ramfs_node_read_at(ramfs_node_t *node, uint64_t off, uint8_t *buf,
                        uint64_t maxlen, uint64_t *outlen)
 {
@@ -843,10 +873,9 @@ int ramfs_node_read_at(ramfs_node_t *node, uint64_t off, uint8_t *buf,
 
             if (in_sec == 0u && (n - done) >= 512u) {
                 uint64_t left_secs = (n - done) >> 9;
-                uint32_t batch = (left_secs > 128u) ? 128u : (uint32_t)left_secs;
-                if (ata_read_sectors_slave(
-                        (uint32_t)(node->disk_lba + (pos >> 9)), batch,
-                        buf + done) != ATA_OK) {
+                uint32_t batch = (left_secs > 32u) ? 32u : (uint32_t)left_secs;
+                if (zh_pak_ata_read((uint32_t)(node->disk_lba + (pos >> 9)), buf + done,
+                                    batch) != 0) {
                     return RAMFS_ERR_INVAL;
                 }
                 done += (uint64_t)batch * 512u;
@@ -858,8 +887,7 @@ int ramfs_node_read_at(ramfs_node_t *node, uint64_t off, uint8_t *buf,
             }
             {
                 uint8_t sec[512];
-                if (ata_read_sector_slave((uint32_t)(node->disk_lba + (pos >> 9)),
-                                          sec) != ATA_OK) {
+                if (zh_pak_ata_read((uint32_t)(node->disk_lba + (pos >> 9)), sec, 1u) != 0) {
                     return RAMFS_ERR_INVAL;
                 }
                 for (i = 0u; i < chunk; ++i) {

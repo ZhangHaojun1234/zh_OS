@@ -3712,3 +3712,39 @@ find library=libgobject-2.0.so.0 [0]; searching
 2. 查 `copy_path_from_user` 的 buffer 长度和 `ramfs` 名字字段长度
    （`libgobject-2.0.so.0` 22 字节，理论不该断，怀疑是路径缓冲被前一次调用写脏）；
 3. 如果 open 能通，再回来看 `_dl_check_map_versions` 那条断言。
+
+## 批次 68：把 ATAPI 重试补到运行期读路径上
+
+b67 的重试只加在 `fs/pakfs.c` 的 `pak_read()`（挂载时读目录条目用），
+真正给 ld.so 读 .so 的是 `fs/ramfs.c` 的 `ramfs_node_read_at()` —— 那条路上
+**一次 `ata_read_sector_slave` 失败就直接 `RAMFS_ERR_INVAL`**，上层 `read()`
+变 -1，ld.so 只会说 `cannot read file data: Operation not permitted`。
+这一批抓到的现场是 `/chrome/libasound.so.2` 和 `/chrome/libnss3.so`。
+
+改动：
+- 新增 `zh_pak_ata_read()`：单扇区和多扇区读都走它，最多重试 3 次，
+  每次重试前读一次 0 号扇区清错误状态；彻底失败打 `[ram] read fail lba=.. nsec=..`；
+- 批量读从 **128 扇区**（64KB）缩到 **32 扇区**（16KB）：PIO 下一次要 128 扇区
+  的命令更容易超时；
+- `openat` 失败的取证原来走 `err()`，只上 VGA、串口里看不见，现在改走串口，
+  并且带上 `flags` 和 `usedfds`（fd 表占用）——`file_open` 失败也返回 -1，
+  光看 ld.so 那句 "Operation not permitted" 分不清是找不到文件还是 fd 满了。
+
+## 关于 `_dl_check_map_versions` 那条断言
+
+查了 glibc 源码，`assert (needed != NULL)` 的上下文是：
+
+> `struct link_map *needed = find_needed (strtab + ent->vn_file, map);`
+> /* If NEEDED is NULL this means a dependency was not found and no stub
+>    entry was created. This should never happen. */
+
+也就是说：某个 .so 的版本需求表里写了一个 soname，但 ld.so 的 link_map 链里
+**根本没有这个名字的对象**，而且连"缺失占位"都没建。要么是这个库确实没加载成功，
+要么是读进来的 `vn_file` 字符串本身就是错的（数据被读坏）。
+
+## 下一步
+
+1. 用 `LD_DEBUG=libs,versions` 再跑几次，抓断言前最后一条
+   `checking for version ... in file ...`，就能点名是哪个对象；
+2. 若指向某个具体 .so，就把它从 pak 读出的字节和磁盘上的原文件做逐字节比对
+   （`[ram]`/`[mm]` 两条路都验），确认是不是多扇区批量读把数据读错。

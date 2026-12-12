@@ -1315,9 +1315,28 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
      * 但少了某个 .so 之后 _dl_check_map_versions 会直接 assert（needed != NULL）。
      * 只把 /chrome/ 下的失败打出来，限 24 条。 */
     if (lx_has_prefix(path, "/chrome/") && g_open_fail_lines < 24u) {
+        uint32_t used = 0u;
+        uint32_t k;
+
         ++g_open_fail_lines;
-        err("open failed: ");
-        plain(path);
+        /* [N6 b68] 原来用 err()，只上 VGA、串口里看不见，等于白打。
+         * 现在连 flags 和 fd 表占用一起走串口：如果是 fd 用光了，
+         * file_open 也是返回 -1，ld.so 只会说 “Operation not permitted”。 */
+        sh_print(SH_PLAIN, "  [open failed] pid=");
+        sh_print_u32(SH_PLAIN, task_current_pid());
+        sh_print(SH_PLAIN, " flags=0x");
+        sh_print_u32(SH_PLAIN, (uint32_t)flags);
+        sh_print(SH_PLAIN, " usedfds=");
+        if (tab != (zfile_t *)0) {
+            for (k = 0u; k < (uint32_t)ZH_MAX_FDS; ++k) {
+                if (tab[k].used != 0u) {
+                    ++used;
+                }
+            }
+        }
+        sh_print_u32(SH_PLAIN, used);
+        sh_print(SH_PLAIN, " path=");
+        sh_println(SH_PLAIN, path);
     }
     return (uint64_t)-1;
 }
