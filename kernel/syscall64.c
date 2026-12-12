@@ -6310,6 +6310,32 @@ static void syscall64_linux_dispatch(struct regs *r)
             if (me != (task_t *)0) {
                 sh_print(SH_PLAIN, me->name);
             }
+            /* [N6 b64] 最后三条用户态 rip：静默退出时这是唯一线索。
+             * 每条都带模块名+偏移，能直接拿去 objdump。 */
+            {
+                uint32_t k;
+
+                for (k = 0u; k < 3u; ++k) {
+                    uint64_t u = task_last_user_rip(k);
+                    const char *nm = (const char *)0;
+                    uint64_t mo = 0u;
+
+                    if (u == 0u) {
+                        break;
+                    }
+                    sh_print(SH_PLAIN, " r");
+                    sh_print_u32(SH_PLAIN, k);
+                    sh_print(SH_PLAIN, "=");
+                    lx_wd_hex(u);
+                    if (lx_mod_lookup(u, &nm, &mo) != 0) {
+                        sh_print(SH_PLAIN, "(");
+                        sh_print(SH_PLAIN, nm);
+                        sh_print(SH_PLAIN, "+");
+                        lx_wd_hex(mo);
+                        sh_print(SH_PLAIN, ")");
+                    }
+                }
+            }
             sh_newline();
         }
         task_exit_group((int)r->rdi);

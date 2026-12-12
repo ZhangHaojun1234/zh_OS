@@ -972,6 +972,19 @@ static uint32_t g_wait_count;
 static uint32_t g_exec_count;   /* [M8] */
 
 
+/* [N6 b64] 取当前任务最近第 back 条用户态 rip（0 = 最近一条）。
+ * 静默 exit_group 的子进程就靠它给药：127 之前它最后停在哪个函数。 */
+uint64_t task_last_user_rip(uint32_t back)
+{
+    uint32_t pos;
+
+    if (g_current < 0 || g_current >= (int)TASK_MAX || back >= 16u) {
+        return 0u;
+    }
+    pos = (g_rip_pos[g_current] + 16u - 1u - back) & 15u;
+    return g_rip_ring[g_current][pos];
+}
+
 uint32_t task_current_pid(void)
 {
     if (!g_active || g_current < 0 || g_current >= (int)TASK_MAX) {
@@ -2346,6 +2359,10 @@ int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
         img->interp_entry = interp_img.entry;
         img->interp_base = interp_img.load_base;
         img->entry = interp_img.entry;
+        /* [N6 b64] 把解释器也登记进模块表：以前 ld.so 里的崩点只显示
+         * `mod=?+0x175c6`，既分不清是 ld.so 还是别人的栈，也没法直接反汇编。
+         * ld.so 只有 ~250KB，按"起点 + 文件大小"登记一段足够覆盖。 */
+        lx_mod_add(img->interp, interp_img.load_base, interp_size, 0u, 0u);
     }
 
     user_rsp = build_execve_stack(stack_pa, stack_va, img, argv, argc, envp, envc);

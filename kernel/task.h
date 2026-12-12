@@ -273,6 +273,7 @@ int task_exec_current_linux(struct regs *r, const uint8_t *blob, uint64_t size,
 
 /* [M7] 当前正在跑的任务 pid；没有任务在跑时返回 0xFFFFFFFF。 */
 uint32_t task_current_pid(void);
+uint64_t task_last_user_rip(uint32_t back);
 
 /* [ADD] M17：信号 API（常量已在文件上方定义） */
 
