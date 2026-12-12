@@ -3663,3 +3663,52 @@ ld.so 记账的基址不一致。
    再看内核 `vmm_file_fault` 填页时用的是 `va - 段起点 + p_offset` 还是 `p_offset + (va & 0xfff)`；
 3. 如果确认是 off-by-one-page，那 b65/b66 之前的 `mod=?`、`read(fd=14)` 失败、
    以及这次的 VERNEED=NULL 很可能是同一个根因。
+
+## 批次 67：ld.so 其实读不到库文件（ATAPI 偶发 + open 返回 EPERM）
+
+这批的起点是 b66 的 `_dl_check_map_versions` 断言，最后落到了更底一层。
+
+**一、ATAPI 单次失败会毁掉整个启动**
+`fs/pakfs.c` 的 `pak_read()` 以前是"一次 `ata_read_sector_slave` 失败就返回 -1"，
+于是 `read()` 回 -1 → ld.so 看到 `cannot read file data: Operation not permitted`
+→ 立刻 127 退出。跑 `elf cm` 时抓到过这条：
+
+```
+/chrome/chrome-headless-shell: error while loading shared libraries:
+  /chrome/libnss3.so: cannot read file data: Operation not permitted
+```
+
+216MB 的 chrome 目录是一页页从 PIO 盘读的，偶发一次状态位没跟上就全盘皆输。
+现在 `pak_read()` 每个扇区最多重试 3 次（重试前先读一次 0 号扇区清错误状态），
+真到第三次还失败才认输并打 `[pak] read fail lba=... off=...`。
+
+**二、更常见的死法：open 直接 EPERM**
+带上 `LD_DEBUG=libs` 重跑，zygote 子进程最后一行是：
+
+```
+find library=libgobject-2.0.so.0 [0]; searching
+ search path=/chrome (LD_LIBRARY_PATH)
+  trying file=/chrome/
+     (no such file)
+ ...
+/chrome/chrome-headless-shell: error while loading shared libraries:
+  libgobject-2.0.so.0: cannot open shared object file: Operation not permitted
+```
+
+文件是在的（`build/n6/chrome-headless-shell-linux64/libgobject-2.0.so.0`，
+整个目录 61 个文件）。注意 `trying file=/chrome/` 后面**名字没了**，
+说明 ld.so 拼路径用的那个字符串在我们这边读回来是断的 —— 要么 `openat`
+拿到的是半截路径（内核 copy_path_from_user 的边界），要么 ramfs 的 `/chrome`
+节点里这个名字被截断。EPERM 是内核 `openat` 的 -1，不是 ENOENT(-2)。
+
+**三、顺带加的取证**
+`mmap` 文件分支现在每个库打一行 `[mm] <name> va=.. off=.. len=..`
+（最多 160 行），用来对 ld.so 的 `trying file=` 和内核实际映射地址。
+
+## 下一步
+
+1. `LX_SYS_OPENAT` 里对 `/chrome/` 前缀的打开逐条打 `[op] path flags rc`，
+   确认 libgobject 那条的 path 是不是断的、是不是 fd 表满；
+2. 查 `copy_path_from_user` 的 buffer 长度和 `ramfs` 名字字段长度
+   （`libgobject-2.0.so.0` 22 字节，理论不该断，怀疑是路径缓冲被前一次调用写脏）；
+3. 如果 open 能通，再回来看 `_dl_check_map_versions` 那条断言。

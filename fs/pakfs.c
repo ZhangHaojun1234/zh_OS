@@ -16,6 +16,7 @@
 #include "pakfs.h"
 
 #include "../drivers/ata.h"
+#include "../shell/shell.h"
 #include "ramfs.h"
 
 #define PAK_MAGIC       "ZHPAK001"
@@ -38,8 +39,30 @@ static int pak_read(uint32_t lba, uint64_t off, uint8_t *buf, uint64_t len)
         if (chunk > len) {
             chunk = len;
         }
-        if (ata_read_sector_slave((uint32_t)(lba + (off >> 9)), sec) != ATA_OK) {
-            return -1;
+        /* [N6 b67] 单次失败就整个 read() 回 -1，ld.so 那边看到的是
+         * “cannot read file data: Operation not permitted”，进程直接 127 退出。
+         * 实测 216MB 的 chrome 目录被 ld.so 一页页读的时候，偶发一次
+         * 状态位没跟上就会毁掉整次启动，所以这里重试三次再认输。 */
+        {
+            uint32_t want_lba = (uint32_t)(lba + (off >> 9));
+            int ok = 0;
+            uint32_t tries;
+
+            for (tries = 0u; tries < 3u; ++tries) {
+                if (ata_read_sector_slave(want_lba, sec) == ATA_OK) {
+                    ok = 1;
+                    break;
+                }
+                ata_read_sector_slave(0u, sec);   /* 清一次错误状态再重试 */
+            }
+            if (ok == 0) {
+                sh_print(SH_PLAIN, "  [pak] read fail lba=");
+                sh_print_u32(SH_PLAIN, want_lba);
+                sh_print(SH_PLAIN, " off=0x");
+                sh_print_u32(SH_PLAIN, (uint32_t)off);
+                sh_newline();
+                return -1;
+            }
         }
         for (i = 0u; i < chunk; ++i) {
             buf[i] = sec[in_sec + i];

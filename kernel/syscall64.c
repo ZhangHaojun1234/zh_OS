@@ -192,7 +192,8 @@ static int g_lx_trace_on;
  * 号，几乎零成本；逐条打印要写 VGA，加载 44 个库（每个库 3 个 mmap）时
  * 会把启动拖慢一个数量级，而且刷屏把有用信息顶走。 */
 static int g_lx_verbose;
-static uint32_t g_fm_lines;   /* [N6] [fm] 只打前 40 条，防止刷屏 */
+static uint32_t g_fm_lines;
+static uint32_t g_mm_lines;  /* [N6 b67] 文件 mmap 取证行计数 */   /* [N6] [fm] 只打前 40 条，防止刷屏 */
 /* [N7] 已加载模块表：崩溃时 rip 落在哪个 .so、文件内偏移多少。
  * 之前靠事后 grep `[fm]` 日志反查，结果 `[fm]` 只打前 40 条、chrome 有 176 条
  * 映射，直接查成空的，把"库代码"误判成"堆里执行"，白走两批。 */
@@ -918,6 +919,23 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
          * 已经存在的 PTE 不动（elf_load_at 预装的主程序段都还在），所以不会重演
          * N6.1 那次"按需把已映射页按错的文件偏移重填"的事故：只有真正缺页的
          * 地址才会走到 vmm_file_fault。 */
+#if ZH_DIAG
+        /* [N6 b67] 每个文件 mmap 记一行：ld.so 给 .so 的段是逐个 MAP_FIXED 拼的，
+         * 同一个库会出现好几次。要看清楚 libmount 到底被映射到哪、off 是多少，
+         * 才能判断版本表（DT_VERNEED）读到 0 是映射错位还是别的。 */
+        if (g_mm_lines < 160u) {
+            ++g_mm_lines;
+            sh_print(SH_PLAIN, "  [mm] ");
+            sh_print(SH_PLAIN, node->name);
+            sh_print(SH_PLAIN, " va=0x");
+            sh_print_u32(SH_PLAIN, (uint32_t)va);
+            sh_print(SH_PLAIN, " off=0x");
+            sh_print_u32(SH_PLAIN, (uint32_t)off);
+            sh_print(SH_PLAIN, " len=0x");
+            sh_print_u32(SH_PLAIN, (uint32_t)len);
+            sh_newline();
+        }
+#endif
         if (len > (64u << 20)) {
             if (vmm_file_map(sp, va, len, (void *)node, off, writable) == 0) {
                 return va;
@@ -2509,6 +2527,7 @@ static void lx_pipe_close_one(int slot, int end)
 #define LX_SP_MSGS   16u
 /* [N6] read() 返回 0 的取证计数器（收尾清理）。 */
 static uint32_t g_rd0_dbg;
+static uint32_t g_mm_lines_unused;  /* [N6 b67] 文件 mmap 取证行计数 */
 static uint32_t g_rd_fail_lines;   /* [N6 b65] read 失败取证行上限 */
 /* [N6] 每个任务最后一次进的 Linux 系统调用号，看门狗杀任务前打印。 */
 static uint32_t g_task_last_nr[64];
@@ -5485,7 +5504,7 @@ uint64_t g_cur_sys_seq;
  * 之前一边写一边打，被 shell 自己的输出穿插成一团乱码，
  * 只知道 zygote 在打 LD_DEBUG 的 "search path"，看不到它到底哪一行放弃。
  * 改成退出时一次性倾倒，能拿到 ld.so 最后那几行原文。 */
-#define LX_ERRBUF_MAX 4096u
+#define LX_ERRBUF_MAX 16384u
 static char g_eb[LX_ERRBUF_MAX];
 static uint32_t g_ebn;
 static uint32_t g_ebpid;
@@ -5534,7 +5553,7 @@ static void lx_errbuf_dump(uint32_t pid)
     if (pid != g_ebpid || g_ebn == 0u) {
         return;
     }
-    start_n = (g_ebn > 1200u) ? (g_ebn - 1200u) : 0u;
+    start_n = (g_ebn > 4000u) ? (g_ebn - 4000u) : 0u;
     sh_print(SH_PLAIN, "[err] pid=");
     sh_print_u32(SH_PLAIN, pid);
     sh_print(SH_PLAIN, " bytes=");
