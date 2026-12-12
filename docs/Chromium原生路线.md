@@ -3479,3 +3479,38 @@ b59 的多进程现场里，zygote 子进程"悄悄退了"，父进程只报
    子进程那一支），看 ld.so 到底是在找哪个库时放弃的 —— 127 的标准含义就是它；
 2. 把 `0x53f3d40` 这块 futex 包装的调用者找出来（`jmp 53f3cc1` 是它的正常出口），
    确认 CHECK 是"futex 返回值不对"还是"等超时"。
+
+## 批次 62：LD_DEBUG 又踩了同一个坑（这次是自己的布局顺序）
+
+给 zygote 子进程注入 `LD_DEBUG=libs` 的第一版，两个子进程直接死在
+`vector=14 cr2=0x6 rip=0x4e0175c6`（ld.so+0x175c6 的 `movzbl (%rdi),%esi`，rdi=6）。
+
+原因和 b54 一模一样，只是这次在 `build_execve_stack()` 里：
+`envp_off` / `aux_off` 都按 `envc` 算，而我是在**写完 env 字符串之后**才 `envc += 1`，
+于是多出来的那个 envp 指针正好落在 auxv 区，把 auxv[0] 覆盖成一个栈指针。
+ld.so 解析 auxv 时把这个指针当成字符串地址，`movzbl (%rdi)` 直接 #PF。
+
+修法：把"要不要注入"的决定提到算布局之前 —— `inject_dbg` / `envc_src` 先定，
+`envc` 先加，后面写指针时用 `env_va[envc_src]`。改完 cr2=0x6 消失。
+
+顺带定了一条规矩：**这段注入只在 `ZH_DIAG=1` 的诊断构建里编**
+（`#if ZH_DIAG`），发布版不给任何用户程序改环境。
+
+## 仍然没有 LD_DEBUG 输出
+
+修好布局后，两个 zygote 子进程依旧：
+
+```
+[lx] exit_group pid=3 code=127 name=/chrome/chrome-headless-shell
+[lx] exit_group pid=4 code=127 name=/chrome/chrome-headless-shell
+```
+
+而且 **ld.so 一条 `LD_DEBUG` 输出都没有**。这有两种解释，得靠下一批分开：
+
+1. 子进程的 fd 2 在 exec 之后不是控制台（写失败，静默），
+   glibc 的 `_dl_signal_error` 打印失败后仍走 `_exit(127)`；
+2. 子进程根本没走到"解析 LD_DEBUG"这一步 —— 它在 ld.so 更早的阶段就决定退出 127。
+
+验证办法（下一批）：在 exec 完成、跳到用户态之前，把 fd 0/1/2 是否打开、
+以及 `AT_EXECFN` / `AT_PHDR` / `AT_ENTRY` 三项打到串口；再把
+`AT_PHDR`（已知对 ET_EXEC 仍是错的）在 chrome 子进程这一支单独核对。
