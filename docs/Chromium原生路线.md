@@ -3748,3 +3748,48 @@ b67 的重试只加在 `fs/pakfs.c` 的 `pak_read()`（挂载时读目录条目�
    `checking for version ... in file ...`，就能点名是哪个对象；
 2. 若指向某个具体 .so，就把它从 pak 读出的字节和磁盘上的原文件做逐字节比对
    （`[ram]`/`[mm]` 两条路都验），确认是不是多扇区批量读把数据读错。
+
+## 批次 69：三类"数据被顶成 0"的总根因与修法
+
+这一批把 b65 以来"随机踩内存"的怪病逐层剥掉了。回顾症状：`_dl_check_map_versions` 断言、
+ld.so TLS 布局 `div #DE`（l_tls_align 读成 0）、`dl-setup_hash` 断言（DT_GNU_HASH 读成 0）、
+glibc `stack smashing detected`（TLS 金丝雀比对失败）——共同点都是**某块数据被顶成了 0 或别的内容**。
+
+### 1. mmap/brk 共用 bump 游标（verneed 断言的真根因）
+`linux_mmap` 的非 MAP_FIXED 映射与 `brk` 共用低堆 bump 游标，而 ld.so 用 MAP_FIXED 拼库段
+不推进游标，于是 bump 发址落进已装好的库段换 PTE、或 brk 增长盖进已发段。
+修法：非 FIXED 一律走 `vmm_high_alloc`（2TB 高区独立游标），低 1GB 堆区归 brk 独占。
+
+### 2. 高区 bump 跳过已占用区间
+分带后仍有踩踏：ld.so 段 span 远大于第一次 mmap(NULL) 的 len，后续 bump 落进已装好的库段。
+修法：`vmm_high_busy_end()`（VMA 相交 + 已存在 PTE 双查 + **file_vmas 双查**），
+发址前跳到占用末端，`high_top` 只增不减。
+
+### 3. 读盘丢数据（read fail → 页填 0）
+ATA 等待超时太短（2000 次约 4ms），QEMU 宿主 IO 一抖动就 EIO，页被填 0。
+修法：`ata_wait_drq` 5 万次 / `ata_wait_ready` 2 万次；ramfs 读 4 次重试 + tick 退避；
+整块命令反复失败就拆半递归重读。
+
+### 4. SIGABRT 回溯 + TLS 金丝雀取证
+`task_abort_backtrace` 补到信号默认终止分支；`[bt]` 输出补 `fs / fs28 / rbp20 / canary_copies`。
+实测：`fs28=0x0000000000000000`——glibc 金丝雀来自 AT_RANDOM（内核给的是 0xA5^i*17 非零图案），
+中途归零只能是**TCB 页被顶掉**。实锤了"数据被踩"而不是"F 真写爆了栈"。
+
+### 5. vmm_high_protect 的 2MB 槽不对齐（金丝雀归零的通道之一）
+原实现从 `va`（未必 2MB 对齐）起步、拿 `pt[i]` 当 `va+i*4k` 用，但 PTE 页第 i 项对应
+**槽基址+i*4k**——不对齐时整页扫偏，把 [va,end) 之外的页也改了 W 位。
+mprotect(PROT_READ) 一来，TLS/金丝雀页就被清 W，后续写一撞就出事。
+修法：按槽对齐遍历，只动 [va,end) 范围内的页。
+
+### 6. 预拷贝防踩 + 换页取证
+`vmm_map_4k` 换掉已存在 PTE 时打 `[repl]`（限量 8 条）；预拷贝目标页已存在就跳过
+（先到先得）并打 `[ovl]` 现场。libdl/libpthread 的 [ovl] 确认是 ld.so 同库重复映射（内容一致，无害）。
+
+### 效果
+stack smashing 稳定复现 3/3 → 0/1。chrome 第一次跑到**文件 I/O 阶段**
+（openat/read/fstat 真实走通），随后死在新拦路虎：**ld.so 内 NULL 解引用**
+（`cr2=0x8 err=0x5`，rip=ld.so+0x17e6d，由 chrome+0x2139027 调入）。
+
+## 下一步
+- 定位 ld.so+0x17e6d 的 NULL 解引用（大概率 _dl_fixup / dlsym 对象为 NULL）。
+- 之后是渲染管线：N6 gate（`--dump-dom` 吐 DOM）仍未达成。
