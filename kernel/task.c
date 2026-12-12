@@ -2073,9 +2073,53 @@ static uint64_t build_execve_stack(uint64_t stack_pa, uint64_t stack_va,
     uint64_t plat_va;
     uint64_t i;
     uint64_t *p;
+    uint32_t envc_src;
+    uint32_t inject_dbg;
 
     if (argc > 32u) argc = 32u;
     if (envc > 32u) envc = 32u;
+
+    /* [N6 b62] 先决定要不要给 zygote 子进程塞 LD_DEBUG=libs，再算布局。
+     * 顺序不能反：envp_off / aux_off 都是按 envc 算出来的，
+     * 如果等写完 env 字符串才 envc += 1，多出来的那个指针会正好写进 auxv 区，
+     * 把 auxv 的第一项覆盖成指针 —— ld.so 随后会去解引用一个垃圾地址
+     * （现场就是 cr2=0x6、ld.so+0x175c6 的 movzbl (%rdi),%esi）。
+     * 这段只在 ZH_DIAG=1 的诊断构建里生效，发布版不给用户程序改环境。 */
+#if ZH_DIAG
+    {
+        const char *a0 = (argc > 0u) ? argv[0] : (const char *)0;
+        const char *tail = "chrome-headless-shell";
+        uint32_t n = 0u;
+        uint32_t t = 0u;
+
+        inject_dbg = 0u;
+        if (a0 != (const char *)0 && argc <= 8u) {
+            while (a0[n] != '\0') ++n;
+            while (tail[t] != '\0') ++t;
+            if (n >= t) {
+                uint32_t k = 0u;
+
+                inject_dbg = 1u;
+                while (k < t) {
+                    if (a0[n - t + k] != tail[k]) {
+                        inject_dbg = 0u;
+                        break;
+                    }
+                    ++k;
+                }
+            }
+        }
+        if (inject_dbg != 0u && envc < 31u) {
+            ++envc;
+        } else {
+            inject_dbg = 0u;
+        }
+        envc_src = envc - inject_dbg;
+    }
+#else
+    inject_dbg = 0u;
+    envc_src = envc;
+#endif
 
     /* [N5.3] 标准 Linux 栈布局：rsp 在最低处，往上依次是 argc、argv[]、
      * envp[]、auxv，字符串池在最高处。
@@ -2100,7 +2144,7 @@ static uint64_t build_execve_stack(uint64_t stack_pa, uint64_t stack_va,
         str_va[i] = stack_va + str_off;
         str_off += n + 1u;
     }
-    for (i = 0u; i < envc; ++i) {
+    for (i = 0u; i < envc_src; ++i) {
         const char *s = envp[i];
         uint64_t n = 0u;
         if (s == (const char *)0) break;
@@ -2111,6 +2155,25 @@ static uint64_t build_execve_stack(uint64_t stack_pa, uint64_t stack_va,
         env_va[i] = stack_va + str_off;
         str_off += n + 1u;
     }
+
+    /* [N6 b62] zygote 子进程退出码 127 —— ld.so 对"共享库加载失败"用的就是这个码。
+     * 这一支是 chrome 用很小的 argc 重新 exec 自己，把 LD_DEBUG=libs 塞进它的 envp，
+     * 让 ld.so 把找库全过程打到 stderr，直接看它卡在哪个 .so 上。
+     * 是否注入、envc 该加多少，早在算布局之前就定好了（inject_dbg / envc_src）。 */
+#if ZH_DIAG
+    if (inject_dbg != 0u && str_off + 14u < 0xF80u) {
+        const char *dbg = "LD_DEBUG=libs";
+        uint64_t k;
+
+        for (k = 0u; k < 13u; ++k) {
+            mem[str_off + k] = (uint8_t)dbg[k];
+        }
+        mem[str_off + 13u] = '\0';
+        env_va[envc_src] = stack_va + str_off;
+        str_off += 14u;
+        sh_println(SH_PLAIN, "[n6] LD_DEBUG=libs 注入 zygote 子进程 envp");
+    }
+#endif
 
     /* AT_RANDOM 的 16 字节和 AT_PLATFORM 字符串也放进字符串池。 */
     if (str_off + 16u > 0xFC0u) {
