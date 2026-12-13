@@ -248,6 +248,7 @@ void shell_run(void)
     console_hist_set_completer(shell_complete);   /* [ADD] M36 */
 
     for (;;) {
+        __asm__ volatile("sti");   /* [N6 b73] 兜底：关中断临界区漏配对时恢复时钟 */
         shell_print_prompt();
 
         /* read_line 的返回值指向共享静态缓冲，必须立刻拷走再切分。 */

@@ -947,6 +947,10 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
             /* [N6] 60KB 一批预拷贝：一次 ramfs 读（底层一次 ATA 多扇区命令）盖 16 页，
              * 比逐页读快一个数量级。ld.so 装 44 个库全靠这段，之前逐页读要 100 秒。 */
             uint64_t pages2 = (len + VMM_PAGE_SIZE - 1u) / VMM_PAGE_SIZE;
+            uint64_t kfl_pre;
+            /* [N6 b73] 整段预拷贝关中断：g_mmap_pre 是全局暂存，被时钟换出后
+             * 别的任务会用同一块暂存，自己的页就混进别人的内容。 */
+            __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_pre));
             uint64_t k2 = 0u;
             while (k2 < pages2) {
                 uint64_t chunk_pages = pages2 - k2;
@@ -1004,6 +1008,7 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                 }
                 k2 += chunk_pages;
             }
+            __asm__ volatile("push %0; popfq" : : "r"(kfl_pre));
             zero_elf_bss(node, va, off, len);
         }
         if (g_mmap_log_pos != 0u) {
@@ -2100,6 +2105,11 @@ static uint64_t linux_execve(struct regs *r, uint64_t path_ptr,
     elf_image_t img;
     int argn;
     int envn;
+    uint64_t kfl_ev;
+    /* [N6 b73] execve 全程关中断：g_execve_buf/argv/envp 是全局暂存，
+     * 两个任务同时 execve 会互踩 argv（chrome 报 "Multiple targets"）。
+     * 提前 return 漏配对没关系，返回用户态的 iretq 帧会把 IF 还原。 */
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_ev));
 
     if (copy_user_path(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
         return (uint64_t)-1;

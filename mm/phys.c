@@ -399,6 +399,8 @@ int phys_init(uint32_t mb2_magic, uint32_t mb2_info)
 
 void *phys_alloc_frames(uint64_t count, uint64_t align)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     if (!g_ready || count == 0ull || count > g_total_frames) {
         return (void *)0;
     }
@@ -465,6 +467,8 @@ static uint64_t ref_index(uint64_t pa)
 
 void phys_share_frame(uint64_t pa)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     uint64_t i;
 
     if (!g_ref_ready || (pa % PHYS_PAGE_SIZE) != 0ull) {
@@ -482,6 +486,8 @@ void phys_share_frame(uint64_t pa)
 
 int phys_release_frame(uint64_t pa)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     uint64_t i;
 
     if (!g_ref_ready || (pa % PHYS_PAGE_SIZE) != 0ull) {
@@ -517,11 +523,15 @@ uint32_t phys_ref_count(uint64_t pa)
 }
 void *phys_alloc_frame(void)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     return phys_alloc_frames(1ull, PHYS_PAGE_SIZE);
 }
 
 void phys_free_frames(void *addr, uint64_t count)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     const uint64_t a = (uint64_t)(uintptr_t)addr;
 
     if (!g_ready || addr == (void *)0 || count == 0ull) {
@@ -561,6 +571,8 @@ void phys_free_frames(void *addr, uint64_t count)
 
 void phys_free_frame(void *addr)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     phys_free_frames(addr, 1ull);
 }
 

@@ -834,8 +834,11 @@ static int zh_pak_ata_read(uint32_t lba, uint8_t *buf, uint32_t nsec)
         /* [N6 b69] 重试之间空转约 1 个 PIT tick（10ms），等 QEMU 宿主文件
          * 后端的 IO 抖动过去。只有失败路径才付这个代价。 */
         {
-            uint32_t t0 = pit_get_ticks();
-            while ((uint32_t)(pit_get_ticks() - t0) < 1u) {
+            /* [N6 b73] 重试退避改成端口级空转：本函数可能运行在关中断（cli）
+             * 的临界区里，PIT tick 在 cli 区间不走，等 tick 会死等。 */
+            uint32_t dly;
+            for (dly = 0u; dly < 40000u; ++dly) {
+                __asm__ volatile("pause");
             }
         }
     }

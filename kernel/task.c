@@ -2749,6 +2749,7 @@ void sched_tick(struct regs *r)
         schedule_away();
     }
 
+
     if (g_quantum_left > 1u) {
         --g_quantum_left;
         return;                       /* 时间片还没用完 */

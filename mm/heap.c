@@ -122,6 +122,8 @@ void heap_init(void)
 
 void *kmalloc(uint64_t size)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     if (!heap_ready) {
         heap_init();
     }
@@ -213,6 +215,8 @@ static void heap_coalesce(void)
 
 void kfree(void *ptr)
 {
+    uint64_t kfl_;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(kfl_));
     if (ptr == 0) {
         return;   /* 与 C 的 free(NULL) 语义一致，静默返回 */
     }

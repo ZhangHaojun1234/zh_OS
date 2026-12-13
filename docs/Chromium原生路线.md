@@ -3888,3 +3888,53 @@ helper 报 `undefined symbol: XDamageQueryExtension`。整文件视图与段视�
 push `abe7b33016`（tree 2010104fa2）→ release v1.0 覆盖（asset 873257749，
 22,288,384 字节，SHA256 bf58ab8b…，构建指纹 `7aec615f`）。
 Chromium 仍在调试，`--dump-dom` 尚未成功输出 DOM。
+
+## 批次 73（b73）：踩内存总根因定性——内核态抢占 × 共享暂存
+
+**破案链条**：
+
+1. 全部残留"新映射元数据被踩"症状（symtab/versym 读成 0、库名串混染
+   "libatk-bridge"→"disablebridge"、符号查找随机轮换失败、堆元数据自踩）都
+   指向同一件事：**两个任务的系统调用在共享状态上交错**。
+2. 入口证据：`kernel/syscall64_entry.asm` 用 `syscall` 指令、全程无 `cli`，
+   系统调用期间 IF=1；`sched_tick`（IRQ0）的量子任务切换不看 CS——
+   **内核态（系统调用进行中）照样被时钟换出**。
+3. 对症实验：量子切换前插 `if ((r->cs & 3u) != 3u) return;`（内核态不抢占）。
+   结果：**踩踏症状全部消失**（零 Inconsistency / 零 CHECK / 零加载失败）——
+   根因实锤。但**引入死锁回归**：`linux_poll` 的无限等待是
+   `{查 fd → lx_idle_tick() → continue}` 循环，靠 tick 抢占让出 CPU；
+   `pit_get_ticks` 是 PIT ISR 递增的软件计数器，cli 区间内不增长。
+   结论：**内核态抢占是 load-bearing 的，不能关**。
+
+**b73 修复（还原抢占 + 关中断临界区保护共享状态）**：
+
+- 文件预拷贝暂存 `g_mmap_pre[64KB]`：整段预拷贝循环关中断
+  （fill→read→copy 全程原子，杜绝别的任务用同一块暂存）。
+- execve 三暂存（image/argv/envp）：整个 `linux_execve` 关中断。
+- `kmalloc/kfree`（mm/heap.c）与物理帧分配器（mm/phys.c）：微临界区。
+- 磁盘命令会话：`zh_pak_ata_read` 临界区；重试退避从"等 1 个 PIT tick"
+  改成端口级 `pause` 空转——**临界区内不能依赖 tick**。
+- shell 主循环每轮兜底 `sti`，防临界区漏配对冻结时钟。
+- 泄漏式提前 return 不怕：返回用户态的 iretq 帧会把 IF 还原为 1。
+
+**QEMU 实测（b73c）对比**：
+
+| 症状 | 修复前 | b73c |
+| --- | --- | --- |
+| Inconsistency detected（symtab 被踩） | 每次启动多次 | 0 |
+| Check failed / 库名串混染 | 多 | 0 |
+| zygote ping 超时 | 有 | 0 |
+| symbol lookup error | 大量轮换 | 剩 1 例 |
+
+剩余 1 例：pid=4（fork 出的 chrome 子进程）启动报
+`undefined symbol: wcsxfrm, version GLIBC_2.2.5` 后 exit 127。
+fork 是目前唯一还没加保护的大共享操作（懒拷贝 COW 页表手术 + 帧引用计数），
+下一步 b74 查 fork 路径竞争。
+
+**教训**：
+- 单核上"共享暂存 + 可抢占内核"= 必然互踩；治本要么每任务私有暂存，
+  要么把"填充→使用"整段做成关中断原子区。
+- 关中断区间里一切"等中断"的等待都会死等（PIT tick、sti;hlt），
+  退避必须改成纯端口/寄存器轮询。
+- 抢占策略实验的回归（poll/futex 死锁）说明：调度行为牵一发动全身，
+  修复应落在"保护共享数据"，不要落在"改调度语义"。
