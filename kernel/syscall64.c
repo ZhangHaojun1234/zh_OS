@@ -972,22 +972,11 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                 }
                 for (j2 = 0u; j2 < chunk_pages; ++j2) {
                     uint64_t z2;
-                    /* [N6 b69x] 目标页已存在就不换 PTE：保留原内容，先到先得。
-                     * 换页正是 TLS 金丝雀 / link_map 字段被顶成 0 的通道。 */
-                    {
-                        extern int vmm_page_present(vmm_space_t *s, uint64_t va);
-                        if (vmm_page_present(sp, va + (k2 + j2) * VMM_PAGE_SIZE)) {
-                            if (g_ovl_log < 8u) {
-                                ++g_ovl_log;
-                                sh_print(SH_PLAIN, "  [ovl] keep name=");
-                                sh_print(SH_PLAIN, node->name);
-                                sh_print(SH_PLAIN, " va=0x");
-                                lx_wd_hex(va + (k2 + j2) * VMM_PAGE_SIZE);
-                                sh_newline();
-                            }
-                            continue;
-                        }
-                    }
+                    /* [N6 b71b] 不再跳过已存在页：MAP_FIXED 就要覆盖。
+                     * 之前"先到先得"把 libdl/libpthread 的段映射跳过了，
+                     * 整文件视图的旧内容被当成段内容，.dynamic 解析出全 0
+                     * （l_info[DT_STRTAB]=0 → _dl_fixup 在 0x17e6d 崩）。
+                     * 换页现场由 vmm_map_4k 的 [repl] 打印取证。 */
                     pa2 = (uint64_t)(uintptr_t)phys_alloc_frame();
                     if (pa2 == 0u) {
                         sh_print(SH_PLAIN, "  [mmap fail] noframe name=");
@@ -1027,6 +1016,18 @@ static uint64_t linux_mmap(uint64_t addr, uint64_t len, uint64_t prot,
 static uint64_t linux_munmap(uint64_t va, uint64_t len)
 {
     vmm_space_t *sp = vmm_current_space_ptr();
+    /* [N6 b71] 巨长 munmap 取证：真有调用方传 0xFF800040 这种 len 就地正法。 */
+    if (len > (uint64_t)0x10000000u) {
+        static uint32_t g_mun_huge;
+        if (g_mun_huge < 4u) {
+            ++g_mun_huge;
+            sh_print(SH_PLAIN, "  [lx munmap huge] va=0x");
+            lx_wd_hex(va);
+            sh_print(SH_PLAIN, " len=0x");
+            lx_wd_hex(len);
+            sh_newline();
+        }
+    }
     if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx munmap] va=");
         sh_print_u32(SH_PLAIN, (uint32_t)va);

@@ -3234,8 +3234,50 @@ void task_fault(struct regs *r)
         show_hex64(r->rdi);
         sh_print(SH_ERR, " r8=");
         show_hex64(r->r8);
+        sh_print(SH_ERR, " r10=");
+        show_hex64(r->r10);
+        sh_print(SH_ERR, " r11=");
+        show_hex64(r->r11);
+        sh_print(SH_ERR, " r12=");
+        show_hex64(r->r12);
+        sh_print(SH_ERR, " r13=");
+        show_hex64(r->r13);
+        sh_print(SH_ERR, " r14=");
+        show_hex64(r->r14);
         sh_print(SH_ERR, " r15=");
         show_hex64(r->r15);
+        /* [N6 b71] 若死在 _dl_fixup 里，r13 = link_map：
+         * +0x00 l_addr / +0x08 l_name / +0x28 l_real / +0x40 l_info[]，
+         * +0x68 = l_info[DT_STRTAB]。字段读出来看是零页还是乱指。 */
+        {
+            vmm_space_t *lsp = vmm_current_space_ptr();
+            if (lsp != (vmm_space_t *)0 && r->r13 != 0u &&
+                vmm_probe(lsp, r->r13) != 0u &&
+                vmm_probe(lsp, r->r13 + 0x70u) != 0u) {
+                const uint64_t *lm = (const uint64_t *)(uintptr_t)r->r13;
+                sh_print(SH_ERR, " [lk] laddr=");
+                show_hex64(lm[0]);
+                sh_print(SH_ERR, " namep=");
+                show_hex64(lm[1]);
+                sh_print(SH_ERR, " lreal=");
+                show_hex64(lm[0x28u / 8u]);
+                sh_print(SH_ERR, " strtab=");
+                show_hex64(lm[0x68u / 8u]);
+                sh_print(SH_ERR, " symtab=");
+                show_hex64(lm[0x70u / 8u]);
+                if (lm[1] != 0u && vmm_probe(lsp, lm[1]) != 0u) {
+                    const char *nm = (const char *)(uintptr_t)lm[1];
+                    uint32_t ci;
+                    sh_print(SH_ERR, " name=");
+                    for (ci = 0u; ci < 24u && nm[ci] != '\0'; ++ci) {
+                        char b2[2];
+                        b2[0] = nm[ci];
+                        b2[1] = 0;
+                        sh_print(SH_ERR, b2);
+                    }
+                }
+            }
+        }
         /* 顺手把疑似容器对象的 size/data 两个字段读出来（映射了才读）。 */
         {
             vmm_space_t *osp = vmm_current_space_ptr();

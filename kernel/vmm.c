@@ -1480,26 +1480,39 @@ static void vmm_high_unmap_pages(vmm_space_t *s, uint64_t va, uint64_t end)
 {
     uint64_t cur;
 
-    for (cur = va; cur < end; cur += 0x200000ULL) {
-        uint64_t *pt = vmm_pte_page(s, cur, 0);
-        uint32_t i;
-        uint64_t slot_end = cur + 0x200000ULL;
-        if (slot_end > end) {
-            slot_end = end;
-        }
-        if (pt == (uint64_t *)0) {
-            continue;
-        }
-        for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
-            uint64_t page = cur + (uint64_t)i * VMM_PAGE_SIZE;
-            uint64_t pte;
-            if (page >= slot_end) {
-                break;
+    /* [N6 b71] 原来 cur 从 va（未必 2MB 对齐）起步、拿 pt[i] 当 va+i*4k，
+     * 但 PTE 页第 i 项对应"槽基址+i*4k"——不对齐时整页扫偏：
+     * munmap(x, 4096) 实际拆掉的是**2MB 槽的首页**（别人的 TLS/link_map/堆页），
+     * 被拆的页下次访问被 vmm_high_fault 补成零页——
+     * 金丝雀归零、l_info[DT_STRTAB]=0、l_tls_align=0 全是这一条链。
+     * 改成按槽对齐遍历，只拆 [va,end) 范围内的页。 */
+    {
+        uint64_t slot;
+        for (slot = va & ~(uint64_t)0x1FFFFFULL; slot < end; slot += 0x200000ULL) {
+            uint64_t *pt = vmm_pte_page(s, slot, 0);
+            uint64_t lo = (va > slot) ? va : slot;
+            uint64_t hi = slot + 0x200000ULL;
+            uint32_t i;
+            if (hi > end) {
+                hi = end;
             }
-            pte = pt[i];
-            if ((pte & PAGE_PRESENT) != 0u) {
-                pt[i] = 0u;
-                (void)phys_release_frame(pte & PHYS_MASK);
+            if (pt == (uint64_t *)0) {
+                continue;
+            }
+            for (i = 0u; i < VMM_PT_ENTRIES; ++i) {
+                uint64_t page = slot + (uint64_t)i * VMM_PAGE_SIZE;
+                uint64_t pte;
+                if (page < lo) {
+                    continue;
+                }
+                if (page >= hi) {
+                    break;
+                }
+                pte = pt[i];
+                if ((pte & PAGE_PRESENT) != 0u) {
+                    pt[i] = 0u;
+                    (void)phys_release_frame(pte & PHYS_MASK);
+                }
             }
         }
     }
