@@ -3793,3 +3793,38 @@ stack smashing 稳定复现 3/3 → 0/1。chrome 第一次跑到**文件 I/O 阶
 ## 下一步
 - 定位 ld.so+0x17e6d 的 NULL 解引用（大概率 _dl_fixup / dlsym 对象为 NULL）。
 - 之后是渲染管线：N6 gate（`--dump-dom` 吐 DOM）仍未达成。
+
+## 批次 71：字段归零的总根因——2MB 槽不对齐的 munmap，与 MAP_FIXED 覆盖语义
+
+### [lk] 现场实锤
+task_fault 补了 r10–r15 和 link_map 现场读取。ld.so+0x17e6d 的 NULL 解引用现场：
+`[lk] laddr=0x100000000000 name=/chrome/libdl.so.2 strtab=0x0 symtab=0x0`
+——libdl.so.2 的 l_info[DT_STRTAB]=l_info[DT_SYMTAB]=0，即 elf_get_dynamic_info
+读到的 .dynamic 全是 0。
+
+### 根因一：高区 munmap/protect 的 2MB 槽不对齐
+`vmm_high_unmap_pages` / `vmm_high_protect` 原来从 `va`（未必 2MB 对齐）起步遍历，
+拿 `pt[i]` 当 `va+i*4k`，但 PTE 页第 i 项对应**槽基址+i*4k**。
+后果：`munmap(x, 4096)` 实际拆掉的是**2MB 槽的首页**——别人的 TLS 金丝雀页、
+link_map、堆页；被拆的页下次访问被补成**零页**。
+金丝雀归零（stack smashing）、l_tls_align=0（div #DE）、DT_GNU_HASH=0（dl-setup_hash
+断言）、l_info=0（本次 crash）全是这一条链——且全程无 [repl]（拆页+零页回填不走换 PTE）。
+修法：两处遍历都改成按槽对齐、只动 [va,end) 内的页。
+
+### 根因二：预拷贝"跳过已存在页"破坏 MAP_FIXED 语义
+b69x 加的 [ovl] keep 把 libdl/libpthread 的**段映射**跳过了，留下的是**整文件视图**
+（文件字节 F 放在 VA base+F）的旧内容；而段视图要求 VA base+p_vaddr+(F-p_offset)。
+p_offset != p_vaddr 的段整体错位，.dynamic 自然解析出 0。
+MAP_FIXED 的 POSIX 语义就是覆盖，防踩靠分配器跳占（b69u/b69x），不能靠跳过。
+修法：撤掉 skip，恢复覆盖；换页现场继续由 [repl] 取证。
+
+### 效果
+chrome 首次深入 **sandbox/多进程初始化**阶段，崩溃类别从"内存被踩"变成"系统调用缺失"：
+- `sandbox/linux/services/thread_helpers.cc:41 Check failed: Operation not permitted (1)`（某 syscall 返 EPERM）
+- 子进程 exit_group(127)（helper exec 失败）
+- V8 浮点搬运现场的 #GP（疑 unaligned movaps / xsave）
+
+## 下一步
+- 点名 thread_helpers.cc:41 对应的 syscall（sched_setaffinity/setpriority/prctl 族），
+  给出符合预期的 stub/实现，消掉 EPERM。
+- 处理 helper 进程 127 与 #GP；之后是渲染管线与 N6 gate（--dump-dom）。
