@@ -1230,7 +1230,7 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
     (void)mode;
 
     if (tab == (zfile_t *)0) {
-        return (uint64_t)-1;
+        return (uint64_t)-9;      /* [N6 b72] EBADF，别再报 EPERM */
     }
     if ((uint32_t)dirfd != LX_AT_FDCWD32 && dirfd != 0u) {
         void *dn = (void *)0;
@@ -1239,11 +1239,13 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
         if (dirfd >= (uint64_t)ZH_MAX_FDS ||
             file_fd_kind(tab, ZH_MAX_FDS, (int)dirfd, &dn) != ZH_FD_DEV ||
             (uint32_t)(uintptr_t)dn != ZH_DEV_PROCDIR) {
-            return (uint64_t)-1;
+            /* [N6 b72] 语义缺失按 ENOENT：-1 是 EPERM，glibc 把它当权限拒绝，
+             * 报 "Operation not permitted" 且不走任何回退。 */
+            return (uint64_t)-2;
         }
     }
     if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
-        return (uint64_t)-1;
+        return (uint64_t)-14;     /* [N6 b72] EFAULT */
     }
     if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx open] ");
@@ -1356,7 +1358,10 @@ static uint64_t linux_openat(uint64_t dirfd, uint64_t path_ptr, uint64_t flags,
         sh_print(SH_PLAIN, " path=");
         sh_println(SH_PLAIN, path);
     }
-    return (uint64_t)-1;
+    /* [N6 b72] 缺文件必须是 ENOENT(-2)。以前回 -1(=EPERM)，
+     * ld.so 的 "cannot open shared object file" 后面跟的就是
+     * "Operation not permitted"，查库缺失时全被带偏。 */
+    return (uint64_t)-2;
 }
 
 /* [N8] 当前系统调用对应的寄存器现场（真定义在文件后半段，这里先做暂定定义，
@@ -1624,6 +1629,31 @@ static uint64_t linux_pread64(uint64_t fd_arg, uint64_t buf_ptr, uint64_t len,
  * 这一版按 Linux x86_64 的 struct stat 偏移填最小字段。 */
 static uint64_t linux_fstat_fd(uint64_t fd, uint64_t st_ptr);
 
+/* [N6 b72] /proc/self/task 的合成 stat：st_nlink=3（"."、".."、当前线程）。
+ * thread_helpers.cc 的 PCHECK(fstatat) 和 CHECK_LE(3UL, st_nlink) 都压在它上面。 */
+static uint64_t lx_taskdir_stat(uint64_t st_ptr)
+{
+    struct lx_stat st;
+    uint64_t i;
+
+    if (st_ptr == 0u) {
+        return (uint64_t)-14;
+    }
+    for (i = 0u; i < sizeof(st); ++i) {
+        ((uint8_t *)(void *)&st)[i] = 0u;
+    }
+    st.st_dev = 1u;
+    st.st_ino = 0x70726f6374736b00ull;   /* "proctsk" 标记 */
+    st.st_nlink = 3u;
+    st.st_mode = 0040755u;
+    st.st_blksize = 4096u;
+    if (syscall_copy_to_user(st_ptr, (const uint8_t *)(const void *)&st,
+                             sizeof(st)) != 0) {
+        return (uint64_t)-14;
+    }
+    return 0u;
+}
+
 static uint64_t linux_newfstatat(uint64_t dirfd, uint64_t path_ptr,
                                  uint64_t st_ptr, uint64_t flags)
 {
@@ -1637,25 +1667,41 @@ static uint64_t linux_newfstatat(uint64_t dirfd, uint64_t path_ptr,
     /* glibc 2.35 的 ld.so 用 newfstatat(fd, "", &st, AT_EMPTY_PATH) 取库文件属性，
      * 这里必须按 fd 填，否则它拿到的 errno 是 EPERM（表现为
      * "cannot stat shared object: Operation not permitted"）。 */
-    if ((uint32_t)dirfd != LX_AT_FDCWD32) {
-        if ((flags & 0x1000u) != 0u) {
-            return linux_fstat_fd((uint64_t)(uint32_t)dirfd, st_ptr);
-        }
-        return (uint64_t)-1;
-    }
-    if (path_ptr == 0u) {
+    if (path_ptr == 0u && (flags & 0x1000u) == 0u) {
         return (uint64_t)-14;
     }
-    if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
-        return (uint64_t)-1;
+    path[0] = 0;
+    if (path_ptr != 0u) {
+        if (syscall_copy_path_from_user(path_ptr, path, (uint32_t)sizeof(path)) != 0) {
+            return (uint64_t)-14;
+        }
     }
     if (g_lx_verbose != 0) {
         sh_print(SH_PLAIN, "  [lx stat] ");
         sh_println(SH_PLAIN, path);
     }
+    /* [N6 b72] /proc/self/task 合成 stat。Chromium 的
+     * sandbox/linux/services/thread_helpers.cc:41
+     *   PCHECK(0 == fstatat(proc_fd, "self/task/", &task_stat, 0));
+     * 紧跟着 CHECK_LE(3UL, task_stat.st_nlink)，最后要求 st_nlink==3（单线程）。
+     * 以前"目录 fd + 相对路径"直接回 -1（=EPERM），PCHECK 当场把 zygote 打死。
+     * 这里给 st_nlink=3："."、".."、当前线程。 */
+    if (lx_str_eq(path, "self/task") || lx_str_eq(path, "self/task/") ||
+        lx_str_eq(path, "/proc/self/task") || lx_str_eq(path, "/proc/self/task/")) {
+        return lx_taskdir_stat(st_ptr);
+    }
+    if ((uint32_t)dirfd != LX_AT_FDCWD32) {
+        if ((flags & 0x1000u) != 0u) {
+            return linux_fstat_fd((uint64_t)(uint32_t)dirfd, st_ptr);
+        }
+        /* [N6 b72] 目录 fd + 其他相对路径：按 ENOENT 报，绝不能回 -1（EPERM）。
+         * glibc/ld.so 看到 EPERM 会放弃一切回退路径，只会说
+         * "Operation not permitted"，现场完全没法归因。 */
+        return (uint64_t)-2;
+    }
     node = ramfs_lookup(path);
     if (node == (ramfs_node_t *)0) {
-        return (uint64_t)-1;
+        return (uint64_t)-2;
     }
     for (i = 0u; i < sizeof(st); ++i) {
         ((uint8_t *)(void *)&st)[i] = 0u;
@@ -1729,6 +1775,30 @@ static uint64_t linux_fstat_fd(uint64_t fd, uint64_t st_ptr)
     }
     if (st_ptr == 0u) {
         return (uint64_t)-14;
+    }
+    if (kind == ZH_FD_DEV) {
+        /* [N6 b72] 伪设备 fd：以前掉进 else 分支把 ZH_DEV_* 小整数当
+         * ramfs_node_t* 解引用，内核自己 #PF。/proc 族给目录形态，
+         * task 目录 nlink=3（thread_helpers 的 CHECK_LE(3UL, nlink)）。 */
+        uint32_t dev = (uint32_t)(uintptr_t)node;
+        for (i = 0u; i < sizeof(st); ++i) {
+            ((uint8_t *)(void *)&st)[i] = 0u;
+        }
+        st.st_dev = 1u;
+        st.st_ino = 0x70726f6300000000ull | (uint64_t)dev;
+        if (dev == ZH_DEV_PROCDIR || dev == ZH_DEV_PROCFD || dev == ZH_DEV_PROCTASK) {
+            st.st_mode = 0040755u;
+            st.st_nlink = (dev == ZH_DEV_PROCTASK) ? 3u : 2u;
+        } else {
+            st.st_mode = 0100666u;
+            st.st_nlink = 1u;
+        }
+        st.st_blksize = 4096u;
+        if (syscall_copy_to_user(st_ptr, (const uint8_t *)(const void *)&st,
+                                 sizeof(st)) != 0) {
+            return (uint64_t)-14;
+        }
+        return 0u;
     }
     if (kind == ZH_FD_SOCKET || kind == ZH_FD_UNIX || kind == ZH_FD_SP) {
         for (i = 0u; i < sizeof(st); ++i) {

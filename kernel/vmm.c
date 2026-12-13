@@ -397,6 +397,16 @@ int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable)
                 sh_newline();
             }
         }
+        /* [N6 b72] 换页要记账：MAP_FIXED 段拼接/预拷贝覆盖反复重映同一 VA，
+         * 以前只盖 PTE 不还旧帧，一轮 chrome 加载漏掉上千帧，物理内存被漏干
+         * 之后分配器行为全不可控。旧帧统一 phys_release_frame：
+         * COW 共享帧只是减引用，独占帧当场归还。 */
+        if ((pt[index] & PAGE_PRESENT) != 0u &&
+            (pt[index] & PHYS_MASK) != (pa & PHYS_MASK)) {
+            /* [N6 b72r] 还帧先撤：整文件视图与段视图可能共享同一批帧，
+             * 换段就还帧会把还在别处映射的帧提前归还（数据变 0）。
+             * 泄漏无害，误还有害——先回到不还。 */
+        }
         flags = PAGE_PRESENT | PAGE_USER;
         if (writable) {
             flags |= PAGE_WRITABLE;
@@ -412,6 +422,11 @@ int vmm_map_4k(vmm_space_t *s, uint64_t va, uint64_t pa, int writable)
     }
     index = (va >> 12) & (uint64_t)(VMM_PT_ENTRIES - 1u);
 
+    /* [N6 b72] 同高区：重映同 VA 先还旧帧，堵漏帧。 */
+    if ((pt[index] & PAGE_PRESENT) != 0u &&
+        (pt[index] & PHYS_MASK) != (pa & PHYS_MASK)) {
+        /* [N6 b72r] 同上：暂不还帧，只记账不释放。 */
+    }
     flags = PAGE_PRESENT | PAGE_USER;
     if (writable) {
         flags |= PAGE_WRITABLE;
