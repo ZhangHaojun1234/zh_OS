@@ -3828,3 +3828,63 @@ chrome 首次深入 **sandbox/多进程初始化**阶段，崩溃类别从"内�
 - 点名 thread_helpers.cc:41 对应的 syscall（sched_setaffinity/setpriority/prctl 族），
   给出符合预期的 stub/实现，消掉 EPERM。
 - 处理 helper 进程 127 与 #GP；之后是渲染管线与 N6 gate（--dump-dom）。
+
+
+## 批次 72（b72）：thread_helpers EPERM 一击消掉，浏览器进程首次长时间存活
+
+### 根因：newfstatat 的"目录 fd + 相对路径"直接回 -1（=EPERM）
+
+Chromium 的 `sandbox/linux/services/thread_helpers.cc:41`：
+
+```c
+int fstat_ret = fstatat(proc_fd, "self/task/", &task_stat, 0);
+PCHECK(0 == fstat_ret);          // ← 这里被打死
+CHECK_LE(3UL, task_stat.st_nlink);
+return task_stat.st_nlink == 3;
+```
+
+我们的 `linux_newfstatat` 里，只要 dirfd 不是 AT_FDCWD 且没带 AT_EMPTY_PATH，
+一律 `return (uint64_t)-1` —— 而 Linux ABI 里 syscall 返回 -1 就是 **EPERM**。
+于是 SandboxLinux::Warmup() 的 AssertSingleThreaded() 直接 CHECK 崩。
+
+修法：
+1. `fstatat(proc_fd, "self/task[/]", ...)` / `/proc/self/task[/]` 合成 stat：
+   目录形态、`st_nlink = 3`（"."、".."、当前线程）——正好满足
+   `CHECK_LE(3UL, nlink)` 且 `nlink == 3`（单线程判定）。
+2. 其它"目录 fd + 相对路径"按 **ENOENT(-2)** 报，绝不再回 -1。
+
+### 错误码语义清理：-1 一律不再当"未知错误"用
+
+Linux ABI 里裸 -1 会被 glibc 翻成 EPERM，所有"缺文件"都变成
+`cannot open shared object file: Operation not permitted`，查库缺失全被带偏。
+本批统一：缺文件 -2(ENOENT)、坏 fd -9(EBADF)、路径拷贝失败 -14(EFAULT)。
+
+### fstat(伪设备 fd)：不再把 ZH_DEV_* 小整数当指针解引用
+
+`linux_fstat_fd` 的 else 分支把 ZH_FD_DEV 的 node（ZH_DEV_* 小整数）当
+`ramfs_node_t*` 解引用，内核自己 #PF。现在伪设备 fd 合成 stat：
+/proc 族给目录形态（PROCTASK 的 st_nlink=3），其余给 0100666 字符设备。
+
+### 教训：换页"顺手还旧帧"是错的（回归实验）
+
+试过在 vmm_map_4k 覆盖旧 PTE 时 `phys_release_frame` 还掉旧帧（堵泄漏），
+结果立刻回归：pid=1 在 dlopen 时撞 `dl-version.c:204 needed != NULL`、
+helper 报 `undefined symbol: XDamageQueryExtension`。整文件视图与段视图
+可能共享同一批帧，换段就还帧会把还在别处映射的帧提前归还 → 数据变 0。
+**泄漏无害、误还有害** —— 已撤销，恢复只盖 PTE 不还帧。
+
+### 实测（QEMU + VirtualBox 双测通过）
+
+- thread_helpers 的 CHECK 崩溃**消失**；
+- pid=1（浏览器主进程）首次长时间存活：拉起 zygote 与整棵进程树（pid 3-21，
+  含线程），看门狗 230 秒时仍在跑，比 b71b 的 sandbox 阶段又深了一层；
+- 残留：zygote 子进程 exit 127 `undefined symbol: XRRQueryExtension`
+  （符号在 libXrandr.so.2 里真实存在，主程序是 BIND_NOW 全量解析，
+  pid=1 解析成功）——**每次崩的符号都不一样**（XRR/XDamage 轮换），
+  是"新映射元数据被踩"这一类残留问题，留待 b73。
+
+### 发布链
+
+push `abe7b33016`（tree 2010104fa2）→ release v1.0 覆盖（asset 873257749，
+22,288,384 字节，SHA256 bf58ab8b…，构建指纹 `7aec615f`）。
+Chromium 仍在调试，`--dump-dom` 尚未成功输出 DOM。
